@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "python": "${AHA3D_PYTHON}",
+  "blender": "${BLENDER_BIN}",
+  "gpu": 0,
+  "threads": null,
+  "pi3x": {
+    "python": "${PI3X_PYTHON}",
+    "repo": "${PI3X_REPO}",
+    "checkpoint": "${PI3X_CHECKPOINT}"
+  },
+  "sam3": {
+    "python": "${SAM3_PYTHON}",
+    "checkpoint": "${SAM3_CHECKPOINT}"
+  },
+  "appearance_metrics": {
+    "python": "${AHA3D_PYTHON}",
+    "HF_HOME": "${HF_HOME}",
+    "TORCH_HOME": "${TORCH_HOME}"
+  }
+}

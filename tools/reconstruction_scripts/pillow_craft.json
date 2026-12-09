@@ -1,0 +1,8 @@
+{
+  "name": "pillow_craft",
+  "runtime": "blender",
+  "status": "builtin",
+  "script": "pillow_craft.py",
+  "description": "Create or replace artist-manner closed-manifold pillows, throw pillows, bed pillows, cushions, seat pads, lumbar cushions and bolsters settled with broad seat and backrest contact patches (no single-edge sofa tipping).",
+  "usage": "run --blender BLENDER --scene ROOM.blend --script SCRIPT --spec SPEC.json --out NEW_OUTPUT (or import pillow_craft from aha3d.blender.soft_furnishings in build(ctx)). Spec keys: items (list of {id, mode:create|replace, kind:throw_pillow|bed_pillow|lumbar|seat_pad|bolster, size_m:[W,H,T], frame?:world|room, pose:{origin_m:[x,y,z], yaw_deg?, lean_deg?, roll_deg?, x_axis?, y_axis?}, support:root_id|{root_id,mesh?}, back?:root_id|{root_id,mesh?}, obstacles?:[], material?, trim_material?, semantic_class?, seed?:0, relax?:true}), optional verify_bullet:true, candidate/blend, layout_path. Saves out/room.blend ready for adopt_scene."
+}

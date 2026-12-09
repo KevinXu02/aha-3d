@@ -1,0 +1,8 @@
+{
+  "name": "json_query",
+  "description": "Read selected JSON paths, object keys and stable IDs with explicit pagination; complete evidence remains available.",
+  "runtime": "python",
+  "script": "json_query.py",
+  "usage": "Direct: use config.runtime.python in PYTHONPATH=src PYTHON -m aha3d.json_query FILE --path /objects --ids ID --keys id name views; --offset/--limit page, --all returns every match. Managed helper run requires --python with that configured interpreter. Helper spec: source, paths, keys, ids, id_key, offset, limit (null for all), summary, values. Path-only queries summarize; --values explicitly expands rows.",
+  "status": "builtin"
+}

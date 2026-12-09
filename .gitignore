@@ -1,0 +1,42 @@
+# Generated outputs and local inputs
+/runs/
+/data/
+/references/
+/outputs/
+/exports/
+
+# Local environments, model storage and secrets
+.venv/
+venv/
+.runtime/
+/third_party/
+.env
+.env.*
+!.env.example
+/configs/runtime.json
+*.local.json
+*.local.sh
+*.safetensors
+*.ckpt
+*.pth
+*.pt
+*.pem
+*.key
+
+# Build and editor products; reusable .blend libraries remain trackable
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+site/
+.pytest_cache/
+*.blend1
+*.blend2
+*.log
+.DS_Store
+.codex/
+.project_sync/
+
+# Browser demo dependencies and browser downloads
+node_modules/

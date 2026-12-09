@@ -1,0 +1,175 @@
+{
+  "room": "office",
+  "scene": "data/office/appearance_scene.blend",
+  "fps": 24,
+  "seconds": 12,
+  "camera": {
+    "type": "path",
+    "points": [
+      [
+        -0.3,
+        0.0,
+        1.48
+      ],
+      [
+        0.2,
+        0.0,
+        1.48
+      ]
+    ],
+    "focus_points": [
+      [
+        2.5445,
+        -0.8824,
+        1.1193
+      ],
+      [
+        2.9698,
+        -1.088,
+        1.0997
+      ]
+    ],
+    "lens_mm": 16.85,
+    "ease": true
+  },
+  "actions": [],
+  "lighting": {
+    "blend_s": 2.5,
+    "window_lights": [
+      "Window daylight"
+    ],
+    "window_materials": [
+      "Screen |"
+    ],
+    "states": [
+      {
+        "time": 0,
+        "preset": "fitted"
+      },
+      {
+        "time": 3.5,
+        "preset": "late_sun"
+      },
+      {
+        "time": 6.55,
+        "preset": "blue_hour"
+      },
+      {
+        "time": 10.75,
+        "preset": "after_dark"
+      }
+    ],
+    "presets": {
+      "late_sun": {
+        "windows": 0.88,
+        "glazing": 0.71,
+        "lamps": 0.38,
+        "world": 0.66,
+        "window_tint": [
+          1,
+          0.84,
+          0.66
+        ],
+        "world_tint": [
+          1,
+          0.84,
+          0.66
+        ]
+      },
+      "blue_hour": {
+        "windows": 0.13,
+        "glazing": 0.105,
+        "lamps": 0.012,
+        "world": 0.105,
+        "window_tint": [
+          0.56,
+          0.72,
+          1
+        ],
+        "world_tint": [
+          0.56,
+          0.72,
+          1
+        ]
+      },
+      "after_dark": {
+        "windows": 0,
+        "glazing": 0.004,
+        "lamps": 0,
+        "world": 0,
+        "window_tint": [
+          0.32,
+          0.49,
+          0.9
+        ],
+        "world_tint": [
+          0.32,
+          0.49,
+          0.9
+        ]
+      }
+    },
+    "practicals": [
+      {
+        "root": "writing_lamp_ceramic",
+        "part": "*open tapered fabric shade",
+        "kind": "shade",
+        "on_s": 6.85,
+        "ramp_s": 0.45,
+        "energy": 16,
+        "color": [
+          1,
+          0.8,
+          0.6
+        ],
+        "glow": 0.49,
+        "offset": [
+          0.018,
+          0.024,
+          -0.058
+        ],
+        "radius": 0.04
+      },
+      {
+        "root": "sill_lamp_pattern",
+        "part": "*open drum shade",
+        "kind": "shade",
+        "on_s": 8.25,
+        "ramp_s": 0.45,
+        "energy": 12,
+        "color": [
+          1,
+          0.8,
+          0.6
+        ],
+        "glow": 0.36,
+        "offset": [
+          -0.016,
+          0.015,
+          -0.036
+        ],
+        "radius": 0.04
+      },
+      {
+        "root": "sill_lamp_white",
+        "part": "*rectangular linen shade",
+        "kind": "shade",
+        "on_s": 9.6,
+        "ramp_s": 0.45,
+        "energy": 18,
+        "color": [
+          1,
+          0.87,
+          0.72
+        ],
+        "glow": 0.55,
+        "offset": [
+          -0.025,
+          0,
+          -0.036
+        ],
+        "radius": 0.04
+      }
+    ]
+  }
+}

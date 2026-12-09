@@ -1,0 +1,79 @@
+{
+  "room": "office",
+  "scene": "data/office/appearance_scene.blend",
+  "fps": 24,
+  "seconds": 11,
+  "camera": {
+    "type": "path",
+    "points": [
+      [
+        1.1,
+        -0.35,
+        1.45
+      ],
+      [
+        1.5,
+        -0.15,
+        1.5
+      ],
+      [
+        1.9,
+        -0.45,
+        1.45
+      ]
+    ],
+    "focus_points": [
+      [
+        1.7,
+        1.2,
+        0.65
+      ],
+      [
+        2.9,
+        -0.2,
+        0.55
+      ],
+      [
+        1.8,
+        -1.5,
+        0.65
+      ]
+    ],
+    "ease": true
+  },
+  "actions": [
+    {
+      "type": "slide",
+      "root": "chair_office",
+      "offset": [
+        0.06,
+        -0.1,
+        0
+      ],
+      "yaw_deg": 45,
+      "start": 0.4,
+      "end": 2.4
+    },
+    {
+      "type": "drawer",
+      "root": "cabinet_metal_computer",
+      "leaves": [
+        "cabinet_metal_computer drawer"
+      ],
+      "travel": 0.22,
+      "start": 2.4,
+      "end": 4.8
+    },
+    {
+      "type": "drop",
+      "roots": [
+        "writing_open_book"
+      ],
+      "lift": 0.25,
+      "tilt_deg": 20,
+      "start": 5.6,
+      "lift_end": 6.4,
+      "release": 7.1
+    }
+  ]
+}

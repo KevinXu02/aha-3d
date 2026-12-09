@@ -1,0 +1,8 @@
+{
+  "name": "scene_query",
+  "description": "Find objects/components by name, semantic root or spatial bounds; query evaluated bounding boxes, mesh boundaries and contact surfaces/normals.",
+  "runtime": "blender",
+  "script": "scene_query.py",
+  "usage": "run --script SCRIPT --spec QUERY.json --scene ROOM.blend --blender BLENDER --out NEW_DIRECTORY; spec keys: root_ids, names (glob), contains, bounds, fields, normal, min_alignment, offset, limit",
+  "status": "builtin"
+}

@@ -1,0 +1,98 @@
+"""Video reconstruction stage orchestration: geometry (agent_geometry) -> appearance (compact_materials)."""
+from pathlib import Path
+
+from aha3d.io import file_matches, file_record, read, write, write_frozen
+from aha3d.video_input import frames
+from aha3d.video_input.fixed_inputs import load_inputs
+
+
+def run(config, out, root, *, stage='all'):
+    if stage not in ('geometry', 'appearance', 'all'):
+        raise ValueError('Unknown video pipeline stage: ' + str(stage))
+    root, out = Path(root).resolve(), Path(out).resolve()
+    config = dict(config, project_root=str(root))
+    saved_geometry = out / 'geometry/geometry_result.json'
+    if not saved_geometry.exists() and (out / 'geometry/geometry_partial.json').exists():
+        saved_geometry = out / 'geometry/geometry_partial.json'
+    if stage == 'appearance' and not config.get('source_scene') and not saved_geometry.exists():
+        raise ValueError('Appearance stage needs existing geometry or source_scene')
+    runtime = config.get('runtime')
+    if not runtime:
+        name = config.get('runtime_name', 'local')
+        path = root / 'configs/runtimes' / (name + '.local.json')
+        runtime = read(path if path.exists() else path.with_name(name + '.json'))
+    config['runtime'] = runtime
+    out.mkdir(parents=True, exist_ok=True)
+    frame_path = config.get('frames')
+    if frame_path:
+        frame_path = Path(frame_path)
+        if frame_path.is_dir():
+            frame_path /= 'manifest.json'
+    else:
+        if not config.get('pi3x'):
+            raise ValueError('Provide frames/cameras or a prepared Pi3X input bundle')
+        source = Path(config['pi3x']) / 'inputs.json'
+        meta = read(source)
+        if config.get('video') and Path(config['video']).resolve() != Path(meta['source']).resolve():
+            raise ValueError('Configured video differs from the prepared Pi3X source')
+        frame_path = out / 'source_frames/manifest.json'
+        if not frame_path.exists():
+            frames.extract(source, frame_path.parent)
+    data = load_inputs(frame_path, config['cameras'])
+    if not config.get('frames'):
+        meta = read(Path(config['pi3x']) / 'inputs.json')
+        video = Path(meta['source']).resolve()
+        if (Path(data.manifest['source']).resolve() != video
+                or not file_matches(video, meta.get('source_file'))
+                or not file_matches(video, data.manifest.get('source_file'))
+                or [f['source_frame'] for f in data.frames] != meta['frame_indices']):
+            raise ValueError('Prepared Pi3X/video frame identity changed')
+    binding = dict(config=config, control='fixed_video', inputs=data.binding,
+                   reference=file_record(config['reference']) if config.get('reference') else None)
+    bound = out / 'pipeline_binding.json'
+    if bound.exists() and read(bound) != binding:
+        raise ValueError('Pipeline configuration or input binding changed; use a new output')
+    write_frozen(bound, binding)
+    normalized = out / 'observations.json'
+    observations = dict(data.manifest, frames=data.frames)
+    if not normalized.is_file() or read(normalized) != observations:
+        write(normalized, observations)
+    config['frames'] = str(normalized)
+    config['cameras'] = str(data.cameras_path)
+    result = dict(control='fixed_video', frames=len(data.frames), input_binding=data.binding)
+    if stage in ('geometry', 'all'):
+        geometry_config = dict(config, **config.get('geometry', {}))
+        from aha3d.video_input import agent_geometry
+        result['geometry'] = agent_geometry.run(geometry_config, out / 'geometry', root)
+        if (result['geometry'].get('status') != 'completed_G' and
+                result['geometry'].get('handoff', {}).get('integrity') != 'valid'):
+            result['status'] = result['geometry'].get('status', 'partial_G')
+            write(out / ('%s_result.json' % stage), result)
+            return result
+    if stage in ('appearance', 'all'):
+        geometry = result.get('geometry')
+        if stage == 'appearance' and saved_geometry.exists():
+            saved = read(saved_geometry)
+            if not config.get('source_scene') or saved.get('scene') == config['source_scene']:
+                if not saved.get('scene') or (saved.get('status') != 'completed_G' and
+                        saved.get('handoff', {}).get('integrity') != 'valid'):
+                    raise ValueError('Saved geometry has no usable scene for appearance')
+                geometry = saved
+        source_scene = geometry['scene'] if geometry else config['source_scene']
+        if geometry and geometry.get('candidate'):
+            from aha3d.video_input import agent_tools
+            agent_tools.candidate(geometry['candidate'], load_inputs(config['frames'], config['cameras']))
+        if geometry and source_scene == geometry['scene'] and not file_matches(source_scene, geometry.get('scene_file')):
+            raise ValueError('Saved geometry changed before appearance')
+        from aha3d.video_input import compact_materials
+        appearance_config = dict(config, **config.get('appearance', {}))
+        appearance_config.update(
+            source_scene=source_scene,
+            frames=str(normalized),
+            cameras=str(data.cameras_path),
+            geometry_result=geometry or config.get('geometry_result'),
+            appearance_metrics=config.get('appearance_metrics') or runtime.get('appearance_metrics'),
+        )
+        result['appearance'] = compact_materials.run(appearance_config, out / 'appearance', root)
+    write(out / ('%s_result.json' % stage), result)
+    return result

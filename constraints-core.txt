@@ -1,0 +1,4 @@
+# Scene-reference inference versions.
+torch==2.7.1
+torchvision==0.22.1
+opencv-python-headless==4.11.0.86

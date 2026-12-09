@@ -1,0 +1,217 @@
+"""Native conversation handoff at a completed coverage group boundary."""
+from . import coverage_queue, source_inventory
+from .reconstruction_scripts import native_render_entry
+from .refinement_diagnostics import AUTO_IMAGE_LIMIT
+
+# The last native response's input includes its context, unlike cumulative billing.
+ROTATE_AT_INPUT_TOKENS = 100_000
+
+
+def large_history(thread):
+    native = getattr(thread, 'state', None)
+    calls = native.get('calls', []) if isinstance(native, dict) else []
+    if not calls or not calls[-1].get('attempts'):
+        return False
+    attempt = calls[-1]['attempts'][-1]
+    usage = attempt.get('observed_transport_usage') or attempt.get('usage') or {}
+    return (usage.get('input_tokens') or 0) >= ROTATE_AT_INPUT_TOKENS
+
+
+def switch(state, directory, reviewer=None):
+    """Keep evidence credit and incremental prompt checkpoints with their recipient."""
+    previous = state.get('coverage_conversation', 'decisions')
+    if directory == previous:
+        return
+    if previous != 'decisions' and reviewer is not None:
+        state.setdefault('coverage_usage', {})[previous] = reviewer.usage()
+    saved = state.setdefault('conversation_delivery', {})
+    keys = ('delivered_receipts', 'workflow_context_delivered', 'source_inventory_delivered',
+            'operation_rules_version', 'workflow_prompt_policy')
+    saved[previous] = {k: state.pop(k) for k in keys if k in state}
+    state.update(saved.pop(directory, {}))
+    state.setdefault('delivered_receipts', {})
+    state['coverage_conversation'] = directory
+
+
+def rotate(state, reviewer, number, boundary):
+    """A new controller owns its next receipt and snapshot, never earlier deliveries."""
+    if state.get('coverage_assignment') or not large_history(reviewer):
+        return
+    directory = f'coverage_decisions/{boundary}_{number:05d}'
+    if boundary != 'group':
+        state['controller_conversation'] = directory
+        state['planned_controller'] = directory
+    switch(state, directory, reviewer)
+
+
+def _placement_partners(placements):
+    neighbors = set()
+    for placement in placements:
+        neighbors.update(c['partner'] for c in placement.get('contacts', []))
+        target = (placement.get('support') or {}).get('target')
+        if target:
+            neighbors.add(target)
+    return neighbors
+
+
+def _sources(state, record, scope):
+    coverage = source_inventory.candidate_coverage(state, record)
+    return [r for r in coverage['objects'] if scope.intersection(r['model_root_ids'])]
+
+
+def startup(state, data, config, out, candidate, record):
+    assigned = set(state['coverage_assignment'])
+    source_slots = {i: [] for i in sorted(assigned)}
+    for row in _sources(state, record, assigned):
+        for i in assigned.intersection(row['model_root_ids']):
+            source_slots[i].extend(row['source_slots'])
+    for i, slots in source_slots.items():
+        slots.extend(state['parent_diagnostics'].get(i, {}).get('slots', []))
+        source_slots[i] = list(dict.fromkeys(s for s in slots if type(s) is int and 0 <= s < len(data.frames)))
+    # One primary view per root before filling the preview from the remaining slots.
+    slots = list(dict.fromkeys([v[0] for v in source_slots.values() if v] +
+                               [s for v in source_slots.values() for s in v]))[:AUTO_IMAGE_LIMIT]
+    packet = dict(candidate=candidate, scene=record['scene'], scripts_latest_first=state['assignment_scripts'],
+                  script_note='Open scene for the merged or adopted geometry. Base and edit scripts describe recorded contributions.',
+                  adopted_from=record.get('native_submission', {}).get('path'),
+                  shell_layout=(record.get('shell_layout') or config.get('_agent_shell') or {}).get('path'),
+                  authoring_contract=str(out/'preparation/authoring_contract.json'),
+                  native_render_entry=native_render_entry(config, config.get('project_root', out)),
+                  source_slots=source_slots, image_order=slots, source_views=str(out/'source_views.json'),
+                  parent_instructions=state['parent_instructions'], parent_diagnostics=state['parent_diagnostics'], parent_findings=state['parent_findings'],
+                  reference_policy='Parent diagnostics are read-only references. No inherited receipt authority or visual review. Run diagnose for your own receipt.',
+                  calls=dict(edit_scene={'candidate':candidate, 'instructions':'describe edit', 'script_path':'absolute build(ctx) file',
+                                         'edit_scope':{'targets':['assigned ID']}},
+                             adopt_scene={'candidate':candidate, 'scene':'new saved .blend', 'edit_scope':{'targets':['assigned ID']}},
+                             update_coverage={'candidate':candidate, 'dispositions':[{'id':'assigned ID','status':'accepted',
+                                              'issue':'specific issue','reason':'source basis'}], 'close':True},
+                             end_refinement={'candidate':candidate,'reason':'assigned group closed'}))
+    return packet, [data.frames[s]['path'] for s in slots]
+
+
+def child_context(state, out, record, workflow, findings):
+    """Project the verified room audit onto the fixed dispatch assignment before diffing."""
+    candidate = workflow['candidate']
+    ids = set(state['coverage_assignment'])
+    queue = state['coverage_queues'][candidate]
+    rows = state['object_audit'][candidate]['objects']
+    seams = [s for s in queue['seams'] if ids.intersection(s['endpoints'])]
+    scope = ids | _placement_partners(rows.get(i, {}).get('placement', {}) for i in ids)
+    scope.update(i for seam in seams for i in seam['endpoints'])
+
+    # A supported book can depend on an assigned shelf without a reciprocal contact.
+    # Group these incoming support edges by target without expanding a second audit.
+    supported = {}
+    for i, row in rows.items():
+        target = (row.get('placement', {}).get('support') or {}).get('target')
+        if target in ids and i not in scope:
+            supported.setdefault(target, []).append(i)
+    sources = _sources(state, record, scope)
+    dependents = {i for roots in supported.values() for i in roots}
+    related = scope | dependents
+    source_ids = related | {r['id'] for r in sources}
+    local = []
+    for f in findings:
+        kind, identity = f['kind'], f['id']
+        if kind == 'concern':
+            targets = state['concerns'][identity].get('object_ids') or ([identity] if identity in rows else [])
+            if not targets or related.intersection(targets):
+                local.append(f)
+        elif kind == 'omission' and identity in source_ids:
+            local.append(f)
+        elif kind == 'object' and identity in related and (identity in scope or f['status'] != 'pending'):
+            local.append(f)
+    # quality_findings omits supported roots, whose review used to ride in coverage.assigned.
+    local.extend(dict(kind='object', id=i, status='supported', reason=rows[i].get('reason'))
+                 for i in sorted(scope) if rows.get(i, {}).get('status') == 'supported')
+
+    current_report = state['object_audit'][candidate].get('placement', {}).get('report')
+    provenance = dict(candidate=candidate, report=current_report, exceptions={})
+    placement = {}
+    for i in sorted(scope):
+        if measured := rows.get(i, {}).get('placement'):
+            entry = {k: v for k, v in measured.items() if k not in ('candidate', 'report')}
+            for key in ('candidate', 'report'):
+                if measured.get(key) != provenance[key]:
+                    provenance['exceptions'].setdefault(key, {}).setdefault(measured.get(key) or '', []).append(i)
+            if i not in ids:
+                entry['contacts'] = [c for c in measured.get('contacts', []) if c['partner'] in scope]
+            placement[i] = entry
+    # The candidate is shared by all dispositions on this revision. The complete
+    # issue-by-issue recording and inheritance lineage stays in full_state.
+    dispositions = {i: {issue: {k: d[k] for k in ('status', 'reason')} for issue, d in decisions.items()}
+                    for i, decisions in queue['dispositions'].items() if i in ids}
+    coverage = dict(cursor=queue['cursor'], working_parent=queue['working_parent'],
+                    assigned=state['coverage_assignment'], needs_decision=[i for i in queue['needs_decision'] if i in ids],
+                    dispositions=dispositions, cross_group_pairs=seams)
+    packet = dict(candidate=candidate, session=workflow['session'], evidence=workflow['evidence'],
+                  coverage=coverage, placement=placement, supported_roots=supported,
+                  placement_provenance=provenance,
+                  source_slots={r['id']: dict(roots=r['model_root_ids'], slots=r['source_slots'],
+                                origin=r.get('source_slots_origin', 'inventory')) for r in sources if r['source_slots']},
+                  source_views=str(out/'source_views.json'), full_state=str(out/'agent_state.json'))
+    return packet, local
+
+
+def context(state, data, config, out, q, record, workflow, findings):
+    ids = set(coverage_queue.current(q))
+    neighbors = _placement_partners(item['placement'] for item in workflow['coverage']['assigned'].values())
+    revision = state['refinement_session']['revisions'][q['candidate']]
+    diff = revision.get('change_report', {})
+    for neighbor, relations in diff.get('neighbor_reasons', {}).items():
+        if ids.intersection(relations.get('world_near_ids', [])):
+            neighbors.add(neighbor)
+    scope = ids | neighbors
+    sources = _sources(state, record, scope)
+    slots = {s for r in sources for s in r['source_slots']}
+    evidence = state['refinement_session']['evidence'].get(q['candidate'], {})
+    crops = {i: rois for i, rois in evidence.get('baseline_rois', {}).items() if i in scope}
+    slots.update(roi['slot'] for rois in crops.values() for roi in rois)
+    slots = sorted(s for s in slots if 0 <= s < len(data.frames))
+    audit = state.get('object_audit', {}).get(q['candidate'], {}).get('objects', {})
+    packet = dict(candidate=q['candidate'], selected=workflow['session']['selected'], coverage=workflow['coverage'],
+                  roots=[r for r in record['objects'] if r['id'] in scope],
+                  neighbor_placement={i: audit.get(i, {}).get('placement')
+                                      for i in sorted(neighbors - ids)},
+                  source_inventory=sources, source_paths={str(s):data.frames[s]['path'] for s in slots},
+                  reference=config.get('reference'), change_report=diff.get('report'),
+                  cameras=config['cameras'], frames=config['frames'], source_views=str(out/'source_views.json'),
+                  preparation_handoff=state.get('preparation_handoff'), authoring_frame=record.get('authoring_frame'),
+                  shell_layout=record.get('shell_layout'),
+                  appearance={k:v for k,v in config.items() if 'appearance' in k or k == 'lighting_policy'},
+                  source_crops=crops, diagnostic_result=evidence.get('result'),
+                  diagnostics='Use diagnose with exact object_ids, then query_object_evidence for X-ray, depth and crop paths.',
+                  full_state=str(out/'agent_state.json'))
+    scoped = [f for f in findings if f['kind'] in ('concern', 'omission') or f['id'] in scope]
+    # Deliver a representative source view per assigned root; all slots remain addressable.
+    representative = {}
+    for row in sources:
+        valid_slots = [s for s in row['source_slots'] if s in slots]
+        if valid_slots:
+            for i in ids.intersection(row['model_root_ids']):
+                representative.setdefault(i, valid_slots[0])
+    for i in ids.intersection(crops):
+        valid_slots = [roi['slot'] for roi in crops[i] if roi['slot'] in slots]
+        if valid_slots:
+            representative.setdefault(i, valid_slots[0])
+    return packet, scoped, [data.frames[s]['path'] for s in sorted(set(representative.values()))]
+
+
+def usage(main, workers):
+    if not workers:
+        return main
+    all_usage = [main, *workers.values()]
+    result = dict(main=main, coverage_conversations=workers,
+                  accounting_available=all(u.get('accounting_available') for u in all_usage))
+    keys = ('calls', 'input_tokens', 'output_tokens', 'uncached_input_tokens',
+            'cached_input_tokens', 'reasoning_output_tokens')
+    measured = all(u.get('accounting_status') == 'measured' for u in all_usage)
+    result['accounting_status'] = 'measured' if measured else 'reported' if result['accounting_available'] else 'partial'
+    result['known_usage'] = {}
+    for k in keys:
+        known = [u.get(k, u.get('known_usage', {}).get(k)) for u in all_usage]
+        if all(isinstance(v, int) for v in known) and result['accounting_available']:
+            result[k] = sum(known)
+        if any(isinstance(v, int) for v in known):
+            result['known_usage'][k] = sum(v for v in known if isinstance(v, int))
+    return result

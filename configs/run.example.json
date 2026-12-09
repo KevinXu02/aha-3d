@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "name": "example_room",
+  "out": "runs/example_room",
+  "runtime": "configs/runtime.local.json",
+  "input": {
+    "video": null,
+    "frames": null,
+    "cameras": "data/example_room/pi3x/cameras.json",
+    "pi3x": "data/example_room/pi3x",
+    "reference": "data/example_room/pi3x/reference_samples.npz",
+    "source_scene": null
+  },
+  "geometry": {
+    "enabled": true,
+    "model": "gpt-6.2-astra",
+    "reasoning_effort": "high",
+    "coverage_mode": "parallel",
+    "object_coverage": "all",
+    "max_refinement_rounds": 1,
+    "shell_stage": {
+      "enabled": true,
+      "record": null,
+      "model": "gpt-6.2-sol"
+    }
+  },
+  "appearance": {
+    "enabled": true,
+    "mode": "full",
+    "model": "gpt-6.2-sol",
+    "reasoning_effort": "high",
+    "lighting_fit_views": null
+  },
+  "export_browser": {
+    "enabled": false,
+    "bake_lighting": false,
+    "out": null
+  }
+}

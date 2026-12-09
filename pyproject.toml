@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aha3d"
+version = "0.1.0"
+description = "Editable indoor 3D scene reconstruction from video (geometry, materials, lighting, and browser export)"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+pipeline = ["numpy>=1.24", "scipy>=1.10,<2", "Pillow>=10", "opencv-python-headless>=4.10", "imageio-ffmpeg>=0.5",
+            "trimesh>=4", "embreex>=4"]
+metrics = ["open-clip-torch", "lpips", "torch", "torchvision", "Pillow>=10"]
+reference = ["numpy>=1.24", "scipy>=1.10,<2", "Pillow>=10", "open3d>=0.18", "opencv-python-headless>=4.10"]
+dev = ["aha3d[pipeline]"]
+
+docs = ["mkdocs-material>=9.5,<10"]
+
+[project.scripts]
+aha3d = "aha3d.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"aha3d.video_input" = ["assets/lighting_ref_chart.jpg", "assets/material_ref_chart.jpg"]

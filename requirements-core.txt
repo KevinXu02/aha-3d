@@ -1,0 +1,3 @@
+# Install from the repository root.
+-c constraints-core.txt
+-e .[pipeline]

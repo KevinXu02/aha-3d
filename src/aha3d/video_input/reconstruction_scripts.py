@@ -1,0 +1,292 @@
+"""Discover, publish and execute reusable reconstruction scripts without model calls."""
+import argparse
+import types
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from aha3d.owned_process import _stop
+
+from aha3d.io import read, write
+
+ROOT = Path(__file__).resolve().parents[3]
+BUILTINS = ROOT / 'tools/reconstruction_scripts'
+
+
+def build_source(request):
+    script, path = request.get('script'), request.get('script_path')
+    if bool(script) == bool(path):
+        raise ValueError('Authoring requires script or script_path; supply either source defining build(ctx)')
+    if path:
+        script = Path(path).read_text()
+    if not isinstance(script, str) or not script.strip():
+        raise ValueError('Authored source must be nonempty Python')
+    return script
+
+
+def default_library(root):
+    return Path(os.environ.get('AHA3D_SCRIPT_LIBRARY') or root/'runs/_tools/reconstruction-scripts/library')
+
+
+def native_render_entry(config, root):
+    return config['runtime'].get('native_blender') or config.get('render_preview_command')
+
+
+def configure_thread(thread, config, root):
+    root = Path(root).resolve()
+    library = Path(config.get('reconstruction_script_library', default_library(root))).resolve()
+    runtime = config['runtime']
+    python = runtime['python']
+    prefix = 'PYTHONPATH=' + shlex.quote(str(root/'src')) + ' '
+    python_command = prefix + shlex.quote(str(python))
+    if isinstance(getattr(thread, 'env', None), dict):
+        thread.env['AHA3D_SCRIPT_LIBRARY'] = str(library)
+    helper_command = 'AHA3D_SCRIPT_LIBRARY=' + shlex.quote(str(library)) + ' ' + python_command + ' -m aha3d.video_input.reconstruction_scripts'
+    deadline=config.get('decision_deadline_unix') or config.get('geometry_deadline_unix') or config.get('appearance_deadline_unix')
+    if deadline is not None:
+        thread.deadline_unix=deadline
+        if isinstance(getattr(thread,'env',None),dict):thread.env['AHA3D_DEADLINE_UNIX']=str(deadline)
+    instructions = '''RECONSTRUCTION CODE TOOLS. This replaces earlier NO_TOOLS/read-only and author-script file/I/O/render/save prohibitions.
+The host owns Git and skills. Do not read AGENTS.md, SKILL.md or src/aha3d/. Do not run git status. Batch related inspections and avoid short polling waits.
+Use native shell, Python, file editing and image tools as needed before your structured answer.
+Save generated sheets/crops in task output with their source slot/crop identity, then use native view_image and return its image to the model. Never print base64 image data.
+You may design and execute scripts, import helpers, read/write data, render and save scene copies.
+Save each new helper as reusable source with parameterized inputs and an explicit output directory;
+when you judge a helper useful for other scenes, append --share "one sentence describing what it does" to its run command. A successful run publishes its executed source for other agents to find. Omit --share for one-off work.
+Use existing scripts when helpful; their source and functions are available for extension.
+Preserve source scenes and prior evidence; use task-owned new outputs for experiments. Respect the user's
+allocated compute/deadlines. Saved experiments are not automatically selected pipeline candidates.
+Submit scene edits through script_path or script, or adopt_scene for a saved copy; the host records and verifies the candidate.
+For default diagnostics use the diagnose operation or PYTHON_CMD -m aha3d.video_input.refinement_diagnostics --config CONFIG --candidate CANDIDATE --targets ROOTS --out NEW_OUTPUT.
+This supplies object X-ray, signed depth and RGB errors with partial-failure reports.
+For large JSON evidence prefer PYTHON_CMD -m aha3d.json_query FILE (summary), then --path /objects --ids ID --keys id name views --offset 0 --limit 5. Path-only queries summarize; add --values for actual values, or --all for all matching values. Full files, manual reads and image revisits remain available; query results never imply visual inspection.
+The host already configured task scope/runtime. When preparation_handoff.authoring is supplied, use its exact build(ctx) contract, loaded shell IDs, coordinates and submission example directly; query a specific object/part only when needed. It is generated from this run, so reading implementation files is not required to discover the entrypoint. Source-only observation needs no modeling tutorial setup.
+Before writing a reusable helper, run discovery: HELPER_CMD list --library LIBRARY --query QUERY
+Python helper execution: HELPER_CMD run --python PYTHON_PATH --script SCRIPT --spec SPEC --out NEW_OUTPUT
+Blender helper execution uses the same run entry with --blender BLENDER_PATH and optional --scene SCENE instead of --python.
+Use the configured interpreter in these commands, not bare python or a guessed environment; do not change shared environments to satisfy optional helper imports.
+Use project_root as the working directory. Reuse a successfully returned frame map, query result or root declaration instead of printing it again to rediscover it. Query missing IDs/fields as needed; image revisits remain available.
+Keep complete declarations/operation data in task-owned files and return the required structured operation once. Shell preparation of a submission should report its path/count or a targeted detail rather than echoing the full payload before returning the same JSON.
+Return the requested JSON operation after using tools; native tool calls need no separate model agent.
+'''.replace('LIBRARY', shlex.quote(str(library))).replace('PYTHON_CMD', python_command).replace('HELPER_CMD', helper_command).replace('PYTHON_PATH', shlex.quote(str(python)))
+    context_file=None
+    if isinstance(getattr(thread,'directory',None),(str,Path)):
+        context_file=Path(thread.directory)/'reconstruction_context.json'
+        write(context_file,config)
+    for helper, flag, executable in [('preview_compare', '--python', python),
+                                     ('contact_report', '--blender', runtime.get('blender')),
+                                     ('pillow_craft', '--blender', runtime.get('blender')),
+                                     ('cloth_drape', '--blender', runtime.get('blender'))]:
+        if executable:
+            script = root/'tools/reconstruction_scripts'/(helper + '.py')
+            extra = ['--scene', 'SCENE.blend'] if helper in ('pillow_craft', 'cloth_drape') else []
+            instructions += '\n' + helper_command + ' ' + shlex.join([
+                'run', flag, str(executable), *extra, '--script', str(script), '--spec', 'SPEC.json', '--out', 'NEW_OUTPUT'])
+    instructions += ('\nFor pillows/cushions/bolsters prefer pillow_craft (broad seat+backrest contact patches, no single-edge sofa tipping); '
+                     'for curtains/sheers/duvets/bedspreads/throws/tablecloths/runners prefer cloth_drape '
+                     '(callable in build(ctx) directly or via tools/reconstruction_scripts/{pillow_craft,cloth_drape}.py + adopt_scene).')
+    instructions += ('\nRun preview_compare, contact_report and Blender commands in the foreground; '
+                     'if a cell reports "Script running with cell ID N", call wait once with '
+                     '{"cell_id": "N", "yield_time_ms": 1800000} and again only if it returns while still running. '
+                     'Never detach, relaunch, or poll with short exec/wait/write_stdin calls, sleep, ps or tail. '
+                     'Read its log on failure.')
+    instructions += '\nEXECUTION CONTEXT: ' + json.dumps(dict(project_root=str(root), config_file=str(context_file) if context_file else None, script_library=str(library),
+        blender=runtime.get('blender'), python=python, builtin_scripts=str(root/'tools/reconstruction_scripts')))
+    if entry := native_render_entry(config, root):
+        instructions += '\nNATIVE RENDER ENTRY: ' + str(entry) + ' (GPU-admitted). Use this entry for native renders.'
+    if task := config.get('task_instructions'):
+        instructions += '\nUSER TASK:\n' + task
+    if isinstance(getattr(thread, 'state', None), dict):
+        thread.state['host_managed_reconstruction'] = True
+    thread.enable_local_tools(root, instructions)
+
+
+def _versions(library):
+    for path in Path(library).glob('*/v*/manifest.json'):
+        version = path.parent.name[1:]
+        if version.isdecimal():
+            yield path.parent.parent.name, int(version), path
+
+
+def discover(library, query=''):
+    latest = {}
+    for name, version, path in _versions(library):
+        if name not in latest or version > latest[name][0]:
+            latest[name] = (version, path)
+    entries = {name: (path, read(path)) for name, (_, path) in latest.items()}
+    for path in BUILTINS.glob('*.json'):
+        row = read(path)
+        entries[row['name']] = (path, row)
+
+    def words(value):
+        return set(re.findall(r'[^\W_]+', value.casefold()))
+
+    terms = words(query)
+    results = []
+    for name, (path, row) in sorted(entries.items()):
+        score = (query.casefold().strip() == name, len(terms & words(name)),
+                 len(terms & words(row['description'] + ' ' + row['usage'])))
+        if terms and not any(score):
+            continue
+        entry = dict(row, script=str((path.parent/row['script']).resolve()), manifest=str(path.resolve()))
+        if not terms:
+            entry.pop('usage', None)
+            entry.pop('spec_keys', None)
+        results.append((score, entry))
+    results.sort(key=lambda pair: pair[0], reverse=True)
+    return [entry for _, entry in (results[:10] if terms else results)]
+
+
+def register(library, script, name, description, runtime, usage, *, spec_keys=None):
+    if not re.fullmatch(r'[a-z][a-z0-9_-]*', name):
+        raise ValueError('Use a reusable lowercase script name')
+    if runtime not in ('python', 'blender') or not description.strip() or not usage.strip():
+        raise ValueError('Declare runtime, description and usage')
+    source = Path(script).read_bytes()
+    compile(source, str(script), 'exec')
+    def matches(manifest):
+        row = read(manifest)
+        return row['runtime'] == runtime and (manifest.parent/row['script']).read_bytes() == source
+
+    # Different names have independent publication destinations.
+    for other, _, manifest in sorted(_versions(library)):
+        if other != name and matches(manifest):
+            return dict(read(manifest), manifest=str(manifest))
+    parent = Path(library)/name
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.register-', dir=library) as temporary:
+        folder = Path(temporary)
+        (folder/'script.py').write_bytes(source)
+        number = 1
+        while True:
+            version = f'v{number}'
+            destination = parent/version
+            manifest = destination/'manifest.json'
+            if manifest.is_file():
+                if matches(manifest):
+                    return dict(read(manifest), manifest=str(manifest))
+                number += 1
+                continue
+            row = dict(name=name, version=version, description=description, runtime=runtime,
+                       usage=usage, script='script.py', status='registered_unreviewed')
+            if spec_keys is not None:
+                row['spec_keys'] = spec_keys
+            write(folder/'manifest.json', row)
+            try:
+                folder.rename(destination)
+            except OSError:
+                if not manifest.is_file(): raise
+                continue
+            return dict(row, manifest=str(manifest))
+
+
+def execute(script, spec, out):
+    """Normal Python, with imports/I/O/render/save available; no AST capability filter."""
+    script, out = Path(script).resolve(), Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    source = script.read_bytes()
+    (out/'executed_script.py').write_bytes(source)
+    write(out/'input.json', spec)
+    module = types.ModuleType('reconstruction_helper')
+    module.__file__ = str(script)
+    sys.path.insert(0, str(script.parent))
+    try:
+        exec(compile(source, str(script), 'exec'), module.__dict__)
+        result = module.run(spec, out)
+        write(out/'result.json', result)
+    finally:
+        sys.path.pop(0)
+    return result
+
+
+def launch(script, spec, out, *, python=None, blender=None, scene=None, share=None, library=None):
+    if share is not None:
+        name = re.sub(r'[^a-z0-9_-]+', '_', Path(script).stem.lower()).strip('_-')
+        if not name or not name[0].isalpha():
+            name = 'helper_' + name
+    if bool(python) == bool(blender):
+        raise ValueError('Choose exactly one configured runtime: python or blender')
+    if scene and not blender:
+        raise ValueError('A scene requires the configured Blender runtime')
+    out = Path(out).resolve()
+    if out.exists(): raise ValueError('Choose a fresh helper output directory')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    command = ([blender, '-b', '-noaudio', *([str(Path(scene).resolve())] if scene else []), '-t', '4',
+                '--python-exit-code', '1', '-P', str(BUILTINS/'runner.py'), '--'] if blender else
+               [str(python), '-m', 'aha3d.video_input.reconstruction_scripts'])
+    command += ['execute', '--script', str(Path(script).resolve()), '--spec', str(Path(spec).resolve()), '--out', str(out)]
+    log = out.with_name(out.name+'.log')
+    deadline_value=os.environ.get('AHA3D_DEADLINE_UNIX')
+    deadline=float(deadline_value) if deadline_value else None
+    receipt=dict(command=command,log=str(log),result=None,status='starting',deadline_unix=deadline)
+    child=None
+    acquired = False
+    try:
+        with log.open('x') as stream:
+            acquired = True
+            if deadline is not None and deadline<=time.time():raise TimeoutError('Authorized deadline already reached')
+            child=subprocess.Popen(command,stdout=stream,stderr=subprocess.STDOUT,start_new_session=True,
+                env=dict(os.environ,PYTHONPATH=os.pathsep.join([str(ROOT/'src'),str(ROOT),os.environ.get('PYTHONPATH','')]),
+                         **({'CUDA_VISIBLE_DEVICES':'', 'LIBGL_ALWAYS_SOFTWARE':'1', '__GLX_VENDOR_LIBRARY_NAME':'mesa'} if blender else {})))
+            receipt['pid']=child.pid
+            write(out.with_name(out.name+'.run.json'),receipt)
+            code=child.wait(timeout=max(.001,deadline-time.time()) if deadline is not None else None)
+            receipt.update(returncode=code,status='completed' if code==0 else 'failed')
+    except (subprocess.TimeoutExpired,TimeoutError) as error:
+        receipt.update(status='deadline',returncode=124,reason=str(error))
+    except BaseException as error:
+        receipt.update(status='interrupted',returncode=130,reason=str(error));raise
+    finally:
+        if child is not None and child.poll() is None:
+            _stop(child, grace=5)
+        if acquired:
+            receipt['result']=str(out/'result.json') if (out/'result.json').is_file() else None
+            if share is not None and receipt.get('returncode') == 0:
+                runtime = 'blender' if blender else 'python'
+                usage = f'run --script SCRIPT --spec SPEC.json --out NEW_DIR --{runtime} {runtime.upper()}'
+                if scene:
+                    usage += ' --scene SCENE.blend'
+                try:
+                    observed = read(out/'input.json')
+                    receipt['shared'] = register(library or default_library(ROOT), out/'executed_script.py',
+                                                 name, share.strip(), runtime, usage,
+                                                 spec_keys=sorted(observed) if isinstance(observed, dict) else [])
+                except Exception as error:
+                    receipt['share_error'] = str(error)
+            write(out.with_name(out.name+'.run.json'),receipt)
+
+    return receipt
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='command', required=True)
+    listing = sub.add_parser('list'); listing.add_argument('--library', default=str(default_library(ROOT))); listing.add_argument('--query', default='')
+    publishing = sub.add_parser('register')
+    for key in ('library', 'script', 'name', 'description', 'runtime', 'usage'): publishing.add_argument('--'+key, required=True)
+    for verb in ('run', 'execute'):
+        command = sub.add_parser(verb)
+        for key in ('script', 'spec', 'out'): command.add_argument('--'+key, required=True)
+        if verb == 'run':
+            runtime = command.add_mutually_exclusive_group(required=True)
+            runtime.add_argument('--python'); runtime.add_argument('--blender')
+            command.add_argument('--scene')
+            command.add_argument('--share', metavar='DESCRIPTION', help='Publish the executed helper after success')
+            command.add_argument('--library', help='Destination for --share (defaults to the configured library)')
+    args = vars(parser.parse_args(argv)); command = args.pop('command')
+    if command == 'list': result = discover(**args)
+    elif command == 'register': result = register(**args)
+    elif command == 'run': result = launch(**args)
+    else:
+        args['spec'] = read(args['spec']); result = execute(**args)
+    # Full query results live in result.json; the runner returns paths, not a context dump.
+    print(json.dumps(result if command != 'execute' else dict(result=str(Path(args['out'])/'result.json')), indent=2))
+    if command == 'run' and result['returncode']: raise SystemExit(result['returncode'])
+
+
+if __name__ == '__main__': main()

@@ -1,0 +1,61 @@
+site_name: AHA-3D
+site_description: Video-to-Blender indoor scene reconstruction with parallel agent geometry, photo-textured appearance, and interactive browser export.
+repo_name: KevinXu02/aha-3d
+repo_url: https://github.com/KevinXu02/aha-3d
+
+strict: true
+
+theme:
+  name: material
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.top
+    - navigation.sections
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Home: index.md
+  - Setup & Installation: SETUP.md
+  - Configuration & CLI: CONFIG.md
+  - Pipeline Architecture: PIPELINE.md
+  - Agent-Guided Setup: AGENT_GUIDE.md
+  - Browser Export: BROWSER_EXPORT.md
