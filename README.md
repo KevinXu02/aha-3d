@@ -1,6 +1,8 @@
 # AHA-3D
 
 <p>
+  <a href="https://kevinxu02.github.io/real2sim-indoor-site/aha3d/"><img alt="Project Page" src="https://img.shields.io/badge/Project-Page-green?style=for-the-badge"></a>
+  <a href="https://arxiv.org/abs/2612.15487"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-2612.15487-b31b1b?style=for-the-badge&logo=arxiv&logoColor=white"></a>
   <a href="docs/index.md"><img alt="Docs" src="https://img.shields.io/badge/Docs-read-blue?style=for-the-badge"></a>
   <a href="configs/run.example.json"><img alt="Example config" src="https://img.shields.io/badge/Example_config-run.example.json-teal?style=for-the-badge"></a>
 </p>
