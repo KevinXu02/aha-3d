@@ -201,6 +201,22 @@ aha-3d/
 └── docs/ & mkdocs.yml               User & developer documentation (GitHub Pages ready)
 ```
 
+## Citation
+
+If you find AHA-3D useful in your research, please cite:
+
+```bibtex
+@misc{xu2026aha3d3dbasedfeedbackrefinement,
+      title={AHa-3D: 3D-Based Feedback and Refinement Loop for Agentic Real2Sim},
+      author={Congrong Xu and Siyuan Bian and Jun Gao},
+      year={2026},
+      eprint={2612.15487},
+      archivePrefix={arXiv},
+      primaryClass={cs.CV},
+      url={https://arxiv.org/abs/2612.15487},
+}
+```
+
 ## License
 
 Project-authored code and skills are licensed under the [Apache License 2.0](LICENSE). See [DISTRIBUTION.md](DISTRIBUTION.md) for scope and [THIRD_PARTY.md](THIRD_PARTY.md) for external models and dependencies obtained separately.
