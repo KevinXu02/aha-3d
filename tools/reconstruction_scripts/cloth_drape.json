@@ -3,6 +3,7 @@
   "runtime": "blender",
   "status": "builtin",
   "script": "cloth_drape.py",
+  "quick_reference": "Use the shared spec and item keys in pillow_craft. Cloth items add thickness_m?. Curtains accept header_span_m?,fullness?,pleats?,max_depth_m?,pool_m? and a two-point guide_m that can replace pose. Throws accept a guide_m polyline and require pose. Duvets, bedspreads, tablecloths and runners accept cut? (rectangle|ellipse). Duvets also accept turnback_stripe?. Set kind to curtain|duvet|bedspread|throw|tablecloth|runner and size_m to [cut width, cut length].",
   "description": "Create or replace artist-manner closed-manifold cloth and fabric items: pleated curtains, drapes, sheers, bed duvets, quilts, bedspreads, blankets, draped sofa throws, tablecloths and table runners conformed to measured supports.",
   "usage": "run --blender BLENDER --scene ROOM.blend --script SCRIPT --spec SPEC.json --out NEW_OUTPUT (or import cloth_drape from aha3d.blender.soft_furnishings in build(ctx)). Spec keys: items (list of {id, mode:create|replace, kind:curtain|duvet|bedspread|throw|tablecloth|runner, size_m:[cut_width_m,cut_length_m], thickness_m?, frame?:world|room, pose:{origin_m:[x,y,z], yaw_deg?, x_axis?, y_axis?}, support:root_id|{root_id,mesh?}, header_span_m? (curtain), guide_m? (throw spine or 2-pt curtain header), cut?:rectangle|ellipse, turnback_stripe?:bool, obstacles?:[], material?, trim_material?, semantic_class?, seed?:0}), optional candidate/blend, layout_path. Saves out/room.blend ready for adopt_scene."
 }

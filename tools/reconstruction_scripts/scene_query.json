@@ -3,6 +3,7 @@
   "description": "Find objects/components by name, semantic root or spatial bounds; query evaluated bounding boxes, mesh boundaries and contact surfaces/normals.",
   "runtime": "blender",
   "script": "scene_query.py",
+  "quick_reference": "Use --scene. Optional filters: root_ids, names (globs), contains (case-insensitive name substring), bounds ([[xmin,ymin,zmin],[xmax,ymax,zmax]] in world scene units). fields accepts a list of bounds|surfaces|boundary|transform. For surfaces use normal and min_alignment. Paginate objects with offset and limit, and surfaces with surface_offset and surface_limit (also caps open boundary edges).",
   "usage": "run --script SCRIPT --spec QUERY.json --scene ROOM.blend --blender BLENDER --out NEW_DIRECTORY; spec keys: root_ids, names (glob), contains, bounds, fields, normal, min_alignment, offset, limit",
   "status": "builtin"
 }

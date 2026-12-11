@@ -77,6 +77,14 @@ def scale_box(box, scale):
     return [box[0] * scale[0], box[1] * scale[1], box[2] * scale[0], box[3] * scale[1]]
 
 
+def diagnostic_frame_directory(directory, size):
+    return Path(directory) / ('%dx%d' % size)
+
+
+def diagnostic_frame_path(frame, directory):
+    return directory / ('%06d_%s.png' % (frame['source_frame'], file_key(frame['path'])))
+
+
 class DiagnosticFrames:
     """Resize a source frame when a diagnostic first asks for its slot."""
 
@@ -96,7 +104,7 @@ class DiagnosticFrames:
         if slot in self.cache:
             return self.cache[slot]
         frame = self.source[slot]
-        path = self.directory / ('%06d_%s.png' % (frame['source_frame'], file_key(frame['path'])))
+        path = diagnostic_frame_path(frame, self.directory)
         if not path.exists():
             with NamedTemporaryFile(dir=self.directory, suffix='.png', delete=False) as stream:
                 partial = Path(stream.name)
@@ -123,7 +131,7 @@ class DiagnosticInputs:
         self.size, self.scale = diagnostic_scale(data.size)
         for name in ('frames_path', 'cameras_path', 'manifest', 'cameras', 'binding'):
             setattr(self, name, getattr(data, name))
-        folder = Path(directory) / ('%dx%d' % self.size)
+        folder = diagnostic_frame_directory(directory, self.size)
         self.frames = DiagnosticFrames(data.frames, self.size, folder)
 
     def K(self, slot):

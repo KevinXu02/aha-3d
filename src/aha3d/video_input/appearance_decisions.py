@@ -30,6 +30,11 @@ applies, renders, compares, fits and selects; do not edit scenes, render, run Bl
   apply checks per operation and the Blender geometry preflight on the stage input (CPU, about 20 s for 300
   operations) and prints every failing operation with its fix. Fix or remove each failing operation: otherwise it
   is left out of the apply, or it fails its whole keyframe group.
+- JOB WAITING: start each exec cell with // @exec: {{"yield_time_ms": 60000}}. Set yield_time_ms: 30000 in
+  every tools.exec_command and tools.write_stdin call. While the latest command result has a session_id, call
+  write_stdin with that ID and chars: "" in the same cell. Collect every output chunk and emit them when the
+  command exits. If a cell is still running, call wait with {{"cell_id": "N", "yield_time_ms": 1800000}},
+  using the returned cell ID for N. Call wait again only if it reports the cell is still running. Never poll with short yields.
 - EVIDENCE: the manifest lists the exact paths of this decision (stage input and candidate scenes, apply result,
   comparison report with metrics and sheets, previous proposal, inventory, frame photos). Read them directly; do
   not search src/, docs, skills or assets: the PROPOSAL REFERENCE below lists every field and check. For large JSON

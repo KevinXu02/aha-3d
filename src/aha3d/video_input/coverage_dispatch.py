@@ -2,10 +2,13 @@
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+import fcntl
 from pathlib import Path
 import os
+import shutil
 import subprocess
 import sys
+import time
 import uuid
 
 from aha3d.engine.decision import PendingDecision
@@ -97,6 +100,37 @@ def saved_result(out):
     return None
 
 
+def _startup_failure(out, result, parent):
+    thread_path = out / 'decisions' / 'thread.json'
+    if (not result or result.get('candidate') not in (None, parent)
+            or not (out / 'geometry_partial.json').is_file() or not thread_path.is_file()):
+        return None
+    thread = read(thread_path)
+    calls = thread['calls']
+    if thread['thread'] or any(a.get('completed') or a.get('turn_id') for call in calls for a in call['attempts']):
+        return None
+    # Geometry can turn a DecisionError into a partial without setting worker_failed.
+    errors = [result.get('stop_reason', ''), *(p.get('error', '') for call in calls for p in call.get('payloads', []))]
+    if any(marker in error for error in errors if isinstance(error, str) and error for marker in (
+            'codex app-server exited', 'codex app-server closed its',
+            'codex app-server did not answer initialize', 'codex app-server did not answer thread/start',
+            'No locks available (os error 37)')):
+        return thread
+    return None
+
+
+def _reset_startup_failure(out, retry_path, retry):
+    thread_path = out / 'decisions' / 'thread.json'
+    for name in retry['reset_calls']:
+        attempt_dir = thread_path.parent / name
+        if attempt_dir.is_dir():
+            shutil.rmtree(attempt_dir)
+    thread_path.unlink(missing_ok=True)
+    write(out / 'agent_state.json', retry['initial_state'], compact=True)
+    (out / 'geometry_partial.json').unlink(missing_ok=True)
+    write(retry_path, dict(startup_retries=retry['startup_retries']))
+
+
 def dispatch(config, host, parent, batch, folder, root, instructions=()):
     config = dict(config, max_refinement_rounds=1, coverage_mode='agent')
     code = Path(__file__).resolve().parents[3]
@@ -105,22 +139,52 @@ def dispatch(config, host, parent, batch, folder, root, instructions=()):
     def worker(item):
         index, ids = item
         out = folder / f'group_{index}'
+        out.mkdir(parents=True, exist_ok=True)
+        with (out / '.dispatch.lock').open('a') as ownership:
+            fcntl.flock(ownership, fcntl.LOCK_EX)
+            return run_group(index, ids, out, ownership.fileno())
+
+    def run_group(index, ids, out, ownership):
         row = dict(index=index, ids=ids, directory=str(out))
-        if not (out/'agent_state.json').exists():
-            state = seed(host, parent, ids, instructions)
-            source_inventory.persist(state, out)
-            write(out/'agent_state.json', state, compact=True)
         if (out/'.agent.lock').exists():
             raise PendingChild(f'Coverage child lock at {out}; inspect its owner before resume')
+        state_path = out / 'agent_state.json'
+        if not state_path.exists():
+            state = seed(host, parent, ids, instructions)
+            source_inventory.persist(state, out)
+            write(state_path, state, compact=True)
+        retry_path = out / 'startup_retry.json'
+        retry = read(retry_path) if retry_path.exists() else dict(startup_retries=0)
+        if 'reset_calls' in retry:
+            _reset_startup_failure(out, retry_path, retry)
         result = saved_result(out)
-        if result is None:
+        while True:
+            startup_failure = _startup_failure(out, result, parent)
+            if startup_failure is not None and retry['startup_retries'] == 0:
+                if 'initial_state' not in retry:
+                    retry['initial_state'] = seed(host, parent, ids, instructions)
+                retry.update(startup_retries=1,
+                             reset_calls=[Path(call['directory']).name for call in startup_failure['calls']])
+                # Commit the reset intent before changing any worker state.
+                write(retry_path, retry, compact=True)
+                _reset_startup_failure(out, retry_path, retry)
+                with (out/'worker.log').open('a') as log:
+                    log.write('\nRetrying coverage worker after app-server startup failure.\n')
+                time.sleep(3)
+                result = None
+            if result is not None:
+                break
+            if not retry_path.exists():
+                retry['initial_state'] = read(state_path)
+                write(retry_path, retry, compact=True)
             config_path = out/'worker_config.json'
             if not config_path.exists():
                 write(config_path, config)
             try:
                 with (out/'worker.log').open('a') as log:
+                    # The child retains ownership if its dispatcher dies before .agent.lock is created.
                     proc = subprocess.run([config['runtime']['python'], '-m', __name__, str(out), str(root)],
-                                          cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
+                                          cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT, pass_fds=(ownership,))
             except OSError as error:
                 return dict(row, status='failed', reason=str(error), usage={})
             if proc.returncode == 75 or (out/'.agent.lock').exists():
@@ -134,7 +198,7 @@ def dispatch(config, host, parent, batch, folder, root, instructions=()):
                 and queue.get('cursor') == 1 and all(queue['dispositions'].get(i) for i in ids)):
             return dict(row, status='closed', candidate=result['candidate'], usage=result['usage'],
                         dispositions={i: queue['dispositions'][i] for i in ids})
-        return dict(row, status='failed' if result.get('worker_failed') else 'open',
+        return dict(row, status='failed' if result.get('worker_failed') or startup_failure else 'open',
                     reason=result.get('stop_reason', 'Group was not closed'),
                     usage=result.get('usage', {}))
 
@@ -179,7 +243,7 @@ def summarize(rows):
     return summary
 
 
-def _pack_repairs(ids, links, open_rows, tail, furniture_units=(), *, penetrations=frozenset(), depths=None):
+def _pack_repairs(ids, links, open_rows, tail, furniture_units=(), *, centers=None, penetrations=frozenset(), depths=None):
     """Pack larger components first, breaking ties by refreshed queue order."""
     neighbors = defaultdict(set)
     for a, b in links:
@@ -196,9 +260,10 @@ def _pack_repairs(ids, links, open_rows, tail, furniture_units=(), *, penetratio
             for a, b in zip(members, members[1:]):
                 neighbors[a].add(b)
                 neighbors[b].add(a)
-        for unit in coverage_queue.connected_components(pending, neighbors, key=str):
-            if furniture.intersection(unit):
-                focused.extend(coverage_queue.split_large(unit))
+        units = [unit for unit in coverage_queue.connected_components(pending, neighbors, key=str)
+                 if furniture.intersection(unit)]
+        focused = [piece for unit in coverage_queue._pack_furniture(units, centers or {}, penetrations, furniture_units)
+                   for piece in coverage_queue.split_large(unit)]
         assigned = {i for unit in focused for i in unit}
         ids = [i for i in ids if i not in assigned]
         open_rows = [g for g in open_rows if assigned.isdisjoint(g)]
@@ -361,6 +426,7 @@ def apply(state, candidate, record, rows):
     pairs = [(code, a, b) for code, a, b, _ in q['measurements']]
     penetrations = coverage_queue.penetration_roots(objects, audit, pairs)
     q['groups'] = prefix + _pack_repairs(repairs, links, open_rows, [g for g in tail if g], q['furniture_units'],
+                                         centers=coverage_queue._centers(record, revision),
                                          penetrations=penetrations, depths=repair_priorities.routed(state, candidate))
     q['cursor'] = len(prefix)
     if closed:

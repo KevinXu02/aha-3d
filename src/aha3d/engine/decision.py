@@ -5,17 +5,24 @@ applies the decision. Tool transport exchanges successive requests in a single
 app-server turn. The other transports start or resume a turn per decision.
 Validated decisions are recorded by name for resuming an interrupted stage.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from datetime import datetime
+from fnmatch import fnmatch
 import atexit
 import fcntl
 import itertools
 import json
+import logging
+import math
 import os
 from pathlib import Path
 import selectors
+import shutil
 import signal
 import subprocess
+import tempfile
 import time
+import tomllib
 
 from aha3d.io import file_record, now, read, write
 from aha3d.engine.budget import BudgetStop
@@ -33,6 +40,18 @@ Return the complete corrected JSON answer for the same request (same schema). Ch
 what the rejection requires.'''
 
 CAPACITY = ('at capacity', 'rate limit', 'overloaded', 'temporarily unavailable')
+
+CODEX_RUNTIME = (
+    'sessions', 'archived_sessions', 'log', 'logs', '*.log', '*.log.*', 'tmp', '.tmp', 'shell_snapshots',
+    'cache', 'models_cache.json', 'plugins', 'packages', 'memories',
+    'history.jsonl', 'session_index.jsonl', 'thread-writer-locks', 'db-backups', 'app-server-*', 'ipc',
+    'installation_id', 'version.json', '.*_migration', 'tui-thread-reference-capabilities',
+    '*.sqlite*', '*.db*', '*.lock*', '*.pid',
+)
+
+LOCAL_FILESYSTEMS = {'ext2/ext3', 'xfs', 'btrfs', 'tmpfs', 'ramfs', 'overlayfs', 'zfs', 'f2fs'}
+TURN_END = ('task_complete', 'turn_complete', 'turn_aborted')
+LOGGER = logging.getLogger(__name__)
 
 DECISION_TOOL = dict(type='function', name='submit_decision',
                      description='Submit the JSON answer to the current request (answer_json "" before the first request); '
@@ -62,6 +81,12 @@ class DecisionError(ValueError):
     pass
 
 
+class AppServerShutdownError(DecisionError):
+    def __init__(self, server):
+        super().__init__(f'Could not reap codex app-server PID {server.process.pid}; see {server.transcript}.stderr')
+        self.server = server
+
+
 class PendingDecision(RuntimeError):
     def __init__(self, name, directory):
         super().__init__(f"Decision {name} in {directory} is recorded as running; "
@@ -71,6 +96,100 @@ class PendingDecision(RuntimeError):
 def _text_sha256(text):
     import hashlib
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def _local_codex_home():
+    for candidate in ('/var/tmp', None, '/tmp', '/dev/shm'):
+        root = candidate or tempfile.gettempdir()
+        if not os.access(root, os.W_OK | os.X_OK):
+            continue
+        kind = subprocess.run(['stat', '-f', '-c', '%T', '--', root], capture_output=True, text=True)
+        if kind.returncode == 0 and kind.stdout.strip() in LOCAL_FILESYSTEMS:
+            try:
+                return Path(tempfile.mkdtemp(prefix=f'aha3d-codex-{os.getuid()}-', dir=root))
+            except OSError:
+                continue
+    raise DecisionError('No writable node-local temporary filesystem for Codex')
+
+
+def _complete_rollout_size(stream):
+    end = stream.seek(0, os.SEEK_END)
+    while end:
+        start = max(0, end - 4096)
+        stream.seek(start)
+        newline = stream.read(end - start).rfind(b'\n')
+        if newline >= 0:
+            return start + newline + 1
+        end = start
+    return 0
+
+
+def _rollout_rank(path, checkpoint):
+    with path.open('rb') as stream:
+        length = _complete_rollout_size(stream)
+        mtime = os.fstat(stream.fileno()).st_mtime_ns
+        if not checkpoint:
+            return True, length, mtime
+        kinds, key, identity = checkpoint
+        needle = identity.encode()
+        stream.seek(0)
+        remaining = length
+        while remaining and (line := stream.readline(remaining)):
+            remaining -= len(line)
+            if needle not in line or not line.endswith(b'\n'):
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            payload = event.get('payload') if isinstance(event, dict) else None
+            if isinstance(payload, dict) and payload.get('type', event.get('type')) in kinds and payload.get(key) == identity:
+                return True, length, mtime
+        return False, length, mtime
+
+
+def _select_rollout(paths, checkpoint):
+    source, (has_checkpoint, length, _) = max(
+        ((path, _rollout_rank(path, checkpoint)) for path in paths),
+        key=lambda candidate: candidate[1], default=(None, (False, 0, 0)))
+    if has_checkpoint and length:
+        return source, length
+
+
+def _copy_rollout(source, target, *, length):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=target.parent, prefix='.rollout-')
+    try:
+        with os.fdopen(fd, 'wb') as stream, source.open('rb') as rollout:
+            rollout.seek(0)
+            while length:
+                block = rollout.read(min(length, 1 << 20))
+                if not block:
+                    raise OSError(f'Codex rollout was truncated while copying {source}')
+                stream.write(block)
+                length -= len(block)
+        os.replace(temporary, target)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _toml_string(value):
+    return json.dumps(value, ensure_ascii=False).replace('\x7f', r'\u007f')
+
+
+def _toml_value(value):
+    if isinstance(value, str):
+        return _toml_string(value)
+    if isinstance(value, dict):
+        entries = (f'{_toml_string(key)} = {_toml_value(item)}' for key, item in value.items())
+        return '{' + ', '.join(entries) + '}'
+    if isinstance(value, list):
+        return '[' + ', '.join(map(_toml_value, value)) + ']'
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, (int, float)):
+        return repr(value)
+    return value.isoformat()
 
 
 class OutputGuardError(DecisionError):
@@ -136,16 +255,25 @@ class AppServer:
 
     def __init__(self, command, *, cwd, env, transcript, experimental=False):
         self.transcript = Path(transcript)
+        self.closing = False
+        self.selector = None
         self.stderr = open(str(transcript) + '.stderr', 'ab')
-        self.process = subprocess.Popen(list(map(str, command)), cwd=cwd, env=dict(os.environ, **env), stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=self.stderr, start_new_session=True)
-        atexit.register(self.close)
-        self.selector = selectors.DefaultSelector()
-        self.selector.register(self.process.stdout, selectors.EVENT_READ)
-        self.buffer, self.ids = b'', itertools.count(1)
-        capabilities = dict(experimentalApi=True) if experimental else {}
-        self.request('initialize', dict(clientInfo=dict(name='aha3d-fixed', version='1'), capabilities=capabilities), timeout=120)
-        self.send(dict(method='initialized'))
+        try:
+            self.process = subprocess.Popen(list(map(str, command)), cwd=cwd, env=dict(os.environ, **env), stdin=subprocess.PIPE,
+                                            stdout=subprocess.PIPE, stderr=self.stderr, start_new_session=True)
+        except BaseException:
+            self.stderr.close()
+            raise
+        try:
+            self.selector = selectors.DefaultSelector()
+            self.selector.register(self.process.stdout, selectors.EVENT_READ)
+            self.buffer, self.ids = b'', itertools.count(1)
+            capabilities = dict(experimentalApi=True) if experimental else {}
+            self.request('initialize', dict(clientInfo=dict(name='aha3d-fixed', version='1'), capabilities=capabilities), timeout=120)
+            self.send(dict(method='initialized'))
+        except BaseException:
+            self.close()
+            raise
 
     def alive(self):
         return self.process.poll() is None
@@ -156,8 +284,11 @@ class AppServer:
 
     def send(self, message):
         self.log('out', message)
-        self.process.stdin.write((json.dumps(message) + '\n').encode())
-        self.process.stdin.flush()
+        try:
+            self.process.stdin.write((json.dumps(message) + '\n').encode())
+            self.process.stdin.flush()
+        except BrokenPipeError as error:
+            raise DecisionError('codex app-server closed its input; see %s.stderr' % self.transcript) from error
 
     def read(self, deadline):
         """The next message, or None at the deadline."""
@@ -169,7 +300,7 @@ class AppServer:
                     return None
                 continue
             chunk = os.read(self.process.stdout.fileno(), 1 << 20)
-            if not chunk and not self.alive():
+            if not chunk:
                 raise DecisionError('codex app-server closed its output; see %s.stderr' % self.transcript)
             self.buffer += chunk
         line, self.buffer = self.buffer.split(b'\n', 1)
@@ -221,7 +352,7 @@ class AppServer:
                 try:
                     self.send(dict(id=next(self.ids), method='turn/interrupt',
                                    params=dict(threadId=thread, turnId=identity)))
-                except OSError as error:
+                except (OSError, DecisionError) as error:
                     reason += '; interrupt delivery failed: ' + str(error)[:200]
             raise error_type(reason + '; interrupt requested once, incomplete output is not a decision')
 
@@ -281,15 +412,27 @@ class AppServer:
         return found
 
     def close(self):
-        if self.alive():
-            try:
+        self.closing = True
+        try:
+            # EOF gives the server a chance to flush its rollout and exit on its own.
+            with suppress(OSError):
                 self.process.stdin.close()
-                self.process.wait(timeout=20)
-            except (OSError, subprocess.TimeoutExpired):
-                os.killpg(self.process.pid, signal.SIGTERM)
-                self.process.wait(timeout=20)
-        self.process.stdout.close()
-        self.stderr.close()
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(self.process.pid, sig)
+                else:
+                    return
+            self.process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise AppServerShutdownError(self) from error
+        finally:
+            for resource in (self.selector, self.process.stdin, self.process.stdout, self.stderr):
+                if resource is not None:
+                    with suppress(OSError):
+                        resource.close()
 
 
 def app_turn(found):
@@ -320,6 +463,10 @@ class Thread:
         self.path = self.directory / 'thread.json'
         self.codex, self.disable, self.timeout, self.env, self.waits = codex, tuple(disable), timeout, env or {}, capacity_waits
         self.server, self.pending = None, None
+        self._base_codex_home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser().resolve()
+        self._codex_home = None
+        self._owns_codex_home = False
+        self._unpublished_rollout = False
         self._producer_lock = None
         self.deadline_unix = deadline_unix
         from aha3d.engine.answer_guard import limit
@@ -440,45 +587,211 @@ class Thread:
         return [*flags, '-c', 'approval_policy="never"', '-c', 'sandbox_mode="%s"' % self.sandbox, '-c', 'project_doc_max_bytes=0',
                 '-c', 'model_reasoning_effort="%s"' % self.state['effort']]
 
+    def _rollouts(self, sessions, thread_id=None):
+        return list(sessions.glob(f'*/*/*/rollout-*-{thread_id or self.thread_id}.jsonl'))
+
+    def _explicit_codex_home(self):
+        return (self.workdir / Path(self.env['CODEX_HOME']).expanduser()).resolve()
+
+    def _link_codex_config(self):
+        for source in self._base_codex_home.iterdir():
+            if not any(fnmatch(source.name, pattern) for pattern in CODEX_RUNTIME):
+                (self._codex_home / source.name).symlink_to(source)
+        try:
+            with (self._base_codex_home / 'config.toml').open('rb') as stream:
+                config = tomllib.load(stream)
+        except (FileNotFoundError, tomllib.TOMLDecodeError):
+            return
+        relocated = False
+        for table in (config, *config.get('profiles', {}).values()):
+            for key, value in table.items():
+                if not key.endswith(('instructions_file', 'prompt_file')) or not isinstance(value, str):
+                    continue
+                relative = Path(os.path.normpath(value))
+                if relative.is_absolute():
+                    continue
+                if '..' in relative.parts:
+                    table[key] = str((self._base_codex_home / value).resolve())
+                    relocated = True
+                    continue
+                source, target = self._base_codex_home / relative, self._codex_home / relative
+                if source.is_file() and not target.is_file():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.symlink_to(source)
+        if relocated:
+            target = self._codex_home / 'config.toml'
+            contents = ''.join(f'{_toml_string(key)} = {_toml_value(value)}\n' for key, value in config.items())
+            target.unlink()
+            target.write_text(contents, encoding='utf-8')
+
+    def _prepare_codex_home(self):
+        if self._codex_home is None:
+            if 'CODEX_HOME' in self.env:
+                self._codex_home = self._explicit_codex_home()
+                self._codex_home.mkdir(parents=True, exist_ok=True)
+            else:
+                self._codex_home = _local_codex_home()
+                self._owns_codex_home = True
+            atexit.register(self.close)
+            if self._owns_codex_home and self._base_codex_home.is_dir():
+                self._link_codex_config()
+        rollout = self._restore_rollout()
+        if self._owns_codex_home and self.state.get('codex_home') != str(self._codex_home):
+            self.state['codex_home'] = str(self._codex_home)
+            self._save()
+        return rollout
+
+    def _restore_rollout(self):
+        if not self.thread_id:
+            return None
+        sessions = self._codex_home / 'sessions'
+        roots = [sessions]
+        if self._owns_codex_home:
+            recorded = self.state.get('codex_home')
+            if recorded and Path(recorded) != self._codex_home:
+                roots.append(Path(recorded) / 'sessions')
+            roots.append(self._base_codex_home / 'sessions')
+        matches = {path: root for root in roots for path in self._rollouts(root)}
+        standalone = self.directory / 'rollout.jsonl'
+        candidates = [*matches, standalone] if self._owns_codex_home and standalone.is_file() else matches
+        checkpoint = self.state.get('last_checkpoint')
+        selected = _select_rollout(candidates, checkpoint)
+        if selected is None:
+            raise DecisionError(f'No Codex rollout for {self.thread_id} in {sessions} with checkpoint {checkpoint}')
+        source, length = selected
+        if source in matches:
+            target = sessions / source.relative_to(matches[source])
+            if source == target and source.stat().st_size == length:
+                return target
+        else:
+            # A standalone copy has no date path. Recover it from the session metadata.
+            with source.open() as stream:
+                meta = json.loads(stream.readline())
+            stamp = datetime.fromisoformat((meta['payload'].get('timestamp') or meta['timestamp']).replace('Z', '+00:00'))
+            name = f'rollout-{stamp:%Y-%m-%dT%H-%M-%S}-{self.thread_id}.jsonl'
+            target = sessions / stamp.strftime('%Y/%m/%d') / name
+        _copy_rollout(source, target, length=length)
+        if not _select_rollout([target], checkpoint):
+            raise DecisionError(f'Restored Codex rollout at {target} is missing checkpoint {checkpoint}')
+        return target
+
+    def _rollout_checkpoint(self, thread_id, checkpoint):
+        sessions = self._codex_home / 'sessions'
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                if selected := _select_rollout(self._rollouts(sessions, thread_id), checkpoint):
+                    return selected
+            except OSError as error:
+                raise DecisionError(f'Could not sync Codex rollout in {sessions}: {error}') from error
+            if time.monotonic() >= deadline:
+                raise DecisionError(f'Could not sync Codex rollout for {thread_id} in {sessions}: checkpoint unavailable')
+            time.sleep(0.05)
+
+    def _publish_rollout(self, source, length, checkpoint):
+        if self._owns_codex_home:
+            target = self._base_codex_home / source.relative_to(self._codex_home)
+            try:
+                source_rank = (True, length, source.stat().st_mtime_ns)
+                if target.exists() and source_rank < _rollout_rank(target, checkpoint):
+                    return
+                _copy_rollout(source, target, length=length)
+                if not _select_rollout([target], checkpoint):
+                    raise DecisionError(f'Published Codex rollout at {target} is missing checkpoint {checkpoint}')
+            except OSError as error:
+                raise DecisionError(f'Could not sync Codex rollout from {source} to {target}: {error}') from error
+
+    def _sync_rollouts(self, *, checkpoint=None):
+        if self._codex_home is not None and self.thread_id:
+            required = checkpoint or self.state.get('last_checkpoint')
+            source, length = self._rollout_checkpoint(self.thread_id, required)
+            self._publish_rollout(source, length, required)
+            if checkpoint:
+                self.state['last_checkpoint'] = checkpoint
+                self._save()
+
     def session(self):
         """The stage's app-server process; a restarted controller resumes the recorded thread."""
-        if self.server and self.server.alive():
-            return self.server
-        tool = self.state['transport'] == 'tool'
-        self.server = AppServer([self.codex, 'app-server', *self.config()], cwd=self.workdir, env=self.env,
-                                transcript=self.directory / 'app_server.jsonl', experimental=tool)
-        self.pending = None
-        if self.thread_id:
-            self.server.request('thread/resume', dict(threadId=self.thread_id, cwd=str(self.workdir),
-                **(dict(sandbox=self.sandbox, approvalPolicy='never') if self.state.get('local_tools') else {})))
-        else:
-            start = dict(model=self.state['model'], cwd=str(self.workdir), sandbox=self.sandbox, approvalPolicy='never')
-            if tool:
-                start['dynamicTools'] = [DECISION_TOOL]
-            result = self.server.request('thread/start', start)
-            self.state['thread'] = result['thread']['id']
-            self._save()
-        return self.server
-
-    def close(self):
-        if self.server and self.server.alive() and self.pending is not None:
-            # End the decision turn: the model replies once and the turn completes.
-            try:
-                self.server.send(dict(id=self.pending['id'], result=dict(success=True, contentItems=[dict(
-                    type='inputText', text=json.dumps(dict(request='STAGE COMPLETE. Reply with the single word done.', images=[])))])))
-                deadline = time.monotonic() + 300
-                while True:
-                    message = self.server.read(deadline)
-                    if message is None or message.get('method') == 'turn/completed':
-                        break
-                    self.server.handle(message, None)
-            except DecisionError:
-                pass
-            self.pending = None
         if self.server:
+            if self.server.alive() and not self.server.closing:
+                return self.server
             self.server.close()
             self.server = None
-        self._release_producer_lock()
+        self.pending = None
+        rollout = self._prepare_codex_home()
+        tool = self.state['transport'] == 'tool'
+        # Config overrides also keep state local when the base config or environment sets these paths.
+        flags = ['-c', 'sqlite_home=' + json.dumps(str(self._codex_home)),
+                 '-c', 'log_dir=' + json.dumps(str(self._codex_home / 'log'))]
+        env = dict(self.env, CODEX_HOME=str(self._codex_home))
+        resume_path = dict(path=str(rollout)) if rollout and len(self._rollouts(self._codex_home / 'sessions')) > 1 else {}
+        try:
+            server = AppServer([self.codex, 'app-server', *self.config(), *flags], cwd=self.workdir, env=env,
+                               transcript=self.directory / 'app_server.jsonl', experimental=tool or bool(resume_path))
+        except AppServerShutdownError as error:
+            self.server = error.server
+            raise
+        self.server = server
+        try:
+            if self.thread_id:
+                server.request('thread/resume', dict(threadId=self.thread_id, cwd=str(self.workdir), **resume_path,
+                    **(dict(sandbox=self.sandbox, approvalPolicy='never') if self.state.get('local_tools') else {})))
+            else:
+                start = dict(model=self.state['model'], cwd=str(self.workdir), sandbox=self.sandbox, approvalPolicy='never')
+                if tool:
+                    start['dynamicTools'] = [DECISION_TOOL]
+                result = server.request('thread/start', start)
+                identity = result['thread']['id']
+                if not self._rollouts(self._codex_home / 'sessions', identity):
+                    # Naming materializes a new, empty rollout without starting a model turn.
+                    server.request('thread/name/set', dict(threadId=identity, name='AHA-3D decisions'))
+                checkpoint = (('session_meta',), 'id', identity)
+                source, length = self._rollout_checkpoint(identity, checkpoint)
+                self._unpublished_rollout = True
+                self._publish_rollout(source, length, checkpoint)
+                self.state.update(thread=identity, last_checkpoint=checkpoint)
+                self._save()
+                self._unpublished_rollout = False
+        except BaseException:
+            server.close()
+            self.server = None
+            raise
+        return server
+
+    def close(self):
+        try:
+            if self.server and self.server.alive() and self.pending is not None:
+                # End the decision turn: the model replies once and the turn completes.
+                try:
+                    self.server.send(dict(id=self.pending['id'], result=dict(success=True, contentItems=[dict(
+                        type='inputText', text=json.dumps(dict(request='STAGE COMPLETE. Reply with the single word done.', images=[])))])))
+                    deadline = time.monotonic() + 300
+                    while True:
+                        message = self.server.read(deadline)
+                        if message is None or message.get('method') == 'turn/completed':
+                            break
+                        self.server.handle(message, None)
+                except DecisionError:
+                    pass
+        finally:
+            self.pending = None
+            try:
+                if self.server:
+                    self.server.close()
+                    self.server = None
+                self._sync_rollouts()
+                if self._owns_codex_home and not self._unpublished_rollout:
+                    shutil.rmtree(self._codex_home)
+                self._codex_home = None
+                self._owns_codex_home = False
+                self._unpublished_rollout = False
+                atexit.unregister(self.close)
+            except (OSError, DecisionError):
+                LOGGER.exception('Codex home retained for recovery at %s', self._codex_home)
+                raise
+            finally:
+                if self.server is None or not self.server.alive():
+                    self._release_producer_lock()
 
     def _turn(self, call, record, text, images):
         started = time.monotonic()
@@ -520,6 +833,7 @@ class Thread:
             if message.get('method') == 'item/tool/call' and message['params'].get('tool') == 'submit_decision':
                 return message
             if message.get('method') == 'turn/completed':
+                self._sync_rollouts(checkpoint=(TURN_END, 'turn_id', message['params']['turn']['id']))
                 return None
 
     def _tool_turn(self, call, record, text, images):
@@ -544,6 +858,8 @@ class Thread:
             server.send(dict(id=self.pending['id'], result=dict(success=True, contentItems=[dict(type='inputText', text=json.dumps(request))])))
             self.pending = self._await_call(server, found, deadline)
             if self.pending is not None:
+                # Rollout readers inspect tool output while this long-lived turn is paused.
+                self._sync_rollouts(checkpoint=(('function_call',), 'call_id', self.pending['params']['callId']))
                 break
         log.write_text('\n'.join(json.dumps(m, separators=(',', ':')) for m in [dict(type='thread.started', thread_id=self.thread_id), *found]) + '\n')
         usage = {}
@@ -651,7 +967,6 @@ class Thread:
                            images=len(images), completed=status == 'completed', transport='app-server', at=now())
             if self.state.get('tool_instructions_policy'):
                 self._note_compactions(record, attempt, found)
-            self._save()
             if self.budget:
                 completed = next((m['params']['turn']['id'] for m in reversed(found)
                                   if m.get('method') == 'turn/completed'), None)
@@ -661,6 +976,7 @@ class Thread:
                     self.budget.settle(ticket, completed, totals)
                 else:
                     self.budget.retain(ticket, completed, 'Model turn ended as '+str(status)+'; final coverage unknown')
+            self._sync_rollouts(checkpoint=(TURN_END, 'turn_id', progress.value['turn_id']))
             if status == 'completed' and answer:
                 return answer
             if any('max_output_tokens' in json.dumps(m).lower() for m in found if m.get('method') in ('error','turn/completed')):
@@ -714,6 +1030,10 @@ class Thread:
                 self.state['calls'] = saved['calls']
                 if saved['thread']:
                     self.state['thread'] = saved['thread']
+                if 'codex_home' in saved:
+                    self.state['codex_home'] = saved['codex_home']
+                if 'last_checkpoint' in saved:
+                    self.state['last_checkpoint'] = saved['last_checkpoint']
             yield
         finally:
             if self.server is None or not self.server.alive():
@@ -740,12 +1060,15 @@ class Thread:
             record.update(status='retry_authorized', retry_authorized_at=now())
             self._save()
 
-    def ask(self, name, prompt, schema, *, images=(), validate=None, corrections=1, model=None, resync=False):
+    def ask(self, name, prompt, schema, *, images=(), validate=None, corrections=1, model=None, resync=False,
+            response_instructions='', payload_schema=None):
         """Return the validated answer of decision NAME; a validated answer is never paid for again."""
         with self._producer():
-            return self._ask(name, prompt, schema, images, validate, corrections, model, resync)
+            return self._ask(name, prompt, schema, images, validate, corrections, model, resync,
+                             response_instructions, payload_schema)
 
-    def _ask(self, name, prompt, schema, images, validate, corrections, model, resync):
+    def _ask(self, name, prompt, schema, images, validate, corrections, model, resync,
+             response_instructions, payload_schema):
         managed = self.state.get('host_managed_reconstruction')
         instructions = self.state.get('tool_instructions') if self.state.get('local_tools') else None
         # Opt-in (enable_local_tools resend=...): instructions only when due, per attempt below.
@@ -765,14 +1088,21 @@ class Thread:
             raise DecisionError('Cached decision model changed; use a new output')
         if record and record['status'] == 'validated':
             return read(record['answer'])
+        # A saved managed prompt already includes the response instructions.
+        if not record or not managed:
+            prompt += response_instructions
         if record:
             if record['status'] == 'running':
                 raise PendingDecision(name, self.directory)
             if record['status'] != 'retry_authorized':
                 raise DecisionError('Decision %s ended as %s; explicitly resume_failed after its producer stops' % (name, record['status']))
             call = Path(record['directory'])
-            if read(call/'schema.json') != schema:
+            if not _same_schema(read(call / 'schema.json'), schema):
                 raise DecisionError('Resumed decision schema changed')
+            payload_schema_path = call / 'payload_schema.json'
+            saved_payload_schema = read(payload_schema_path) if payload_schema_path.exists() else None
+            if not _same_schema(saved_payload_schema, payload_schema):
+                raise DecisionError('Resumed decision payload schema changed')
             if managed:
                 prompt = (call/'prompt_base_01.md').read_bytes().decode()
             saved_images = [row['path'] for row in record['images']]
@@ -788,6 +1118,8 @@ class Thread:
             call = self.directory / ('%02d_%s' % (len(self.state['calls']) + 1, name))
             call.mkdir(parents=True, exist_ok=False)
             write(call / 'schema.json', schema)
+            if payload_schema is not None:
+                write(call / 'payload_schema.json', payload_schema)
             if managed:
                 (call/'prompt_base_01.md').write_bytes(prompt.encode())
             record = dict(name=name, directory=str(call), status='running', started_at=now(), attempts=[], model=effective_model,
@@ -826,7 +1158,7 @@ class Thread:
                     failure.recoverable=True
                     raise failure from exc
                 # The images are already in the thread; a correction attaches nothing new.
-                text, attached = CORRECTION.format(error=str(exc)[:2000]), []
+                text, attached = CORRECTION.format(error=str(exc)[:2000]) + response_instructions, []
                 continue
             write(call / 'answer.json', value)
             record.update(status='validated', answer=str(call / 'answer.json'), finished_at=now())
@@ -844,7 +1176,14 @@ class Thread:
             from aha3d.core.token_usage import CACHE_MISS_THRESHOLD, rollout, thread_usage
             if not self.thread_id:
                 return self._reported_usage('Thread has no ID; rollout accounting is unavailable')
-            path = rollout(self.thread_id)
+            if 'CODEX_HOME' in self.env:
+                sessions = self._explicit_codex_home() / 'sessions'
+                selected = _select_rollout(self._rollouts(sessions), self.state.get('last_checkpoint'))
+                if selected is None:
+                    return self._reported_usage('No Codex rollout with the required checkpoint in ' + str(sessions))
+                path, _ = selected
+            else:
+                path = rollout(self.thread_id)
             usage = thread_usage(path, miss_threshold=0)
             rows = usage['cache_misses']
             usage['cache_misses'] = [r for r in rows if r['uncached'] >= CACHE_MISS_THRESHOLD]
@@ -981,6 +1320,108 @@ BOOLEAN = dict(type='boolean')
 
 def array(items):
     return dict(type='array', items=items)
+
+
+DECISION_ENVELOPE = strict_object(dict(decision_kind=STRING, payload_json=STRING))
+_SCHEMA_TYPES = {'object': dict, 'array': list, 'string': str, 'integer': int, 'boolean': bool, 'null': type(None)}
+
+
+def _same_schema(left, right):
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def _validate_schema(value, schema, path='$'):
+    """Validate the JSON Schema keywords used by wrapped decisions."""
+    def matches(kind):
+        if kind != 'number':
+            return type(value) is _SCHEMA_TYPES[kind]
+        try:
+            return type(value) in (int, float) and math.isfinite(value)
+        except OverflowError:
+            return False
+
+    if 'type' in schema:
+        kinds = schema['type']
+        if not any(matches(kind) for kind in ([kinds] if isinstance(kinds, str) else kinds)):
+            raise ValueError(f'{path}: expected type {kinds!r}')
+
+    # The shell review accepts either null or an object describing part changes.
+    if 'anyOf' in schema:
+        for option in schema['anyOf']:
+            try:
+                _validate_schema(value, option, path)
+            except ValueError:
+                continue
+            break
+        else:
+            raise ValueError(f'{path}: does not match any allowed schema')
+
+    if 'enum' in schema and not any(value == item and (type(value) is bool) == (type(item) is bool)
+                                    for item in schema['enum']):
+        raise ValueError(f"{path}: expected one of {schema['enum']!r}")
+    if type(value) is dict:
+        properties = schema.get('properties', {})
+        additional = schema.get('additionalProperties', True)
+        for key in schema.get('required', ()):
+            if key not in value:
+                raise ValueError(f'{path}: missing required property {key!r}')
+        for key, item in value.items():
+            rule = properties.get(key, additional)
+            if rule is False:
+                raise ValueError(f'{path}: unexpected property {key!r}')
+            if isinstance(rule, dict):
+                _validate_schema(item, rule, f'{path}.{key}')
+    elif type(value) is list:
+        if len(value) < schema.get('minItems', 0):
+            raise ValueError(f"{path}: expected at least {schema['minItems']} items")
+        if 'maxItems' in schema and len(value) > schema['maxItems']:
+            raise ValueError(f"{path}: expected at most {schema['maxItems']} items")
+        if 'items' in schema:
+            for index, item in enumerate(value):
+                _validate_schema(item, schema['items'], f'{path}[{index}]')
+    elif type(value) is str:
+        if len(value) < schema.get('minLength', 0):
+            raise ValueError(f"{path}: expected at least {schema['minLength']} characters")
+    elif type(value) in (int, float):
+        if 'minimum' in schema and value < schema['minimum']:
+            raise ValueError(f"{path}: less than the minimum {schema['minimum']}")
+        if 'maximum' in schema and value > schema['maximum']:
+            raise ValueError(f"{path}: greater than the maximum {schema['maximum']}")
+
+
+def _finite_json_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f'Non-finite JSON number {token}')
+    return value
+
+
+def ask_payload(thread, name, prompt, schema, *, validate=None, **kwargs):
+    """Use a stable response schema and record only the validated inner answer."""
+    record = next((c for c in thread.state['calls'] if c['name'] == name), None)
+    if record and not _same_schema(schema, DECISION_ENVELOPE) and _same_schema(
+            read(Path(record['directory']) / 'schema.json'), schema):
+        return thread.ask(name, prompt, schema, validate=validate, **kwargs)
+
+    response_instructions = (
+        f'\nSet decision_kind to {json.dumps(name)}. Return the complete answer as a compact JSON-encoded string '
+        'in payload_json, matching this JSON Schema: ' + json.dumps(schema, separators=(',', ':')))
+
+    def unwrap(answer):
+        _validate_schema(answer, DECISION_ENVELOPE)
+        if answer['decision_kind'] != name:
+            raise ValueError(f'decision_kind must be {name!r}')
+        try:
+            payload = json.loads(answer['payload_json'], parse_float=_finite_json_float,
+                                 parse_constant=_finite_json_float)
+        except ValueError as error:
+            raise ValueError(f'payload_json is not valid JSON: {error}') from error
+        _validate_schema(payload, schema)
+        checked = validate(payload) if validate is not None else None
+        return payload if checked is None else checked
+
+    return thread.ask(name, prompt, DECISION_ENVELOPE, validate=unwrap,
+                      response_instructions=response_instructions, payload_schema=schema, **kwargs)
 
 
 def apply_edits(text, edits):

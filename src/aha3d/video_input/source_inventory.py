@@ -8,7 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from aha3d.engine.decision import DecisionError, STRING, array, strict_object
+from aha3d.engine.decision import DecisionError, STRING, array, ask_payload, strict_object
 from aha3d.io import read, write
 from aha3d.engine.budget import BudgetStop
 
@@ -95,7 +95,7 @@ def prepare(reviewer, state, out, payload, images, model, *, object_coverage=Non
         return
     scope = payload.get('object_coverage', 'all') if object_coverage is None else object_coverage
     try:
-        answer = reviewer.ask(state['decision_prefix']+'_source_inventory',
+        answer = ask_payload(reviewer, state['decision_prefix']+'_source_inventory',
             prompt(scope)+'\nSOURCE: '+json.dumps(payload, separators=(',', ':')), SCHEMA,
             images=images, corrections=0, model=model)
         update(state, dict(upsert=answer['objects'], uncertainties=answer['uncertainties']))

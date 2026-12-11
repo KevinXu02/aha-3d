@@ -39,6 +39,7 @@ def native_render_entry(config, root):
 
 def configure_thread(thread, config, root):
     root = Path(root).resolve()
+    builtin_dir = root/'tools/reconstruction_scripts'
     library = Path(config.get('reconstruction_script_library', default_library(root))).resolve()
     runtime = config['runtime']
     python = runtime['python']
@@ -52,7 +53,7 @@ def configure_thread(thread, config, root):
         thread.deadline_unix=deadline
         if isinstance(getattr(thread,'env',None),dict):thread.env['AHA3D_DEADLINE_UNIX']=str(deadline)
     instructions = '''RECONSTRUCTION CODE TOOLS. This replaces earlier NO_TOOLS/read-only and author-script file/I/O/render/save prohibitions.
-The host owns Git and skills. Do not read AGENTS.md, SKILL.md or src/aha3d/. Do not run git status. Batch related inspections and avoid short polling waits.
+The host owns Git and skills. Do not read AGENTS.md, SKILL.md or src/aha3d/. Do not run git status. Batch related inspections.
 Use native shell, Python, file editing and image tools as needed before your structured answer.
 Save generated sheets/crops in task output with their source slot/crop identity, then use native view_image and return its image to the model. Never print base64 image data.
 You may design and execute scripts, import helpers, read/write data, render and save scene copies.
@@ -78,25 +79,33 @@ Return the requested JSON operation after using tools; native tool calls need no
     if isinstance(getattr(thread,'directory',None),(str,Path)):
         context_file=Path(thread.directory)/'reconstruction_context.json'
         write(context_file,config)
-    for helper, flag, executable in [('preview_compare', '--python', python),
-                                     ('contact_report', '--blender', runtime.get('blender')),
-                                     ('pillow_craft', '--blender', runtime.get('blender')),
-                                     ('cloth_drape', '--blender', runtime.get('blender'))]:
+    instructions += ('\nBuilt-in helper specs (? marks optional JSON keys). Use the commands and spec keys below. '
+                     'Read source when extending a helper. Completed runs write result.json in NEW_OUTPUT.')
+    for helper in ('preview_compare', 'contact_report', 'pillow_craft', 'cloth_drape', 'scene_query'):
+        builtin = read(builtin_dir/f'{helper}.json')
+        runtime_name = builtin['runtime']
+        executable = runtime.get(runtime_name)
         if executable:
-            script = root/'tools/reconstruction_scripts'/(helper + '.py')
-            extra = ['--scene', 'SCENE.blend'] if helper in ('pillow_craft', 'cloth_drape') else []
+            script = builtin_dir/builtin['script']
+            extra = ['--scene', 'SCENE.blend'] if helper in ('pillow_craft', 'cloth_drape', 'scene_query') else []
             instructions += '\n' + helper_command + ' ' + shlex.join([
-                'run', flag, str(executable), *extra, '--script', str(script), '--spec', 'SPEC.json', '--out', 'NEW_OUTPUT'])
+                'run', '--' + runtime_name, str(executable), *extra, '--script', str(script), '--spec', 'SPEC.json', '--out', 'NEW_OUTPUT'])
+            instructions += '\n' + helper + ': ' + builtin['quick_reference']
     instructions += ('\nFor pillows/cushions/bolsters prefer pillow_craft (broad seat+backrest contact patches, no single-edge sofa tipping); '
                      'for curtains/sheers/duvets/bedspreads/throws/tablecloths/runners prefer cloth_drape '
                      '(callable in build(ctx) directly or via tools/reconstruction_scripts/{pillow_craft,cloth_drape}.py + adopt_scene).')
-    instructions += ('\nRun preview_compare, contact_report and Blender commands in the foreground; '
-                     'if a cell reports "Script running with cell ID N", call wait once with '
-                     '{"cell_id": "N", "yield_time_ms": 1800000} and again only if it returns while still running. '
-                     'Never detach, relaunch, or poll with short exec/wait/write_stdin calls, sleep, ps or tail. '
+    instructions += ('\nRun preview_compare, contact_report and Blender commands in the foreground.'
+                     '\nJOB WAITING: start each exec cell with // @exec: {"yield_time_ms": 60000}. '
+                     'Set yield_time_ms: 30000 in every tools.exec_command and tools.write_stdin call. '
+                     'While the latest command result has a session_id, call write_stdin with that ID '
+                     'and chars: "" in the same cell. Collect every output chunk and emit them when '
+                     'the command exits. If a cell reports "Script running with cell ID N", call wait '
+                     'once with {"cell_id": "N", "yield_time_ms": 1800000}, using the returned cell ID '
+                     'for N. Call wait again only if it reports the cell is still running. '
+                     'Never detach, relaunch, or poll with short yields, sleep, ps or tail. '
                      'Read its log on failure.')
     instructions += '\nEXECUTION CONTEXT: ' + json.dumps(dict(project_root=str(root), config_file=str(context_file) if context_file else None, script_library=str(library),
-        blender=runtime.get('blender'), python=python, builtin_scripts=str(root/'tools/reconstruction_scripts')))
+        blender=runtime.get('blender'), python=python, builtin_scripts=str(builtin_dir)))
     if entry := native_render_entry(config, root):
         instructions += '\nNATIVE RENDER ENTRY: ' + str(entry) + ' (GPU-admitted). Use this entry for native renders.'
     if task := config.get('task_instructions'):
@@ -137,6 +146,7 @@ def discover(library, query=''):
         if not terms:
             entry.pop('usage', None)
             entry.pop('spec_keys', None)
+            entry.pop('quick_reference', None)
         results.append((score, entry))
     results.sort(key=lambda pair: pair[0], reverse=True)
     return [entry for _, entry in (results[:10] if terms else results)]

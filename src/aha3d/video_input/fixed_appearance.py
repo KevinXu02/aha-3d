@@ -411,6 +411,14 @@ class Stage:
         elif name == 'd1_lighting_proposal':
             images = [*images, REFERENCE_ASSETS / 'lighting_ref_chart.jpg']
             prompt += LIGHTING_RULES
+        if name in ('d1_lighting_proposal', 'd1_texture_proposal'):
+            record = next((c for c in self.thread.state['calls'] if c['name'] == name), None)
+            resume_proposal = (record and record['status'] == 'retry_authorized'
+                               and read(Path(record['directory']) / 'schema.json') == decisions.file_schema(schema))
+            if not resume_proposal:
+                schema = DECISION
+                prompt += ('\nFor this initial proposal, set action="correct", select_id="", choices_json="", '
+                           'review_json="{}", reason="", and limitations=[].')
         prompt = self._stage_if_needed(prompt, name)
         # Manifest, proposal_path schema and file loader.
         prompt, schema, validate = decisions.prepare(self, name, prompt, schema, validate)

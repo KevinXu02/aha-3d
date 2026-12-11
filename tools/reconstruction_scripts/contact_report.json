@@ -3,6 +3,7 @@
   "runtime": "blender",
   "status": "builtin",
   "script": "contact_report.py",
+  "quick_reference": "Supply candidate (candidate.json) or blend (.blend), roots (subject IDs), and optional frame (Blender timeline) and partners (counterpart IDs). partners filters reported relations. Support rays still consider the complete scene.",
   "description": "Inspect sampled root penetration depths, witnesses and world-down support contacts in CPU Blender.",
   "usage": "run --blender BLENDER --script SCRIPT --spec SPEC.json --out NEW_OUTPUT. Supply candidate (candidate.json) or blend (.blend), roots (subject IDs), optional frame (Blender timeline) and partners (reported counterpart IDs). Support rays consider the complete scene. A filtered-out support target has no reported relation. Physics is off."
 }

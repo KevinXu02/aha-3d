@@ -1,5 +1,7 @@
 """Revision-local scheduling for geometry coverage."""
 from collections import defaultdict
+from itertools import combinations
+from math import dist
 from pathlib import Path
 
 from aha3d.io import read
@@ -46,6 +48,9 @@ def _editable_pair(objects, rows, a, b):
 
 
 GROUP_SIZE = 30
+SMALL_FURNITURE_MAX = 3
+FURNITURE_GROUP_SIZE = 6
+MAX_FURNITURE_MERGE_DIST_M = 2.5
 REOPEN_TOLERANCE_M = 0.003
 
 
@@ -163,6 +168,48 @@ def furniture_units(objects, rows, pairs):
             if not major.isdisjoint(unit)]
 
 
+def _floor_center(unit, centers):
+    known = [center for i in unit if (center := centers.get(i)) is not None]
+    return tuple(sum(c[k] for c in known) / len(known) for k in (0, 1)) if known else None
+
+
+def _pack_furniture(units, centers, penetrations, full_units):
+    """Pack small same-tier furniture units with bounded floor distances."""
+    sizes = {i: len(unit) for unit in full_units for i in unit}
+    original_units = {i: index for index, unit in enumerate(full_units) for i in unit}
+    focused, packed, positions, cluster_centers, owners = [], {}, {}, {}, {}
+    tiers = defaultdict(list)
+    for unit in sorted(map(sorted, units)):
+        # Keep fragments of large units and existing mixed repair assignments focused.
+        if (len(unit) > SMALL_FURNITURE_MAX
+                or any(i not in sizes or sizes[i] > SMALL_FURNITURE_MAX for i in unit)
+                or len({original_units[i] for i in unit}) > 1
+                or (center := _floor_center(unit, centers)) is None):
+            focused.append(unit)
+            continue
+        anchor = unit[0]
+        tiers[not penetrations.isdisjoint(unit)].append(anchor)
+        packed[anchor] = unit
+        positions[anchor] = center
+        cluster_centers[anchor] = [center]
+        owners.update(dict.fromkeys(unit, anchor))
+
+    # Try nearest pairs first, breaking ties by root IDs.
+    for anchors in tiers.values():
+        for distance, a, b in sorted((dist(positions[a], positions[b]), a, b) for a, b in combinations(anchors, 2)):
+            if distance > MAX_FURNITURE_MERGE_DIST_M:
+                break
+            left, right = owners[a], owners[b]
+            if (left != right and len(packed[left]) + len(packed[right]) <= FURNITURE_GROUP_SIZE
+                    and all(dist(p, q) <= MAX_FURNITURE_MERGE_DIST_M
+                            for p in cluster_centers[left] for q in cluster_centers[right])):
+                merged = packed.pop(right)
+                packed[left].extend(merged)
+                cluster_centers[left].extend(cluster_centers.pop(right))
+                owners.update(dict.fromkeys(merged, left))
+    return sorted([*focused, *packed.values()], key=min)
+
+
 def order_groups(groups, units, penetrations, depths):
     from .repair_priorities import rank_key
     furniture = {i for unit in units for i in unit}
@@ -180,11 +227,9 @@ def _draft(ids, objects, rows, centers, pairs, prior_groups, *, furniture=None, 
     if furniture is None:
         furniture = furniture_units(objects, rows, pairs)
     penetrating = penetration_roots(objects, rows, pairs)
-    focused = []
-    for unit in furniture:
-        members = [i for i in unit if i in ids]
-        if members:
-            focused.extend(split_large(members, centers))
+    pending_units = [members for unit in furniture if (members := [i for i in unit if i in ids])]
+    focused = [piece for unit in _pack_furniture(pending_units, centers, penetrating, furniture)
+               for piece in split_large(unit, centers)]
     ids = set(ids).difference(i for group in focused for i in group)
     neighbors = _penetrations(ids, objects, rows, pairs)
     last = max(prior_groups.values(), default=-1) + 1
@@ -210,10 +255,6 @@ def _draft(ids, objects, rows, centers, pairs, prior_groups, *, furniture=None, 
         return root if root != i else None
 
     roots = {i: container(i) for i in ids}
-
-    def position(unit):
-        known = [centers[i] for i in unit if i in centers]
-        return tuple(sum(c[k] for c in known) / len(known) for k in (0, 1)) if known else None
 
     # Keep editable penetration components atomic (only splitting if a component itself exceeds GROUP_SIZE).
     units = [piece for unit in connected_components(ids, neighbors, key=priority)
@@ -250,7 +291,7 @@ def _draft(ids, objects, rows, centers, pairs, prior_groups, *, furniture=None, 
             else:
                 packable.extend(components[idx] for idx in idxs)
         group = []
-        positions = [(unit, position(unit)) for unit in packable]
+        positions = [(unit, _floor_center(unit, centers)) for unit in packable]
         known = [p for _, p in positions if p is not None]
         axis = _longest_floor_axis(known) if known else 0
         positions.sort(key=lambda row: (row[1][axis] if row[1] is not None else float('inf'), row[0]))
@@ -278,11 +319,12 @@ def _draft(ids, objects, rows, centers, pairs, prior_groups, *, furniture=None, 
                 break
         return split(part[:cut]) + split(part[cut:])
 
-    located = [(u, position(u)) for u in units if position(u) is not None]
+    positions = [(unit, _floor_center(unit, centers)) for unit in units]
+    located = [(u, p) for u, p in positions if p is not None]
     regions = split(located) if located else []
     groups = [[i for u, _ in region for i in u] for region in regions]
     loose = []
-    for unit in (u for u in units if position(u) is None):
+    for unit in (u for u, p in positions if p is None):
         if not loose or len(loose[-1]) + len(unit) > GROUP_SIZE:
             loose.append([])
         loose[-1].extend(unit)

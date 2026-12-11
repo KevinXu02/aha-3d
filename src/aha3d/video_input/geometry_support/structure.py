@@ -3,6 +3,7 @@
 The source inventory contains architectural surfaces only. Furniture remains an
 incremental authoring decision. Shell records use the existing {path, file} API.
 """
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import numpy as np
 from aha3d import json_query
 from aha3d.video_input import shell_review_context
 
-from aha3d.engine.decision import DecisionError, STRING, INTEGER, array, strict_object
+from aha3d.engine.decision import DecisionError, STRING, INTEGER, array, ask_payload, strict_object
 from aha3d.engine.geometry import compile_script
 from aha3d.engine.improved import CheckedThread
 from aha3d.io import file_record, lock, read, write, write_frozen
@@ -73,26 +74,27 @@ class Stage:
                 'exclude foreground boards/cabinets and wrong-plane masks. Rebuild supported topology and '
                 'refit from the new evidence; report remaining uncertainty while correcting the room.')
         prompt += getattr(self,'extra_prompt','')
-        # A rejected structured answer is recoverable in this SAME conversation.
-        # Never replay its failed call name or start a fresh author/reviewer.
+        # Allow one new renamed call and recover any retries saved by earlier runs.
         base = self.config.get('_shell_decision_prefix', '') + name
         errors = []
-        from itertools import count
         for attempt in count():
             call = base if attempt == 0 else base + '_format_retry_%02d' % attempt
             prior = next((c for c in self.thread.state.get('calls', []) if c['name'] == call), None)
+            if attempt >= 2 and prior is None:
+                break
             if prior and prior.get('status') == 'rejected':
                 errors.extend(a.get('rejected', '') for a in prior.get('attempts', []) if a.get('rejected'))
                 continue
             correction = ('\nRepair the prior answer format in this same context: ' + json.dumps(errors) +
                 '. Correct only the reported input issue; continue using the same source evidence.') if errors else ''
             try:
-                return self.thread.ask(call, prompt + correction, schema,
+                return ask_payload(self.thread, call, prompt + correction, schema,
                     images=images, validate=validate, model=self.config.get('shell_model', MODEL))
             except DecisionError:
                 failed = next((c for c in self.thread.state.get('calls', []) if c['name'] == call), None)
                 if not failed or failed.get('status') != 'rejected': raise
                 errors.extend(a.get('rejected', '') for a in failed.get('attempts', []) if a.get('rejected'))
+        raise DecisionError(f'Decision {base} rejected after format retry: ' + (errors[-1] if errors else 'invalid answer'))
 
     measurements = _stage_measurements
 

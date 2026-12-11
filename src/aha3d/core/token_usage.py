@@ -39,7 +39,7 @@ def classify(name, code):
     if name in ('wait', 'sleep'):
         return 'wait'
     commands = ' '.join(re.findall(r'cmd:\s*"((?:[^"\\]|\\.)*)"', code)) or code
-    if 'write_stdin' in code and 'cmd:' not in code:
+    if 'write_stdin' in code and 'exec_command' not in code:
         return 'poll'
     if re.fullmatch(r'\s*((tail -n \d+|cat) \S+\.log\s*(&&|;|\\n)?\s*)+', commands.strip()):
         return 'poll'

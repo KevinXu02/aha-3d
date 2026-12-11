@@ -1,10 +1,11 @@
 """Native conversation handoff at a completed coverage group boundary."""
 from . import coverage_queue, source_inventory
+from .fixed_inputs import diagnostic_frame_directory, diagnostic_frame_path, diagnostic_inputs, diagnostic_scale
 from .reconstruction_scripts import native_render_entry
 from .refinement_diagnostics import AUTO_IMAGE_LIMIT
 
 # The last native response's input includes its context, unlike cumulative billing.
-ROTATE_AT_INPUT_TOKENS = 100_000
+ROTATE_AT_INPUT_TOKENS = 180_000
 
 
 def large_history(thread):
@@ -54,12 +55,55 @@ def _placement_partners(placements):
     return neighbors
 
 
+def _placement_entry(identity, measured, provenance, contact_scope=None):
+    if not measured:
+        return measured
+    entry = {k: v for k, v in measured.items() if k not in ('candidate', 'report')}
+    for key in ('candidate', 'report'):
+        value = measured.get(key)
+        if value != provenance[key]:
+            # An empty exception key denotes a missing artifact path (JSON null).
+            provenance['exceptions'].setdefault(key, {}).setdefault(value or '', []).append(identity)
+    if contact_scope is not None:
+        entry['contacts'] = [c for c in measured.get('contacts', []) if c['partner'] in contact_scope]
+    return entry
+
+
+def _authoring_frame(record, candidate):
+    frame = record.get('authoring_frame')
+    if (not isinstance(frame, dict) or 'parts' not in frame
+            or any(key in frame for key in ('path', 'json_pointer', 'parts_omitted', 'parts_count', 'note'))):
+        return frame
+    # A structural edit can carry the frame in its candidate without a shell_layout binding.
+    summary = {key: value for key, value in frame.items() if key != 'parts'}
+    summary.update(path=candidate, json_pointer='/authoring_frame', parts_omitted=True, parts_count=len(frame['parts']),
+                   note='Full shell part polygons omitted; read path#/authoring_frame before shell-polygon-dependent edits.')
+    return summary
+
+
 def _sources(state, record, scope):
     coverage = source_inventory.candidate_coverage(state, record)
     return [r for r in coverage['objects'] if scope.intersection(r['model_root_ids'])]
 
 
-def startup(state, data, config, out, candidate, record):
+def source_previews(data, directory, slots):
+    # Keep tiny attachments at native size despite Blender's four-pixel minimum.
+    if min(data.size) >= 4:
+        data = diagnostic_inputs(data, directory)
+    return [data.frames[s]['path'] for s in slots]
+
+
+def preview_sources(data, directory, sources):
+    """Resolve cached preview names to slots and native paths without opening the images."""
+    size, _ = diagnostic_scale(data.size)
+    if size == data.size or min(data.size) < 4:
+        return {}
+    folder = diagnostic_frame_directory(directory, size)
+    return {str(diagnostic_frame_path(data.frames[slot], folder).resolve()): (slot, native)
+            for slot, native in sources.items()}
+
+
+def startup(state, data, config, out, candidate, record, *, materialize=True):
     assigned = set(state['coverage_assignment'])
     source_slots = {i: [] for i in sorted(assigned)}
     for row in _sources(state, record, assigned):
@@ -78,6 +122,8 @@ def startup(state, data, config, out, candidate, record):
                   authoring_contract=str(out/'preparation/authoring_contract.json'),
                   native_render_entry=native_render_entry(config, config.get('project_root', out)),
                   source_slots=source_slots, image_order=slots, source_views=str(out/'source_views.json'),
+                  source_image_note=('Initial attachments are 720p previews (short edge at most 720 pixels). '
+                                     'Full-resolution native photos are indexed in source_views.'),
                   parent_instructions=state['parent_instructions'], parent_diagnostics=state['parent_diagnostics'], parent_findings=state['parent_findings'],
                   reference_policy='Parent diagnostics are read-only references. No inherited receipt authority or visual review. Run diagnose for your own receipt.',
                   calls=dict(edit_scene={'candidate':candidate, 'instructions':'describe edit', 'script_path':'absolute build(ctx) file',
@@ -86,7 +132,8 @@ def startup(state, data, config, out, candidate, record):
                              update_coverage={'candidate':candidate, 'dispositions':[{'id':'assigned ID','status':'accepted',
                                               'issue':'specific issue','reason':'source basis'}], 'close':True},
                              end_refinement={'candidate':candidate,'reason':'assigned group closed'}))
-    return packet, [data.frames[s]['path'] for s in slots]
+    directory = config.get('_diagnostic_frames') or out / 'diagnostic_frames'
+    return packet, source_previews(data, directory, slots) if materialize and slots else []
 
 
 def child_context(state, out, record, workflow, findings):
@@ -130,13 +177,7 @@ def child_context(state, out, record, workflow, findings):
     placement = {}
     for i in sorted(scope):
         if measured := rows.get(i, {}).get('placement'):
-            entry = {k: v for k, v in measured.items() if k not in ('candidate', 'report')}
-            for key in ('candidate', 'report'):
-                if measured.get(key) != provenance[key]:
-                    provenance['exceptions'].setdefault(key, {}).setdefault(measured.get(key) or '', []).append(i)
-            if i not in ids:
-                entry['contacts'] = [c for c in measured.get('contacts', []) if c['partner'] in scope]
-            placement[i] = entry
+            placement[i] = _placement_entry(i, measured, provenance, None if i in ids else scope)
     # The candidate is shared by all dispositions on this revision. The complete
     # issue-by-issue recording and inheritance lineage stays in full_state.
     dispositions = {i: {issue: {k: d[k] for k in ('status', 'reason')} for issue, d in decisions.items()}
@@ -154,9 +195,11 @@ def child_context(state, out, record, workflow, findings):
 
 
 def context(state, data, config, out, q, record, workflow, findings):
+    candidate = q['candidate']
     ids = set(coverage_queue.current(q))
-    neighbors = _placement_partners(item['placement'] for item in workflow['coverage']['assigned'].values())
-    revision = state['refinement_session']['revisions'][q['candidate']]
+    coverage = workflow['coverage']
+    neighbors = _placement_partners(item['placement'] for item in coverage['assigned'].values())
+    revision = state['refinement_session']['revisions'][candidate]
     diff = revision.get('change_report', {})
     for neighbor, relations in diff.get('neighbor_reasons', {}).items():
         if ids.intersection(relations.get('world_near_ids', [])):
@@ -164,19 +207,24 @@ def context(state, data, config, out, q, record, workflow, findings):
     scope = ids | neighbors
     sources = _sources(state, record, scope)
     slots = {s for r in sources for s in r['source_slots']}
-    evidence = state['refinement_session']['evidence'].get(q['candidate'], {})
+    evidence = state['refinement_session']['evidence'].get(candidate, {})
     crops = {i: rois for i, rois in evidence.get('baseline_rois', {}).items() if i in scope}
     slots.update(roi['slot'] for rois in crops.values() for roi in rois)
     slots = sorted(s for s in slots if 0 <= s < len(data.frames))
-    audit = state.get('object_audit', {}).get(q['candidate'], {}).get('objects', {})
-    packet = dict(candidate=q['candidate'], selected=workflow['session']['selected'], coverage=workflow['coverage'],
+    audit = state.get('object_audit', {}).get(candidate, {})
+    objects = audit.get('objects', {})
+    provenance = dict(candidate=candidate, report=audit.get('placement', {}).get('report'), exceptions={})
+    assigned = {i: dict(item, placement=_placement_entry(i, item['placement'], provenance))
+                for i, item in coverage['assigned'].items()}
+    placements = {i: _placement_entry(i, objects.get(i, {}).get('placement'), provenance)
+                  for i in sorted(neighbors - ids)}
+    packet = dict(candidate=candidate, selected=workflow['session']['selected'], coverage=dict(coverage, assigned=assigned),
                   roots=[r for r in record['objects'] if r['id'] in scope],
-                  neighbor_placement={i: audit.get(i, {}).get('placement')
-                                      for i in sorted(neighbors - ids)},
+                  neighbor_placement=placements, placement_provenance=provenance,
                   source_inventory=sources, source_paths={str(s):data.frames[s]['path'] for s in slots},
                   reference=config.get('reference'), change_report=diff.get('report'),
                   cameras=config['cameras'], frames=config['frames'], source_views=str(out/'source_views.json'),
-                  preparation_handoff=state.get('preparation_handoff'), authoring_frame=record.get('authoring_frame'),
+                  preparation_handoff=state.get('preparation_handoff'), authoring_frame=_authoring_frame(record, candidate),
                   shell_layout=record.get('shell_layout'),
                   appearance={k:v for k,v in config.items() if 'appearance' in k or k == 'lighting_policy'},
                   source_crops=crops, diagnostic_result=evidence.get('result'),
@@ -194,7 +242,8 @@ def context(state, data, config, out, q, record, workflow, findings):
         valid_slots = [roi['slot'] for roi in crops[i] if roi['slot'] in slots]
         if valid_slots:
             representative.setdefault(i, valid_slots[0])
-    return packet, scoped, [data.frames[s]['path'] for s in sorted(set(representative.values()))]
+    representative_slots = sorted(set(representative.values()))
+    return packet, scoped, representative_slots
 
 
 def usage(main, workers):

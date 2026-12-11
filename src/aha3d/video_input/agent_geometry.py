@@ -408,12 +408,13 @@ def prepare_geometry(config, data, state, out, root, modeling_thread):
         write(out / 'agent_state.json', state, compact=True)
 
 
-def initial_modeling_evidence(config, data, state, out, reviewer):
+def initial_modeling_evidence(config, data, state, out, reviewer, *, materialize=True):
     """Only omit source attachments actually supplied to this conversation."""
     if state.get('coverage_assignment'):
         candidate = state['active_candidate']
         source_view_index(config, data, out)
-        return coverage_conversation.startup(state, data, config, out, candidate, read(candidate))
+        return coverage_conversation.startup(state, data, config, out, candidate, read(candidate),
+                                             materialize=materialize)
     payload, images = initial_evidence(config, data, out, reviewer)
     inventory = state.get('source_inventory', {})
     identity = getattr(reviewer, 'state', {}).get('thread')
@@ -423,6 +424,14 @@ def initial_modeling_evidence(config, data, state, out, reviewer):
     if state.get('preparation_handoff'):
         payload = dict(payload, preparation_handoff=read(state['preparation_handoff']))
     return payload, images
+
+
+def conversation_effort(directory, config, out):
+    effort = config.get('reasoning_effort', 'high')
+    if directory.startswith('coverage_decisions/merge_') and effort in ('high', 'xhigh'):
+        thread_path = out / directory / 'thread.json'
+        return read(thread_path)['effort'] if thread_path.is_file() else 'medium'
+    return effort
 
 
 def run(config, out, root, thread=None, executor=None, *, material_feedback=None, continuation_deadline=None, runtime_overrides=None):
@@ -449,7 +458,8 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
         if set(runtime_overrides) - {'runtime', 'gpu_lock', 'blender_timeout'}:
             raise ValueError('Geometry resume may override runtime admission only')
         config = dict(config, **runtime_overrides)
-    config = dict(config, _diagnostic_frames=str(out / 'diagnostic_frames'))  # Share cached RGB previews across diagnostics
+    # Choose a runtime default after freezing the input configuration.
+    config = dict(config, _diagnostic_frames=config.get('_diagnostic_frames') or str(out / 'diagnostic_frames'))
     state_path = out / 'agent_state.json'
     execute = executor or agent_tools.run
     with ExitStack() as resources:
@@ -555,7 +565,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
 
         def open_conversation(directory, supplied=None):
             reviewer = supplied or CheckedThread(out / directory, model=model,
-                effort=config.get('reasoning_effort', 'high'), transport='app-server',
+                effort=conversation_effort(directory, config, out), transport='app-server',
                 budget=config.get('model_budget'), deadline_unix=deadline)
             configure_thread(reviewer, dict(config, decision_deadline_unix=deadline), root)
             if hasattr(reviewer, 'deadline_unix'):
@@ -723,7 +733,8 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     break
                 receipt_images = []
                 if number == 0:
-                    payload, attached = initial_modeling_evidence(config, data, state, out, reviewer)
+                    payload, attached = initial_modeling_evidence(config, data, state, out, reviewer,
+                                                                  materialize=False)
                     label = 'ASSIGNED COVERAGE STARTUP' if state.get('coverage_assignment') else 'INITIAL SOURCE'
                     prompt = RULES + '\n' + label + ': ' + json.dumps(payload, separators=(',', ':'))
                 else:
@@ -791,11 +802,17 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                 decision_name = interrupted['name'] if interrupted else turn_name
                 if unseen and not interrupted:
                     decision_name += '_update_' + unseen[-1]['id']
-                # A legacy cached answer did not receive a newly prepared packet.
                 cached = next((c for c in calls if c['name'] == decision_name and c['status'] == 'validated'), None)
+                # An authorized retry sends the saved prompt and attachment list. Updates
+                # queued since that attempt must still reach a fresh decision before execution.
+                if replay := interrupted or cached:
+                    attached = [row['path'] for row in replay['images']]
+                elif number == 0 and assignment and not material_remaining and payload['image_order']:
+                    attached = coverage_conversation.source_previews(data, config['_diagnostic_frames'], payload['image_order'])
                 findings = workflow.quality_findings(state, current)
                 summary = workflow.summary(config, data, state, findings)
-                sources = []
+                source_by_attachment = {}
+                delivered_sources = []
                 if state.get('coverage_assignment'):
                     summary, findings = coverage_conversation.child_context(
                         state, out, selected_record, summary, findings)
@@ -804,24 +821,50 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     summary['full_state'] = str(state_path)
                 elif group_conversation and current:
                     q = state['coverage_queues'][current]
-                    summary, findings, sources = coverage_conversation.context(
+                    summary, findings, representative_slots = coverage_conversation.context(
                         state, data, config, out, q, selected_record, summary, findings)
+                    sources = {slot: str(Path(data.frames[slot]['path']).resolve()) for slot in representative_slots}
+                    source_by_attachment = {native: (slot, native) for slot, native in reversed(sources.items())}
+                    if attached:
+                        source_by_attachment.update(coverage_conversation.preview_sources(
+                            data, config['_diagnostic_frames'], sources))
                     delivery = state.get('coverage_source_delivery', {}).get(directory, {})
-                    delivered = delivery.get('images', []) if delivery.get('conversation') == conversation else []
-                    source_images = [path for path in dict.fromkeys(sources) if path not in delivered and path not in attached]
-                    source_images = source_images[:max(0, AUTO_IMAGE_LIMIT - len(attached))]
-                    if source_images:
-                        attached = attached + source_images
-                        prompt += '\nCoverage source attachments (in order): ' + json.dumps(source_images)
+                    if delivery.get('conversation') == conversation:
+                        delivered_sources = [str(Path(p).resolve()) for p in delivery.get('images', [])]
+                    if not replay:
+                        already_shown = set(delivered_sources)
+                        for path in attached:
+                            existing = str(Path(path).resolve())
+                            source = source_by_attachment.get(existing)
+                            already_shown.add(source[1] if source else existing)
+                        selected_slots = []
+                        for slot, native in sources.items():
+                            if native not in already_shown:
+                                selected_slots.append(slot)
+                                already_shown.add(native)
+                        selected_slots = selected_slots[:max(0, AUTO_IMAGE_LIMIT - len(attached))]
+                        if selected_slots:
+                            previews = coverage_conversation.source_previews(
+                                data, config['_diagnostic_frames'], selected_slots)
+                            previews = [str(Path(path).resolve()) for path in previews]
+                            attached = attached + previews
+                            source_by_attachment.update((path, (slot, sources[slot]))
+                                                        for slot, path in zip(selected_slots, previews))
+                        entries = []
+                        for path in attached:
+                            attachment = str(Path(path).resolve())
+                            if (source := source_by_attachment.get(attachment)) is not None:
+                                slot, native = source
+                                entries.append(dict(slot=slot, attachment=attachment, native_path=native))
+                        if entries:
+                            prompt += ('\nCoverage source attachments in order (720p previews, short edge at most 720 pixels). '
+                                       'For tools that require native pixels or camera intrinsics, use native_path, source_paths, '
+                                       'or source_views.\n' + json.dumps(entries))
                 context_text, context_checkpoint = ('', None) if cached else refinement_context.prepare(
                     state, out, decision_name, summary, findings, conversation=conversation,
                     reset=context_resync_required, python=config.get('runtime',{}).get('python'))
                 prompt += context_text
                 prompt += agent_inbox.prompt(updates)
-                # An authorized retry sends the saved prompt and attachment list. Updates
-                # queued since that attempt must still reach a fresh decision before execution.
-                if replay := interrupted or cached:
-                    attached = [row['path'] for row in replay['images']]
                 if interrupted:
                     prompt = (Path(interrupted['directory'])/'prompt_base_01.md').read_bytes().decode()
                     unseen = [r for r in unseen if f"[{r['id']}] {r['text']}" in prompt]
@@ -851,14 +894,14 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                 delivered_conversation = getattr(reviewer, 'thread_id', conversation)
                 if not isinstance(delivered_conversation, str):
                     delivered_conversation = conversation
-                shown_paths = {str(Path(p).resolve()) for p in attached}
+                shown_paths = dict.fromkeys(str(Path(p).resolve()) for p in attached)
                 if material_remaining:
                     shown = [p for p in material_remaining if str(Path(p).resolve()) in shown_paths]
                     if shown:
                         pages = material_return.setdefault('deliveries', {}).setdefault(delivered_conversation, {})
                         pages[decision_name] = shown
                         material_remaining = [p for p in material_remaining if p not in shown]
-                source_images = [p for p in sources if str(Path(p).resolve()) in shown_paths]
+                source_images = [source_by_attachment[p][1] for p in shown_paths if p in source_by_attachment]
                 refinement_context.delivered(state, context_checkpoint, conversation=conversation)
                 if context_checkpoint is not None:
                     state['workflow_context_delivered']['conversation'] = delivered_conversation
@@ -867,9 +910,10 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     checkpoint()
                 if source_images:
                     if delivered_conversation != conversation:
-                        delivered = []
+                        delivered_sources = []
                     state.setdefault('coverage_source_delivery', {})[directory] = dict(
-                        conversation=delivered_conversation, images=list(dict.fromkeys([*delivered, *source_images])), decision=decision_name)
+                        conversation=delivered_conversation, images=list(dict.fromkeys([*delivered_sources, *source_images])),
+                        decision=decision_name)
                 source_inventory.delivered(state, inventory_snapshot)
                 agent_inbox.delivered(out, unseen, decision_name)
                 # A message arriving during a long model turn must precede its next

@@ -4,6 +4,7 @@ Snapshots and per-decision packets are immutable. Full findings remain queryable
 unchanged state adds no new text to the persistent conversation.
 """
 import copy
+from difflib import SequenceMatcher
 import json
 import sys
 from pathlib import Path
@@ -14,8 +15,15 @@ from aha3d.json_query import command as query_command
 FORMAT = 'refinement_context_v1'
 
 
+def _row_ids(rows):
+    if not all(isinstance(row, dict) and isinstance(row.get('id'), str) for row in rows):
+        return None
+    ids = [row['id'] for row in rows]
+    return ids if len(set(ids)) == len(ids) else None
+
+
 def _patch(before, after, path=''):
-    if before == after:
+    if before == after and json.dumps(before, sort_keys=True) == json.dumps(after, sort_keys=True):
         return []
     if isinstance(before, dict) and isinstance(after, dict):
         rows = []
@@ -28,6 +36,22 @@ def _patch(before, after, path=''):
             else:
                 rows.extend(_patch(before[key], after[key], child))
         return rows
+    if isinstance(before, list) and isinstance(after, list):
+        old_ids, new_ids = _row_ids(before), _row_ids(after)
+        if old_ids is not None and new_ids is not None:
+            rows = []
+            # Patch later spans first so edits cannot shift earlier array indices.
+            for tag, start, end, new_start, new_end in reversed(
+                    SequenceMatcher(None, old_ids, new_ids, autojunk=False).get_opcodes()):
+                if tag == 'equal':
+                    for index, new_index in zip(range(start, end), range(new_start, new_end)):
+                        rows.extend(_patch(before[index], after[new_index], f'{path}/{index}'))
+                else:
+                    for index in reversed(range(start, end)):
+                        rows.append(dict(op='remove', path=f'{path}/{index}'))
+                    for index, value in enumerate(after[new_start:new_end], start):
+                        rows.append(dict(op='add', path=f'{path}/{index}', value=value))
+            return rows
     return [dict(op='replace', path=path, value=after)]
 
 
@@ -87,7 +111,7 @@ def prepare(state, out, decision, workflow, findings, *, conversation, reset=Fal
     write_frozen(snapshot_path, snapshot)
     previous = state.get('workflow_context_delivered')
     before = _load(previous, conversation)
-    if not reset and before == snapshot:
+    if not reset and before is not None and previous['version'] == version:
         return '', None
     full = reset or before is None
     packet = dict(format=FORMAT, mode='snapshot' if full else 'delta',
@@ -102,7 +126,11 @@ def prepare(state, out, decision, workflow, findings, *, conversation, reset=Fal
             'use detail_query with the configured Python. Add --ids ID --id-key id for a root. '
             'A concern and object may share an ID: read the full array in that case. '
             'Apply deltas only to base_version; request sync_workflow if context is missing. '
+            'Apply workflow_patch operations in order; interpret a numeric pointer token as an index when its parent is an array. '
             'No new packet means unchanged workflow, never visual acceptance.')
+        if 'placement_provenance' in workflow:
+            packet['reading'] += (' Placement provenance defaults apply to measurement rows; '
+                                  'exceptions map artifact paths to root IDs (empty path means null).')
     else:
         packet['workflow_patch'] = _patch(before['workflow'], workflow)
         packet['findings'] = _finding_changes(before['findings'], findings)
