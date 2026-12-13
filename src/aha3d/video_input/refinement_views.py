@@ -3,6 +3,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
+from aha3d.oss_config import geometry_feedback
 from aha3d.io import file_record, read, write
 from . import agent_tools, evidence_display
 
@@ -40,14 +41,14 @@ def _sheet(data, rows, out, context_scale=evidence_display.DEFAULT_CONTEXT_SCALE
     return images
 
 
-def proposal_order(result, identity):
+def proposal_order(result, identity, count):
     """Keep complementary recommendations and offer an unclipped context alternative."""
     ranked = result.get('rankings', {}).get(identity, [])
     by_slot = {row['slot']: row for row in ranked}
     chosen = list(dict.fromkeys(slot for slot in result.get('selections', {}).get(identity, [])
-        if slot in by_slot and by_slot[slot]['visible_samples'] > 0))[:5]
+        if slot in by_slot and by_slot[slot]['visible_samples'] > 0))[:count]
     for row in ranked:
-        if len(chosen) >= 5: break
+        if len(chosen) >= count: break
         if row['visible_samples'] > 0 and row['slot'] not in chosen: chosen.append(row['slot'])
     def clipped(row):
         return bool(row.get('touches_raster_boundary', row.get('clipped', False)))
@@ -55,7 +56,7 @@ def proposal_order(result, identity):
     promoted = None
     if chosen and alternative is not None and all(clipped(by_slot[slot]) for slot in chosen):
         # Keep the highest-priority complementary views; replace only the final recommendation.
-        if len(chosen) >= 5: chosen[-1] = alternative
+        if len(chosen) >= count: chosen[-1] = alternative
         else: chosen.append(alternative)
         promoted = alternative
     raw_ranks = {row['slot']: rank for rank,row in enumerate(ranked, start=1)}
@@ -81,7 +82,8 @@ def propose(config, data, request, out, root, *, shared_ranking=None):
     """Rank once; subsequent pages reuse exact candidate/source-bound ranking."""
     allowed = {'candidate', 'object_ids', 'offset', 'limit', 'ranking_receipt', 'context_scale'}
     context_scale = evidence_display.context_scale(request.get('context_scale', evidence_display.DEFAULT_CONTEXT_SCALE))
-    ids, offset, limit = request.get('object_ids'), request.get('offset', 0), request.get('limit', 5)
+    count = geometry_feedback(config)['view_candidates_per_object']
+    ids, offset, limit = request.get('object_ids'), request.get('offset', 0), request.get('limit', count)
     if (set(request)-allowed or not isinstance(ids, list) or len(ids) != 1
             or not isinstance(ids[0], str)):
         raise ValueError('View proposals require candidate and exactly one complete object root')
@@ -105,7 +107,7 @@ def propose(config, data, request, out, root, *, shared_ranking=None):
     else:
         if shared_ranking is None:
             raw = agent_tools.run('suggest_views', config, data,
-                dict(candidate=candidate, object_ids=ids, slots=list(range(len(data.frames))), count=5),
+                dict(candidate=candidate, object_ids=ids, slots=list(range(len(data.frames))), count=count),
                 out/'ranking', root)
             suggest_receipt = str(out/'ranking/receipt.json')
         else:
@@ -121,10 +123,10 @@ def propose(config, data, request, out, root, *, shared_ranking=None):
     if (raw['operation'] != 'suggest_views' or raw['candidate_id'] != record['candidate_id']
             or raw['request'].get('candidate') != candidate
             or not set(ids).issubset(raw['request'].get('object_ids', []))
-            or raw['request'].get('count') != 5 or raw['request'].get('targets') is not None
+            or raw['request'].get('count') != count or raw['request'].get('targets') is not None
             or raw['request'].get('slots') != list(range(len(data.frames)))):
         raise ValueError('View ranking must cover this exact root and all source slots')
-    result = raw['result']; all_rows = proposal_order(result, ids[0])
+    result = raw['result']; all_rows = proposal_order(result, ids[0], count)
     # UI order preserves complementary views and an unclipped alternative; raw scores/ranks remain explicit.
     rows = []
     for rank, row in enumerate(all_rows[offset:offset+limit], start=offset+1):

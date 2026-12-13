@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from . import change_feedback, diagnostic_choice, edit_feedback
 from .bounds_projection import project
 from pathlib import Path
+from aha3d.oss_config import geometry_feedback
 from aha3d.io import read, write, file_record
 from aha3d.engine.budget import BudgetStop
 from . import refinement_session as session, refinement_diagnostics as diagnostics, agent_tools, repair_priorities
@@ -205,7 +206,7 @@ def before_edit(config,data,state,request,out,root):
     return True
 
 
-def comparison_rois(state,parent,candidate,data):
+def comparison_rois(config, state, parent, candidate, data):
     """Keep frozen comparisons and rank new ones by the in-frame footprint across all source views."""
     s=session.initialize(state)
     baseline={i:r for i,r in s['evidence'].get(parent,{}).get('baseline_rois',{}).items() if r}
@@ -226,14 +227,14 @@ def comparison_rois(state,parent,candidate,data):
             views.sort(key=lambda v: (v['near_clipped'], -v['projected_fraction']))
             rows = [dict(slot=v['slot'], bbox_xyxy=box) for v in views if (box := diagnostics.pixel_box(v['bbox_xyxy']))]
             if rows:
-                baseline[identity] = rows[:3]
+                baseline[identity] = rows[:geometry_feedback(config)['diagnostic_views_per_object']]
     return baseline
 
 
 def after_edit(config, data, state, parent, candidate, request, out, root):
     out = Path(out)
     choice = request.get('diagnostic_decision') or {}
-    baseline = comparison_rois(state, parent, candidate, data) if choice.get('decision') == 'trigger' else {}
+    baseline = comparison_rois(config, state, parent, candidate, data) if choice.get('decision') == 'trigger' else {}
     receipt = selected_diagnostics(config, data, state, candidate, parent,
         dict(request, baseline_rois=baseline), out, root, phase='after_edit', persist=False)
     freeze_rois(state, candidate)
@@ -409,7 +410,7 @@ def run(operation,config,data,state,request,out,root, *, checkpoint=None):
         if request.get('before') and revision.get('parent') == request['before'] and request.get('object_ids'):
             saved = revision.get('change_report') or {}
             actual = saved.get('changed_ids', [])
-            request = dict(request, baseline_rois=comparison_rois(state, request['before'], candidate, data))
+            request = dict(request, baseline_rois=comparison_rois(config, state, request['before'], candidate, data))
             actual = [i for i in actual if i in request['object_ids']]
         else:
             actual = []

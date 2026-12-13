@@ -21,6 +21,9 @@
     "coverage_mode": "parallel",
     "object_coverage": "all",
     "max_refinement_rounds": 1,
+    "view_candidates_per_object": 5,
+    "diagnostic_views_per_object": 3,
+    "auto_image_limit": 8,
     "shell_stage": {
       "enabled": true,
       "record": null,

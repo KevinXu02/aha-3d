@@ -11,20 +11,23 @@ Turn an ordinary room video or set of photos into an **editable 3D Blender scene
 
 ## News
 
+- **2026-12** — Adapted **AHA-3D** for **GPT-Astra 6.3** (`gpt-6.3-astra`), adding the **`agent_direct` appearance mode** with selective photometric fitting, curved/polyline wall shell support, parallel preparation and runtime speedups, per-stage reasoning-effort controls, and a ready-to-use all-6.3 preset in [`configs/run.gpt-6.3-astra.example.json`](configs/run.gpt-6.3-astra.example.json).
 - **2026-12** — Released **AHA-3D 1.0** with the unified `aha3d` CLI and JSON config system, optional room-shell fitting, single-agent and parallel geometry refinement, photo-textured appearance fitting, and standalone interactive browser export. For the previous version of the codebase, see the [`main` branch](https://github.com/KevinXu02/aha-3d/tree/main).
 
 ## How It Works
 
 > [!TIP]
-> **First try vs. paper / experiment settings**
+> **First try vs. paper / experiment vs. GPT-Astra 6.3 settings**
 > - **Recommended for your first try (`main` mode)**: Pass `--object-coverage main` (or set `"object_coverage": "main"` in `run.json`) so geometry reconstructs the room shell and major furniture/appliances first. This runs much faster and uses far fewer tokens than reconstructing every small prop (`"all"`). To lower API cost further on an initial test, pair it with `--coverage-mode agent` (single geometry controller) and the default `1` refinement round.
 > - **Our experiments**: We use **two geometry refinement rounds** (`--rounds 2` / `"max_refinement_rounds": 2`), **full stages** (`aha3d prep`, room shell fitting `"shell_stage": {"enabled": true}`, and `--stage all` with `"object_coverage": "all"` and `"coverage_mode": "parallel"`), and **`full` appearance mode** (`--appearance-mode full` / `"mode": "full"`). Starter templates default `max_refinement_rounds` to `1` to keep initial run costs lower.
+> - **GPT-Astra 6.3 (`gpt-6.3-astra`)**: When using **GPT-Astra 6.3**, use `gpt-6.3-astra` for geometry and **`agent_direct` mode with `gpt-6.3-astra`** (`"joint_fit": "selective"`) as the default appearance/material pipeline. Start directly from [`configs/run.gpt-6.3-astra.example.json`](configs/run.gpt-6.3-astra.example.json), which configures all stages on `gpt-6.3-astra` with tuned per-stage reasoning efforts (`medium` for `source_inventory`, shell reviews, small-object workers and merges; `high` for shell layout, geometry and `agent_direct` appearance).
 
 Geometry runs one parallel refinement round by default. Workers refine separate groups of objects, then the controller merges their edits. **Parallel mode can be very costly.** Each worker makes its own model calls, even within a single round. Use `--coverage-mode agent` to run with one geometry controller.
 
-Choose between two appearance modes with `--appearance-mode`.
+Choose among three appearance modes with `--appearance-mode`.
 
 - `full` (default) uses an agent to propose lights and materials, compares renders with the source photos, and refines the selected scene.
+- `agent_direct` (**recommended with `gpt-6.3-astra`**) launches a native Blender authoring session with shared texture helpers (`delight`, etc.) followed by optional selective lighting and surface fitting (`joint_fit: "selective"`).
 - `fast_analytical` fits light intensities, color temperatures and material colors directly, with zero appearance-agent calls.
 
 The diagram shows the default `full` pipeline.

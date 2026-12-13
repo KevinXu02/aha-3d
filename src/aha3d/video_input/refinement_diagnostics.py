@@ -11,6 +11,7 @@ from math import floor, ceil
 from pathlib import Path
 import threading
 import numpy as np
+from aha3d.oss_config import geometry_feedback
 from aha3d.io import read, write, file_record
 from aha3d.engine.budget import BudgetStop
 from . import agent_tools, image_errors, refinement_views, refinement_feedback, diagnostic_schedule, diagnostic_choice
@@ -50,6 +51,9 @@ def _produce(config, data, candidate, targets, out, root, *, before, slots, conc
     # Scope shared arrays and full-frame scalars to this immutable diagnostic call.
     config = dict(config, _diagnostic_cache={})
     from .adaptive_tools import selected_slots
+    limits = geometry_feedback(config)
+    candidates = limits['view_candidates_per_object']
+    view_count = limits['diagnostic_views_per_object']
     options = per_object or {}
     diagnostic_choice.selection(dict(object_ids=targets, per_object=options, **({'modalities':modalities} if modalities is not None else {})))
     if slots is not None:
@@ -77,7 +81,7 @@ def _produce(config, data, candidate, targets, out, root, *, before, slots, conc
     if singletons:
         try:
             agent_tools.run('suggest_views', config, data,
-                dict(candidate=candidate, object_ids=singletons, slots=list(range(len(data.frames))), count=5),
+                dict(candidate=candidate, object_ids=singletons, slots=list(range(len(data.frames))), count=candidates),
                 out/'shared_ranking', root)
             shared_ranking = str(out/'shared_ranking/receipt.json')
         except BudgetStop: raise
@@ -112,25 +116,25 @@ def _produce(config, data, candidate, targets, out, root, *, before, slots, conc
                     proposal = refinement_views.propose(config, data, dict(candidate=candidate, object_ids=members),
                         work/'views', root, shared_ranking=shared_ranking)
                     ranked = proposal.get('view_candidates', [])
-                    chosen = list(dict.fromkeys(r['slot'] for r in ranked if r.get('visible_samples',0)>0))[:3]
+                    chosen = list(dict.fromkeys(r['slot'] for r in ranked if r.get('visible_samples',0)>0))[:view_count]
                 else:
                     value = agent_tools.run('suggest_views', config, data,
                         dict(candidate=candidate, object_ids=members, targets=[dict(id=identity,root_ids=members)],
-                             slots=list(range(len(data.frames))), count=3), work/'views', root)
+                             slots=list(range(len(data.frames))), count=view_count), work/'views', root)
                     ranked = value['result'].get('rankings',{}).get(identity,[])
                     chosen = value['result'].get('selections',{}).get(identity,[])
                 # SAM prompts use the original photograph, including when ranking used a smaller raster.
                 row['view_proposals'] = [dict(view, **{key: pixel_box(scale_box(view[key], to_source))
-                    for key in ('bbox_xyxy', 'preview_bbox_xyxy') if view.get(key)}) for view in ranked[:5]]
+                    for key in ('bbox_xyxy', 'preview_bbox_xyxy') if view.get(key)}) for view in ranked[:candidates]]
             except Exception as error:
                 if isinstance(error,BudgetStop):raise
                 row['producers']['views'] = dict(status='unavailable', reason=str(error))
         chosen = [r['slot'] for r in frozen] if frozen_present and not explicit else list(chosen or [])
         row.update(slots=chosen, frozen_rois=frozen,frozen_present=frozen_present,
             view_selection=dict(mode='explicit' if explicit else 'frozen_baseline' if frozen_present else 'automatic',
-                actual_count=len(chosen),desired_count=3 if not explicit and not frozen_present else len(chosen),
-                limitation='Fewer than 3 sampled-visible source views available; no substitute views added'
-                    if not explicit and not frozen_present and len(chosen)<3 else None))
+                actual_count=len(chosen),desired_count=view_count if not explicit and not frozen_present else len(chosen),
+                limitation=f'Fewer than {view_count} sampled-visible source views available; no substitute views added'
+                    if not explicit and not frozen_present and len(chosen)<view_count else None))
     from . import diagnostic_batch
     union_slots = list(dict.fromkeys(slot for row in rows for slot in row['slots']))
     xray_rows = [r for r in rows if 'xray' in r['requested_modalities'] and set(r['object_ids']) <= known and r['slots']]
@@ -175,6 +179,7 @@ def _produce(config, data, candidate, targets, out, root, *, before, slots, conc
                 try:
                     packet = refinement_feedback.prepare(dict(raw_packet, signed_depth=[], image_errors={}), data,
                         dict(candidate=candidate, object_ids=members, view_mode=view_mode,
+                            seen_sources=config.get('_worker_seen_sources', ()) if view_mode == 'zoom' else (),
                             **(dict(diagnostic_group_id=identity) if len(members)>1 else {})), work/'display')
                     if view_mode=='zoom' and context_scale!=1.5:
                         from .evidence_display import zoom
@@ -398,11 +403,10 @@ def merge_rois(existing, additional):
     return merged
 
 
-AUTO_IMAGE_LIMIT = 8
 CANDIDATE_VISUALS = {'comparison', 'change_xray', 'render', 'depth', 'xray'}
 
 
-def preview_images(result, request):
+def preview_images(result, request, image_limit):
     """Index one representative per unit, preferring changed and comparison cards."""
     changes = {r['id']: r for r in result.get('changes', [])}
     previews = []
@@ -423,7 +427,7 @@ def preview_images(result, request):
 
     ranked = sorted((v for _, v in previews if v),
                     key=lambda v: (v['kind'] != 'change_xray', v['kind'] != 'comparison'))
-    images = list(dict.fromkeys(v['path'] for v in ranked))[:AUTO_IMAGE_LIMIT]
+    images = list(dict.fromkeys(v['path'] for v in ranked))[:image_limit]
     indices = {path: n for n, path in enumerate(images, 1)}
     selected = []
     for row, view in previews:
@@ -490,6 +494,9 @@ def run(config,data,state,request,out,root, *, changed=None):
                 p = project_box((aabb[0], aabb[1]), np.linalg.inv(data.pose(slot)), data.K(slot), data.size, margin)
                 if p:
                     boxes.setdefault(slot_key, {})[identity] = p.bbox_xyxy
+    if config.get('_coverage_post_edit') and parent:
+        delivery = state.get('coverage_source_delivery', {}).get('decisions', {})
+        config = dict(config, _worker_seen_sources=delivery.get('images', []))
     result=produce(dict(config,_diagnostic_parent_batch=parent_batch),data,candidate,targets,Path(out)/'diagnostics',root,before=parent,
         slots=request.get('slots'),concern=request.get('concern','geometry'),
         context_scale=request.get('context_scale',1.5),view_mode=request.get('view_mode','zoom'),baseline=baseline,units=units,object_boxes=boxes,
@@ -500,7 +507,7 @@ def run(config,data,state,request,out,root, *, changed=None):
         changes = change_feedback.comparisons(result['objects'], changed, report)
         change_feedback.overlay_cards(changes, result['objects'], s.get('evidence_history', []), parent, Path(out))
         result['changes'] = changes
-    preview_images(result, request)
+    preview_images(result, request, geometry_feedback(config)['auto_image_limit'])
     completed=state.setdefault('diagnostic_completed_units',{}).setdefault(record['candidate_id'],[])
     expanded=state.setdefault('diagnostic_expanded_units',{}).setdefault(record['candidate_id'],[])
     next_units=[]

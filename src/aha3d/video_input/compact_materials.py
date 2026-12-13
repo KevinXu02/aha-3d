@@ -22,9 +22,12 @@ def run(config, out, root):
         from . import agent_tools
         from types import SimpleNamespace
         agent_tools.candidate(geometry['candidate'],SimpleNamespace(binding=geometry['input_binding']))
-    from aha3d.video_input import keyframes, fixed_appearance, window_screens
     out, root = Path(out).resolve(), Path(root).resolve()
     data = load_inputs(config['frames'], config['cameras'])
+    if config.get('mode') == 'agent_direct':
+        from . import direct_appearance
+        return direct_appearance.run(config, out, data)
+    from aha3d.video_input import keyframes, fixed_appearance, window_screens
     binding = dict(method=METHOD, config=config, inputs=data.binding,
         scene=file_record(config['source_scene']), code={p.name:file_record(p) for p in
             [Path(__file__), Path(fixed_appearance.__file__),

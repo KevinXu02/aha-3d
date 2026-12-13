@@ -15,6 +15,7 @@ flowchart LR
 
 ## Key Defaults & Recommended Settings
 
+- **GPT-Astra 6.3 preset**: Start from `configs/run.gpt-6.3-astra.example.json` to run all stages with `gpt-6.3-astra`, using `gpt-6.3-astra` for geometry and `agent_direct` (`joint_fit: "selective"`) for appearance/materials, with per-stage reasoning efforts preconfigured.
 - **Recommended first try (`main` mode)**: Pass `--object-coverage main` (`geometry.object_coverage: "main"`) so geometry reconstructs room structure and major furniture first before scaling up to small props (`"all"`).
 - **Paper / experiment settings**: Two geometry refinement rounds (`geometry.max_refinement_rounds: 2` / `--rounds 2`), full stages (`aha3d prep`, `geometry.shell_stage.enabled: true`, `--stage all`, `geometry.object_coverage: "all"`, `geometry.coverage_mode: "parallel"`), and `appearance.mode: "full"` (`--appearance-mode full`).
 - **Default models**: `geometry.model: "gpt-6.2-astra"`, `geometry.shell_stage.model: "gpt-6.2-sol"` (initial inventory + optional room shell), `appearance.model: "gpt-6.2-sol"` (`reasoning_effort: "high"`). Override with `--model <id>` or in `run.json` if your Codex account uses different model IDs.

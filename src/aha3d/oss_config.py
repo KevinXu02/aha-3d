@@ -20,11 +20,20 @@ DEFAULT_APPEARANCE_MODEL = 'gpt-6.2-sol'
 PARALLEL_RECOMMENDED_MODEL = 'gpt-6.2-sol'
 DEFAULT_COVERAGE_MODE = 'parallel'
 DEFAULT_REFINEMENT_ROUNDS = 1
+GEOMETRY_FEEDBACK_DEFAULTS = {
+    'view_candidates_per_object': 5,
+    'diagnostic_views_per_object': 3,
+    'auto_image_limit': 8,
+}
 DEFAULT_OBJECT_COVERAGE = 'all'
 REASONING_EFFORTS = ('low', 'medium', 'high', 'xhigh')
 COVERAGE_MODES = ('agent', 'parallel')
-APPEARANCE_MODES = ('full', 'fast_analytical')
+APPEARANCE_MODES = ('full', 'fast_analytical', 'agent_direct')
 OBJECT_COVERAGE_LEVELS = ('all', 'main')
+
+
+def geometry_feedback(config: dict) -> dict:
+    return {key: config.get(key, default) for key, default in GEOMETRY_FEEDBACK_DEFAULTS.items()}
 
 
 def appearance_mode_deprecation(mode: object) -> str | None:
@@ -61,6 +70,7 @@ _RUN_KEYS = frozenset({
 })
 _INPUT_KEYS = frozenset({'video', 'frames', 'cameras', 'pi3x', 'reference', 'source_scene'})
 _GEOMETRY_KEYS = frozenset({
+    *GEOMETRY_FEEDBACK_DEFAULTS,
     'enabled', 'model', 'reasoning_effort', 'source_inventory_reasoning_effort',
     'small_object_reasoning_effort', 'merge_reasoning_effort', 'coverage_mode', 'object_coverage',
     'max_refinement_rounds', 'shell_stage', 'geometry_agent_mode', 'task_instructions',
@@ -70,7 +80,7 @@ _SHELL_KEYS = frozenset({
     'enabled', 'record', 'model', 'reasoning_effort', 'review_reasoning_effort',
     'save_raw_candidates', 'repair_seed', 'recovery_attempts',
 })
-_APPEARANCE_KEYS = frozenset({'enabled', 'mode', 'model', 'reasoning_effort', 'lighting_fit_views'})
+_APPEARANCE_KEYS = frozenset({'enabled', 'mode', 'model', 'reasoning_effort', 'lighting_fit_views', 'joint_fit', 'review_views'})
 _EXPORT_KEYS = frozenset({'enabled', 'bake_lighting', 'bake_indirect', 'no_albedo_bake', 'static', 'out'})
 
 
@@ -438,6 +448,7 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
         'coverage_mode': DEFAULT_COVERAGE_MODE,
         'object_coverage': DEFAULT_OBJECT_COVERAGE,
         'max_refinement_rounds': DEFAULT_REFINEMENT_ROUNDS,
+        **GEOMETRY_FEEDBACK_DEFAULTS,
         'shell_stage': {
             'enabled': True,
             'record': None,
@@ -505,6 +516,13 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
                 errors.append('run.geometry.max_refinement_rounds: must be a nonnegative integer')
             else:
                 resolved_geom['max_refinement_rounds'] = rounds
+
+            for key, default in GEOMETRY_FEEDBACK_DEFAULTS.items():
+                value = raw_geom.get(key, default)
+                if not _is_int(value) or value < 1:
+                    errors.append(f'run.geometry.{key}: must be a positive integer')
+                else:
+                    resolved_geom[key] = value
 
             if 'shell_stage' in raw_geom:
                 shell = raw_geom['shell_stage']
@@ -620,6 +638,18 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
                 errors.append(f'run.appearance.reasoning_effort: must be one of {", ".join(REASONING_EFFORTS)}')
             else:
                 resolved_app['reasoning_effort'] = effort
+
+            if 'joint_fit' in raw_app:
+                if raw_app['joint_fit'] not in ('off', 'selective'):
+                    errors.append('run.appearance.joint_fit: must be off or selective')
+                else:
+                    resolved_app['joint_fit'] = raw_app['joint_fit']
+            if 'review_views' in raw_app:
+                count = raw_app['review_views']
+                if not _is_int(count) or count < 1:
+                    errors.append('run.appearance.review_views: must be a positive integer')
+                else:
+                    resolved_app['review_views'] = count
 
             views = raw_app.get('lighting_fit_views')
             if views is not None:
@@ -816,6 +846,7 @@ def compile_pipeline_config(
     geom_effort = geom.get('reasoning_effort', 'high')
     geom_sub_default = 'low' if geom_effort == 'low' else 'medium'
     geom_out: dict = {
+        **geometry_feedback(geom),
         'workbench_device': geom.get('workbench_device', workbench_default),
         'reasoning_effort': geom_effort,
         'source_inventory_reasoning_effort': geom.get('source_inventory_reasoning_effort') or geom_sub_default,
@@ -857,6 +888,8 @@ def compile_pipeline_config(
     }
     if app.get('lighting_fit_views') is not None:
         app_out['lighting_fit_views'] = app['lighting_fit_views']
+    if app_out['mode'] == 'agent_direct':
+        app_out.update(joint_fit=app.get('joint_fit', 'off'), review_views=app.get('review_views', 6))
     compiled['appearance'] = app_out
 
     return compiled
@@ -887,6 +920,7 @@ def scaffold_run_config(runtime_ref: str | Path, *, name: str = 'my_room') -> di
             'coverage_mode': DEFAULT_COVERAGE_MODE,
             'object_coverage': DEFAULT_OBJECT_COVERAGE,
             'max_refinement_rounds': DEFAULT_REFINEMENT_ROUNDS,
+            **GEOMETRY_FEEDBACK_DEFAULTS,
             'shell_stage': {
                 'enabled': True,
                 'record': None,

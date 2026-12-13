@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 
 from aha3d.engine.decision import DecisionError, STRING, array, ask_payload, strict_object
+from aha3d.oss_config import geometry_feedback
 from aha3d.io import read, write
 from aha3d.engine.budget import BudgetStop
 
@@ -138,7 +139,10 @@ def refresh_views(config, data, state, record, out, *, retry=False):
 
     identity = record['candidate_id']
     cache = state.setdefault('inventory_views', {})
-    folder = Path(out)/'source_inventory'/'projections'/identity/'five_choose_three'
+    settings = geometry_feedback(config)
+    candidates = settings['view_candidates_per_object']
+    views = settings['diagnostic_views_per_object']
+    folder = Path(out)/'source_inventory'/'projections'/identity/f'{candidates}_choose_{views}'
     path = folder/'selected.json'
     cached = cache.get(identity, {})
     ids = [r['id'] for r in record['objects']]
@@ -154,7 +158,7 @@ def refresh_views(config, data, state, record, out, *, retry=False):
     required = [i for i in ids if (assigned is None or i in assigned)
                 and (i not in mapped or i in missing_slots)]
     saved = Path(cached.get('path', path))
-    eligible = folder in saved.parents or assignment is not None
+    eligible = folder in saved.parents or (assignment is not None and folder.name in saved.parts)
     if not required:
         if eligible and cached.get('status') == 'available' and saved.is_file():
             return False
@@ -184,11 +188,11 @@ def refresh_views(config, data, state, record, out, *, retry=False):
             attempt = Path(mkdtemp(prefix='attempt-', dir=folder))
             path, work = attempt/'selected.json', attempt/'ranking'
         result = adaptive_tools.suggest_views(config, data, agent_tools._legacy(record),
-                                              dict(object_ids=ids, count=5), work)
+                                              dict(object_ids=ids, count=candidates), work)
         selected = {}
         for root in ids:
-            proposals = refinement_views.proposal_order(result, root)[:5]
-            visible = [r for r in proposals if r['visible_samples'] > 0][:3]
+            proposals = refinement_views.proposal_order(result, root, candidates)[:candidates]
+            visible = [r for r in proposals if r['visible_samples'] > 0][:views]
             selected[root] = [dict(slot=r['slot'], source_frame=data.frames[r['slot']]['source_frame'],
                 path=data.frames[r['slot']]['path'], bbox_xyxy=r['bbox_xyxy'],
                 visible_samples=r['visible_samples']) for r in visible]

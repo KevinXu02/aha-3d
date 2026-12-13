@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from aha3d.oss_config import DEFAULT_COVERAGE_MODE, DEFAULT_REFINEMENT_ROUNDS
+from aha3d.oss_config import DEFAULT_COVERAGE_MODE, DEFAULT_REFINEMENT_ROUNDS, geometry_feedback
 from aha3d.engine.budget import BudgetStop
 from aha3d.engine.decision import DecisionError, PendingDecision, STRING, Thread, array, strict_object
 from aha3d.engine.improved import CheckedThread
@@ -20,7 +20,6 @@ from aha3d.io import file_record, lock, read, write, write_frozen
 from aha3d.video_input import agent_inbox, agent_policy, agent_tools, repair_depth, source_inventory, material_geometry_feedback as feedback
 from aha3d.video_input import refinement_workflow as workflow
 from aha3d.video_input import refinement_session as session, refinement_runtime as runtime
-from aha3d.video_input.refinement_diagnostics import AUTO_IMAGE_LIMIT
 from aha3d.video_input import coverage_conversation, coverage_dispatch, coverage_queue, diagnostic_worker, refinement_context
 from aha3d.video_input.fixed_inputs import diagnostic_scale, load_inputs
 from aha3d.video_input.fixed_selection import overview
@@ -54,7 +53,7 @@ Leave unrelated baseline priorities for their own edit or final review. Honor ex
 For begin_refinement, edits, retry_candidate_verification and end/abort choose whether to request local evidence using
 diagnostic_decision:{decision:"trigger"|"skip",object_ids:[exact roots],checks:["shape"|"placement"|"neighbors"|"source_alignment"],reason,modalities?,pose?}.
 By default select only the objects and evidence types (xray, signed_depth, rgb). Omit slots both globally and per object.
-The tool selects up to three recommended visible views per object and reuses frozen views for comparisons.
+The tool selects up to DIAGNOSTIC_VIEW_COUNT recommended visible views per object and reuses frozen views for comparisons.
 Supply slots only to revisit a specific source view identified in the evidence or requested by the user. Never guess a slot.
 For example, after moving the monitor on the desk, use per_object:{monitor:{modalities:["signed_depth"]},
 desk:{modalities:["xray"]}} if checking the changed stand-to-desk contact. per_object keys can supply the target IDs without object_ids.
@@ -587,6 +586,9 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
         if set(runtime_overrides) - {'runtime', 'gpu_lock', 'blender_timeout'}:
             raise ValueError('Geometry resume may override runtime admission only')
         config = dict(config, **runtime_overrides)
+    settings = geometry_feedback(config)
+    image_limit = settings['auto_image_limit']
+    rules = RULES.replace('DIAGNOSTIC_VIEW_COUNT', str(settings['diagnostic_views_per_object']))
     config = dict(config, _diagnostic_frames=config.get('_diagnostic_frames') or str(out / 'diagnostic_frames'))
     state_path = out / 'agent_state.json'
     execute = executor or agent_tools.run
@@ -969,7 +971,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                 if number == 0:
                     payload, attached = initial_modeling_evidence(config, data, state, out, reviewer)
                     label = 'ASSIGNED COVERAGE STARTUP' if state.get('coverage_assignment') else 'INITIAL SOURCE'
-                    prompt = RULES + '\n' + label + ': ' + json.dumps(payload, separators=(',', ':'))
+                    prompt = rules + '\n' + label + ': ' + json.dumps(payload, separators=(',', ':'))
                 else:
                     attached = []
                     from .tool_response import child_render_preview, observation as summarize_response
@@ -991,9 +993,9 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                         observation = dict(observation, result=without_image_indices(observation['result']))
                     prompt = 'Use native tools as needed, then choose the next pipeline operation or finish.\n' + json.dumps(observation, separators=(',', ':'))
                 if number != 0 and state.get('operation_rules_version') != OPERATION_RULES_VERSION:
-                    prompt += '\nCURRENT ATOMIC TOOL CONTRACT (replaces earlier tool signatures):\n' + RULES
+                    prompt += '\nCURRENT ATOMIC TOOL CONTRACT (replaces earlier tool signatures):\n' + rules
                 if material_remaining:
-                    attached = material_remaining[:AUTO_IMAGE_LIMIT]
+                    attached = material_remaining[:image_limit]
                     prompt += '\nMATERIAL RETURN EVIDENCE: ' + json.dumps(packet)
                 current=state.get('active_candidate') or (state['candidates'][-1] if state['candidates'] else None)
                 if current:
@@ -1051,7 +1053,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                             prompt += (f'\nCoverage RGB attachments are {preview_size} previews. '
                                        f'Use source_views for {data.size} originals, detail crops and native camera intrinsics.')
                     else:
-                        _, slots = coverage_conversation.assignment_source_slots(state, data, selected_record)
+                        _, slots = coverage_conversation.assignment_source_slots(config, state, data, selected_record)
                         sources = coverage_conversation.assignment_photos(data, config, slots)
                 elif parallel:
                     findings = workflow.finding_summary(findings)
@@ -1073,7 +1075,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                             if resolved not in seen_sources:
                                 seen_sources.add(resolved)
                                 source_images.append(path)
-                        source_images = source_images[:max(0, AUTO_IMAGE_LIMIT - len(attached))]
+                        source_images = source_images[:max(0, image_limit - len(attached))]
                         if source_images:
                             attached = attached + source_images
                             prompt += '\nCoverage source attachments (in order): ' + json.dumps(source_images)

@@ -153,7 +153,7 @@ def _prefetch_parent(config, host, parent, batch, cancel):
     slots = []
     for _, ids in batch:
         state = dict(host, coverage_assignment=ids, parent_diagnostics=diagnostics)
-        _, selected = coverage_conversation.assignment_source_slots(state, data, record)
+        _, selected = coverage_conversation.assignment_source_slots(config, state, data, record)
         slots.extend(selected)
     if slots and not cancel.is_set():
         counts = Counter(slots)

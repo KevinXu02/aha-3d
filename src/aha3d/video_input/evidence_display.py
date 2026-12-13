@@ -2,7 +2,7 @@
 import math
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 from aha3d.preview_size import blender_preview_size, preview_size
 
@@ -47,7 +47,24 @@ def _font(size):
     except OSError: return ImageFont.load_default(size=size)
 
 
-def zoom(recipe, scale, out):
+def _edit_strip(tiles, slot, path):
+    """Keep the local source and fresh X-ray. Collapse identical before/current renders."""
+    panels = list(tiles)
+    before, current = panels[1][1], panels[2][1]
+    if before.size == current.size and ImageChops.difference(before, current).getbbox() is None:
+        panels[1:3] = [('Before = current', current)]
+    width = max(160, max(image.width for _, image in panels))
+    height = max(image.height for _, image in panels)
+    strip = Image.new('RGB', ((width+4)*len(panels), height+32), '#edf1f5')
+    draw = ImageDraw.Draw(strip)
+    for index, (name, image) in enumerate(panels):
+        x = (width+4)*index
+        draw.text((x+4, 5), f'{name} | {slot}', fill='#182936', font=_font(15))
+        strip.paste(image, (x+(width-image.width)//2, 30))
+    strip.save(path, quality=94)
+
+
+def zoom(recipe, scale, out, *, compact=False):
     """One shared source/current/X-ray window, with a legible full-source locator."""
     scale = context_scale(scale); out = Path(out); out.mkdir(parents=True, exist_ok=True)
     columns = [('Source RGB', 'source', recipe['source'])]
@@ -92,6 +109,10 @@ def zoom(recipe, scale, out):
     draw.text((x, 72), 'Full source / crop', fill='#182936', font=_font(18))
     page.paste(locator, (x, 104))
     path = out/'comparison.jpg'; page.save(path, quality=94)
+    if compact and recipe.get('before'):
+        # The full comparison and individual tiles stay beside the automatic strip.
+        path = out/'edit_strip.jpg'
+        _edit_strip(tiles, recipe['slot'], path)
     catalog.append(dict(kind='comparison', path=str(path)))
     return [dict(row, id='%s:zoom:%s' % (row['kind'],recipe['slot']), view_mode='zoom',
                  slot=recipe['slot'], context_scale=scale, bbox_xyxy=box,

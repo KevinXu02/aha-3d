@@ -108,7 +108,8 @@ def prepare(result, data, request, out):
             if item['slot'] == slot: add('xray', 'zoom', slot, item['path'])
     for recipe in recipes:
         replacements = evidence_display.zoom(recipe, evidence_display.DEFAULT_CONTEXT_SCALE,
-                                             out/('context_%06d' % recipe['slot']))
+                                             out/('context_%06d' % recipe['slot']),
+                                             compact=recipe['source'] in request.get('seen_sources', ()))
         ids = {r['id'] for r in replacements}
         catalog = [r for r in catalog if r['id'] not in ids] + replacements
     depths = result.get('signed_depth', [])

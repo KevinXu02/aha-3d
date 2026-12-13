@@ -1,5 +1,6 @@
 """Discover, publish and execute reusable reconstruction scripts without model calls."""
 import argparse
+import fcntl
 import types
 import json
 import os
@@ -12,6 +13,7 @@ import tempfile
 import time
 from aha3d.owned_process import _stop
 
+from aha3d.oss_config import geometry_feedback
 from aha3d.io import read, write
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -57,9 +59,9 @@ The host owns Git and skills. Do not read AGENTS.md, SKILL.md or src/aha3d/. Do 
 Use native shell, Python, file editing and image tools as needed before your structured answer.
 Save generated sheets/crops in task output with their source slot/crop identity, then use native view_image and return its image to the model. Never print base64 image data.
 You may design and execute scripts, import helpers, read/write data, render and save scene copies.
-Save each new helper as reusable source with parameterized inputs and an explicit output directory;
-when you judge a helper useful for other scenes, append --share "one sentence describing what it does" to its run command. A successful run publishes its executed source for other agents to find. Omit --share for one-off work.
-Use existing scripts when helpful; their source and functions are available for extension.
+Reuse the selected helper with a new spec first. Inspect its source for input/output conventions and reusable functions.
+For a reusable improvement, edit a task-owned copy named NAME.py to version NAME. Reserve new names for distinct operations.
+Append --share "purpose and improvement" to register the executed file on success. Curated libraries use one selected implementation per task until the next review. Never edit published versions.
 Preserve source scenes and prior evidence; use task-owned new outputs for experiments. Respect the user's
 allocated compute/deadlines. Saved experiments are not automatically selected pipeline candidates.
 Submit scene edits through script_path or script, or adopt_scene for a saved copy; the host records and verifies the candidate.
@@ -84,7 +86,21 @@ Return the requested JSON operation after using tools; native tool calls need no
                      'or cloth_drape(ctx, item) for throws, curtains and other draped fabrics.')
     instructions += ('\nBuilt-in helper specs (? marks optional JSON keys). Use the commands and spec keys below. '
                      'Read source when extending a helper. Completed runs write result.json in NEW_OUTPUT.')
-    for helper in ('preview_compare', 'contact_report', 'pillow_craft', 'cloth_drape', 'scene_query'):
+    helpers = ('preview_compare', 'contact_report', 'pillow_craft', 'cloth_drape', 'scene_query')
+    if config.get('_workbench_parallel_worker') and context_file:
+        view_count = geometry_feedback(config)['diagnostic_views_per_object']
+        thread.env.update(AHA3D_WORKER_CONTEXT=str(context_file.resolve()), AHA3D_PYTHON=str(python),
+                          PYTHONPATH=os.pathsep.join([str(root/'src'), os.environ.get('PYTHONPATH', '')]))
+        instructions += f"""
+Worker shortcuts. Prefer "$AHA3D_PYTHON" -m aha3d.video_input.worker_tools ACTION [ROOT_ID ...]
+Defaults to active candidate, assigned roots and up to {view_count} assigned slots per root. --candidate PATH selects another candidate.json.
+inspect_objects returns world bounds and a path to per-part transforms. check_contacts returns sampled pairs and support gaps in meters.
+measure_depth [--slots S ...] reports projected ROI errors (model minus reference, includes neighbors).
+compare_candidate --script FILE [--slots S ...] tests build(ctx) on a scratch copy with RGB/depth deltas and visual crops.
+View returned images with view_image. Read full details only as needed. Scratch results do not select or review a scene.
+Use --candidate with scratch_candidate to check its contacts. Raw helpers remain available via discovery."""
+        helpers = ('pillow_craft', 'cloth_drape')
+    for helper in helpers:
         builtin = read(builtin_dir/f'{helper}.json')
         runtime_name = builtin['runtime']
         executable = runtime.get(runtime_name)
@@ -122,34 +138,57 @@ def _versions(library):
             yield path.parent.parent.name, int(version), path
 
 
-def discover(library, query=''):
+def _builtins():
+    for path in BUILTINS.glob('*.json'):
+        yield path, read(path)
+
+
+def discover(library, query='', *, include_all=False):
+    # A curated library pins a single reviewed version per capability. Filter
+    # before ranking so neither a later share nor an exact query can displace it.
+    index = Path(library)/'families.json'
+    selected = {member: family for family, member in read(index).items()} if index.is_file() else None
     latest = {}
     for name, version, path in _versions(library):
+        member = f'{name}/v{version}'
+        if selected is not None and member not in selected:
+            continue
         if name not in latest or version > latest[name][0]:
             latest[name] = (version, path)
     entries = {name: (path, read(path)) for name, (_, path) in latest.items()}
-    for path in BUILTINS.glob('*.json'):
-        row = read(path)
+    for path, row in _builtins():
         entries[row['name']] = (path, row)
 
     def words(value):
-        return set(re.findall(r'[^\W_]+', value.casefold()))
+        # Common helper terms include both crop/crops, sheet/sheets and swatch/swatches.
+        return {re.sub(r'(?<=ch)es$|(?<=x)es$|(?<![si])s$', '', word) if len(word) > 3 else word
+                for word in re.findall(r'[^\W_]+', value.casefold())}
 
+    exact = query.casefold().strip()
     terms = words(query)
     results = []
     for name, (path, row) in sorted(entries.items()):
-        score = (query.casefold().strip() == name, len(terms & words(name)),
-                 len(terms & words(row['description'] + ' ' + row['usage'])))
-        if terms and not any(score):
+        family = selected.get(f"{name}/{row.get('version')}", '') if selected else ''
+        name_terms = words(name)
+        title = name_terms | words(family)
+        details = words(' '.join([row['description'], row['usage'], *row.get('spec_keys', [])]))
+        hits = len(terms & (title | details))
+        if terms and not hits:
             continue
+        score = (exact == name, terms == name_terms, hits, len(terms & title))
         entry = dict(row, script=str((path.parent/row['script']).resolve()), manifest=str(path.resolve()))
+        if family:
+            entry['family'] = family
         if not terms:
             entry.pop('usage', None)
-            entry.pop('spec_keys', None)
             entry.pop('quick_reference', None)
+            if not include_all:
+                entry.pop('spec_keys', None)
         results.append((score, entry))
     results.sort(key=lambda pair: pair[0], reverse=True)
-    return [entry for _, entry in (results[:10] if terms else results)]
+    if terms and not include_all:
+        results = results[:10]
+    return [entry for _, entry in results]
 
 
 def register(library, script, name, description, runtime, usage, *, spec_keys=None):
@@ -159,40 +198,42 @@ def register(library, script, name, description, runtime, usage, *, spec_keys=No
         raise ValueError('Declare runtime, description and usage')
     source = Path(script).read_bytes()
     compile(source, str(script), 'exec')
-    def matches(manifest):
-        row = read(manifest)
+
+    def matches(manifest, row):
         return row['runtime'] == runtime and (manifest.parent/row['script']).read_bytes() == source
 
-    # Different names have independent publication destinations.
-    for other, _, manifest in sorted(_versions(library)):
-        if other != name and matches(manifest):
-            return dict(read(manifest), manifest=str(manifest))
-    parent = Path(library)/name
-    parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.register-', dir=library) as temporary:
-        folder = Path(temporary)
-        (folder/'script.py').write_bytes(source)
-        number = 1
-        while True:
-            version = f'v{number}'
-            destination = parent/version
-            manifest = destination/'manifest.json'
-            if manifest.is_file():
-                if matches(manifest):
-                    return dict(read(manifest), manifest=str(manifest))
-                number += 1
-                continue
-            row = dict(name=name, version=version, description=description, runtime=runtime,
-                       usage=usage, script='script.py', status='registered_unreviewed')
-            if spec_keys is not None:
-                row['spec_keys'] = spec_keys
-            write(folder/'manifest.json', row)
-            try:
-                folder.rename(destination)
-            except OSError:
-                if not manifest.is_file(): raise
-                continue
+    for manifest, row in _builtins():
+        if matches(manifest, row):
             return dict(row, manifest=str(manifest))
+        if name == row['name']:
+            raise ValueError(f'{name} is a built-in helper. Choose a different name for the variant.')
+
+    library = Path(library)
+    library.mkdir(parents=True, exist_ok=True)
+    # Two workers may publish identical source under different names simultaneously.
+    with (library/'.register.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        number = 1
+        for other, version, manifest in sorted(_versions(library)):
+            row = read(manifest)
+            if matches(manifest, row):
+                return dict(row, manifest=str(manifest))
+            if other == name:
+                number = max(number, version + 1)
+
+        version = f'v{number}'
+        destination = library/name/version
+        row = dict(name=name, version=version, description=description, runtime=runtime,
+                   usage=usage, script='script.py', status='registered_unreviewed')
+        if spec_keys is not None:
+            row['spec_keys'] = spec_keys
+        destination.parent.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.register-', dir=library) as temporary:
+            folder = Path(temporary)
+            (folder/'script.py').write_bytes(source)
+            write(folder/'manifest.json', row)
+            folder.rename(destination)
+        return dict(row, manifest=str(destination/'manifest.json'))
 
 
 def execute(script, spec, out):
@@ -277,6 +318,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     listing = sub.add_parser('list'); listing.add_argument('--library', default=str(default_library(ROOT))); listing.add_argument('--query', default='')
+    listing.add_argument('--all', dest='include_all', action='store_true',
+                         help='Show all matching active helpers with observed spec keys, without the ten-result limit')
     publishing = sub.add_parser('register')
     for key in ('library', 'script', 'name', 'description', 'runtime', 'usage'): publishing.add_argument('--'+key, required=True)
     for verb in ('run', 'execute'):
@@ -286,7 +329,7 @@ def main(argv=None):
             runtime = command.add_mutually_exclusive_group(required=True)
             runtime.add_argument('--python'); runtime.add_argument('--blender')
             command.add_argument('--scene')
-            command.add_argument('--share', metavar='DESCRIPTION', help='Publish the executed helper after success')
+            command.add_argument('--share', metavar='DESCRIPTION', help='Register the executed helper after success for reuse or curation')
             command.add_argument('--library', help='Destination for --share (defaults to the configured library)')
     args = vars(parser.parse_args(argv)); command = args.pop('command')
     if command == 'list': result = discover(**args)

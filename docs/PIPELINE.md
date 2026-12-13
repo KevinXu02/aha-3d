@@ -47,6 +47,24 @@ Geometry reconstruction builds an editable, semantically grouped Blender room al
      - `contact_report.py` — computes support gaps, penetrations, and clearance metrics.
      - `scene_query.py` and `json_query.py` — structured inspection of Blender objects and JSON receipts.
 
+### Reuse a reconstruction helper
+
+```sh
+PYTHONPATH=src python -m aha3d.video_input.reconstruction_scripts list --query "native crop"
+```
+
+Try a new spec first. To improve a shared helper, edit a task-owned copy named
+`NAME.py` and run it with `--share "purpose and improvement"`. Only the executed
+file is registered. Concurrent shares of identical source in the same runtime
+reuse one entry. Built-in names are reserved.
+
+Call `$aha3d-curate-scripts` to select one implementation per capability.
+The skill writes a local `families.json` mapping each capability to a single
+`name/version`. Discovery searches only these selections and built-ins.
+`list --all` removes the result limit and includes observed spec keys.
+A new share stays available by path for evaluation until selected. Before
+the first curation, discovery uses the latest version of each name.
+
 ## Stage 3: Appearance (`src/aha3d/video_input/compact_materials.py`, `src/aha3d/appearance/`)
 
 Appearance reconstruction takes the finalized geometry `.blend` and fits physically plausible materials and illumination while preserving scene geometry and camera calibration:

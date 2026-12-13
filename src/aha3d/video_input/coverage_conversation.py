@@ -4,7 +4,7 @@ from pathlib import Path
 from . import coverage_queue, inventory_placement, source_inventory
 from .fixed_inputs import diagnostic_inputs
 from .reconstruction_scripts import native_render_entry
-from .refinement_diagnostics import AUTO_IMAGE_LIMIT
+from aha3d.oss_config import geometry_feedback
 
 # The last native response's input includes its context, unlike cumulative billing.
 ROTATE_AT_INPUT_TOKENS = 180_000
@@ -99,7 +99,7 @@ def _sources(state, record, scope):
     return [r for r in coverage['objects'] if scope.intersection(r['model_root_ids'])]
 
 
-def assignment_source_slots(state, data, record):
+def assignment_source_slots(config, state, data, record):
     assigned = set(state['coverage_assignment'])
     source_slots = {i: [] for i in sorted(assigned)}
     for row in _sources(state, record, assigned):
@@ -114,7 +114,7 @@ def assignment_source_slots(state, data, record):
     for slot in dict.fromkeys(candidates):
         path = str(Path(data.frames[slot]['path']).resolve())
         slots_by_path.setdefault(path, slot)
-    return source_slots, list(slots_by_path.values())[:AUTO_IMAGE_LIMIT]
+    return source_slots, list(slots_by_path.values())[:geometry_feedback(config)['auto_image_limit']]
 
 
 def assignment_photos(data, config, slots):
@@ -124,7 +124,7 @@ def assignment_photos(data, config, slots):
 
 
 def startup(state, data, config, out, candidate, record):
-    source_slots, slots = assignment_source_slots(state, data, record)
+    source_slots, slots = assignment_source_slots(config, state, data, record)
     packet = dict(candidate=candidate, scene=record['scene'], scripts_latest_first=state['assignment_scripts'],
                   script_note='Open scene for the merged or adopted geometry. Base and edit scripts describe recorded contributions.',
                   adopted_from=record.get('native_submission', {}).get('path'),

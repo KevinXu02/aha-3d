@@ -2,9 +2,10 @@
 
 Create one machine profile with `aha3d init`, then one run file per scene. The runtime profile holds executable paths, checkpoints and GPU choices. The run file binds the source observations, selected stages and output directory. Each output directory (`out`) is bound to its resolved configuration (`pipeline_binding.json`) for safe resume — always use a distinct `out` directory (or `--out`) when changing modes, object coverage, or refinement rounds. Prefer `aha3d init` over copying `configs/runtime.example.json` directly: unset `${ENV_VAR}` placeholders fail `aha3d check-config`, so set unused optional blocks (`pi3x`, `appearance_metrics`) to `null` if editing by hand.
 
-!!! tip "First try vs. paper / experiment configuration"
+!!! tip "First try vs. paper / experiment vs. GPT-Astra 6.3 configuration"
     - **Recommended first try (`main` mode)**: Pass `--object-coverage main` (or `"object_coverage": "main"` in `run.json`) to reconstruct the room shell and major furniture first at much lower runtime and token cost (optionally paired with `--coverage-mode agent`).
     - **Our experiments**: Use two geometry refinement rounds (`"max_refinement_rounds": 2` / `--rounds 2`), full stages (`aha3d prep`, `"shell_stage": {"enabled": true}`, `--stage all`, `"object_coverage": "all"`, `"coverage_mode": "parallel"`), and `"appearance": {"mode": "full"}` (`--appearance-mode full`).
+    - **GPT-Astra 6.3 (`gpt-6.3-astra`)**: When using GPT-Astra 6.3, use `gpt-6.3-astra` for geometry and **`agent_direct` mode with `gpt-6.3-astra`** (`"joint_fit": "selective"`) for appearance/materials. Start directly from `configs/run.gpt-6.3-astra.example.json`, which configures all stages on `gpt-6.3-astra` with tuned per-stage reasoning efforts.
 
 ## Run modes
 
@@ -92,6 +93,9 @@ All six fields accept a nonempty path or `null`. Supply either a prepared Pi3X d
 | `coverage_mode` | `"parallel"` | `agent` uses one controller. `parallel` dispatches multiple coverage workers per round and costs significantly more tokens. `gpt-6.2-sol` is recommended for experimental parallel coverage. |
 | `object_coverage` | `"all"` | **`"main"` is recommended for your first try** (room structure, major furniture and appliances only). `"all"` (used in our experiments) includes visible small objects. |
 | `max_refinement_rounds` | `1` | Nonnegative integer episode limit, or `null` for no configured limit. Starter default is `1` to save cost; **our experiments use `2`** (`--rounds 2`). `0` skips refinement. An aborted episode spends a round. |
+| `view_candidates_per_object` | `5` | Positive integer. Number of ranked recommendations for each object and default proposal page size. |
+| `diagnostic_views_per_object` | `3` | Positive integer. Target for automatic diagnostics, fallback source views and worker depth or edit probes. Explicit slots and frozen comparisons keep their own views. |
+| `auto_image_limit` | `8` | Positive integer. Limits automatic diagnostic previews, coverage source attachments and material return pages. Full evidence stays on disk. |
 | `shell_stage` | `{"enabled":true,"record":null,"model":"gpt-6.2-sol","reasoning_effort":"high","review_reasoning_effort":"medium"}` | Object or `null` to skip. In shared agent mode the default shell model is the geometry model. |
 | `shell_stage.enabled` | `true` in the default block | Boolean, required when supplying a shell object. Enables structural shell fitting. |
 | `shell_stage.record` | `null` | Reviewed shell record file or `null`. Requires an enabled shell and matching source/reference bindings. |
@@ -107,6 +111,8 @@ All six fields accept a nonempty path or `null`. Supply either a prepared Pi3X d
 | `geometry_deadline_unix` | `null` | Positive Unix timestamp in seconds, or `null` for no configured deadline. |
 | `initial_candidate` | `null` | Saved candidate JSON path or `null`. Seeds geometry from a candidate with matching source and scene bindings. |
 
+For five automatic views per object, set `diagnostic_views_per_object` to `5` and keep `view_candidates_per_object` at `5` or higher. Automatic single-object ranking can only use visible candidates. Parallel workers have shortcuts for bounds, contacts, depth and scratch edits. Depth and edit probes reuse assigned views when available. Repeat views use compact edit comparisons and retain the full comparison on disk. The image limit controls delivery independently of how many views are measured.
+
 Refinement schedules major furniture and its coupled objects first. The initial run completes the configured rounds. An empty episode can close without a group review. From round two, the controller carries forward pending coverage and reopens object audit issues, unresolved targeted concerns and penetrations of at least 20 mm. Coupled furniture members reopen together. Up to four additional furniture units reopen by their best full-frame predicted-depth component score. A usable view with no editable hits selects zero additional units. Without a usable view, all furniture units reopen. A revision without its own observation checks the nearest inspected ancestor’s slots once at the episode boundary. Deferred roots reopen on a current penetration or surface overlap. A support gap alone does not reopen one. Only rounds ending in selection on the final candidate’s lineage count toward completion. A material-feedback repair uses the remaining episode budget. A deadline, resource budget or explicit partial stop can end the run early.
 
 A `model_budget` object requires a `ledger` file path, positive finite `limit_usd`, `reserve_usd` and `request_timeout_seconds`, positive integer `max_answer_chars` and `max_requests`, and `rates_per_million` mapping each model ID to three nonnegative prices for uncached input, cached input and output tokens. Optional `stage_allowances` entries override the per-stage reservation floor (default `reserve_usd`) and `output_tokens` (default `8000`). Optional `long_context` applies `input_multiplier` and `output_multiplier` above `threshold_input_tokens` (default no threshold). These advanced settings pass through to the geometry controller. Use absolute paths for `initial_candidate`, `repair_seed` and the budget ledger when launching outside the project root.
@@ -116,15 +122,45 @@ A `model_budget` object requires a `ledger` file path, positive finite `limit_us
 | Appearance field | Default | Allowed values and meaning |
 | --- | --- | --- |
 | `enabled` | `true` | Boolean. Include appearance in the default run mode. |
-| `mode` | `"full"` | `full` or `fast_analytical`. `fast_lighting` is deprecated and rejected. Override with `aha3d run --appearance-mode MODE`. |
+| `mode` | `"full"` | `full`, `fast_analytical` or `agent_direct`. `fast_lighting` is deprecated and rejected. Override with `aha3d run --appearance-mode MODE`. |
 | `model` | `"gpt-6.2-sol"` | Nonempty model ID or `null` for the default. Proposes and reviews lighting and materials. |
 | `reasoning_effort` | `"high"` | `low`, `medium`, `high`, `xhigh`. |
+| `joint_fit` | `"off"` | In `agent_direct`, choose `off` to keep the authored result or `selective` to fit regional lighting, material gains, roughness and bump strength. |
+| `review_views` | `6` | Positive integer. Suggested direct author review count and maximum input views for selective fitting and validation together. |
 | `lighting_fit_views` | `null` | Positive integer target view count, or `null` for adaptive selection targeting 3–8 fit views. Coverage, available frames and spacing can yield fewer views. |
 
 - `full` (default) prefits initial light intensities, runs model proposals and reviews for lighting then textures, and finishes with joint light-intensity, albedo and 3D color-temperature fits.
 - `fast_analytical` runs the joint fits without any appearance model calls. It starts with the geometry scene's lights and World and adds one soft ceiling-level area light if the scene has no Blender light objects. It holds material emission fixed and applies every fitted base-color gain without render scoring.
 
-`fast_analytical` publishes without final keyframe renders, so its `final_metrics` are `null`. Score the published scene separately. Both supported modes use window glazing and visibly backlit blinds for window screens, run the usual keyframe preparation, and record the mode in `appearance_result.json`. Use a separate output directory when changing modes. The lighting agent authors fixture lights.
+`fast_analytical` publishes without final keyframe renders, so its `final_metrics` are `null`. Score the published scene separately. The full and fast analytical modes use window glazing and visibly backlit blinds for window screens, run the usual keyframe preparation, and record the mode in `appearance_result.json`. Use a separate output directory when changing modes. The lighting agent authors fixture lights.
+
+### Direct appearance
+
+For a calibrated static scene, set the following fields under `appearance` in the run configuration (or start from the complete all-`gpt-6.3-astra` preset in `configs/run.gpt-6.3-astra.example.json`).
+
+```json
+{
+  "mode": "agent_direct",
+  "model": "gpt-6.3-astra",
+  "reasoning_effort": "high",
+  "joint_fit": "selective",
+  "review_views": 6
+}
+```
+
+Direct mode launches one Codex session with local code execution in the author directory. It reads the native input photos and edits UVs, materials and light sources in a separate Blender file. The author handles windows and preview selection. The host checks the packed scene, surface geometry and calibrated cameras. The original author file and report stay under `appearance/`. Use the scene path in `appearance/materials_result.json` for the selected result.
+
+The Direct prompt asks the author to check for a shared camera color cast across multiple views before changing lamp colors or albedo. It suggests one global white balance and tint, with common fixture and daylight temperatures as starting points. These are authoring hints. Selective fitting leaves camera color management unchanged.
+
+The author can search and run built-ins and shared helpers with the reconstruction script CLI. The shared library defaults to `runs/_tools/reconstruction-scripts/library`. Set `AHA3D_SCRIPT_LIBRARY` to an absolute path to reuse it across worktrees. The Direct prompt asks the author to inspect helpers and keep the library read-only.
+
+For a crop with uneven illumination, the author can use the built-in `delight` helper. The JSON spec takes a `source` image path and optional `mask` (white pixels select the surface), `radius` in pixels and `render` aligned to the same crop. It divides out broad luminance variation in linear RGB. Providing a render enables the Full shading agreement check. The output includes `texture.png` and the decision in `result.json`. Use on selected swatches only. This approximation can also remove real color gradients.
+
+Selective fitting reserves every third evenly spaced input view for validation. Fewer than three views keep the authored file. The host uses Cycles light group passes to estimate a separate power gain per lamp data block and World, jointly with RGB gains for diffuse materials supported by at least two views. Set the lamp object's `appearance_light_group` property to tie lamps in the same zone. Emissive materials remain fixed.
+
+The host probes roughness (+0.14) and bump strength (×0.4) separately on supported Principled shaders, retaining texture links. Each change needs better highlight contrast or fine detail agreement in at least two fitting views and a 10% mean reduction in that error. The host compares the authored, calibrated and surface-adjusted results by mean absolute RGB error on reserved views. It keeps the authored scene unless a candidate improves that score. See `appearance/review_result.json` for trials and selection. No additional model calls or external evaluation images are used.
+
+### Full appearance textures
 
 The texture pass ranks keyframes by estimated visible 3D surface area and image quality. It authors inline Cycles materials for solid or uniform surfaces and foliage. For checks, stripes, chunky knit, rugs, wicker and textured floors, it favors a clean source-photo crop when one is available.
 
@@ -186,7 +222,7 @@ Execute geometry and/or appearance reconstruction from a `run.json`.
 aha3d run --config runs/my_room/run.json [--stage geometry|appearance|all] [--dry-run]
 ```
 
-Run overrides include `--out`, `--runtime`, `--gpus`, `--stage`, `--model`, `--rounds`, `--coverage-mode parallel|agent`, `--object-coverage all|main`, `--appearance-mode full|fast_analytical`, `--export-browser`, and `--dry-run`. The `--appearance-mode` flag rejects the deprecated `fast_lighting` mode.
+Run overrides include `--out`, `--runtime`, `--gpus`, `--stage`, `--model`, `--rounds`, `--coverage-mode parallel|agent`, `--object-coverage all|main`, `--appearance-mode full|fast_analytical|agent_direct`, `--export-browser`, and `--dry-run`. The `--appearance-mode` flag rejects the deprecated `fast_lighting` mode.
 
 `--gpus` chooses the devices of this run: one index (`--gpus 2`), several (`--gpus 1,3`) or the CPU (`--gpus cpu`); a GPU the machine does not offer is an error. Without it a run uses the runtime's `gpus`, else its single `gpu`, and the CPU when no usable GPU is found.
 
