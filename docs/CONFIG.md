@@ -96,6 +96,8 @@ All six fields accept a nonempty path or `null`. Supply either a prepared Pi3X d
 | `view_candidates_per_object` | `5` | Positive integer. Number of ranked recommendations for each object and default proposal page size. |
 | `diagnostic_views_per_object` | `3` | Positive integer. Target for automatic diagnostics, fallback source views and worker depth or edit probes. Explicit slots and frozen comparisons keep their own views. |
 | `auto_image_limit` | `8` | Positive integer. Limits automatic diagnostic previews, coverage source attachments and material return pages. Full evidence stays on disk. |
+| `context_rotate_tokens` | `180000` | Positive integer or `null` for default. Rotate the geometry controller conversation at completed group/merge boundaries once the last turn's `input_tokens` reaches this threshold. |
+| `episode_rotate_tokens` | `100000` | Positive integer or `null` for default. Rotate the geometry controller conversation at an episode boundary once the last turn's `input_tokens` reaches this threshold. |
 | `shell_stage` | `{"enabled":true,"record":null,"model":"gpt-6.2-sol","reasoning_effort":"high","review_reasoning_effort":"medium"}` | Object or `null` to skip. In shared agent mode the default shell model is the geometry model. |
 | `shell_stage.enabled` | `true` in the default block | Boolean, required when supplying a shell object. Enables structural shell fitting. |
 | `shell_stage.record` | `null` | Reviewed shell record file or `null`. Requires an enabled shell and matching source/reference bindings. |

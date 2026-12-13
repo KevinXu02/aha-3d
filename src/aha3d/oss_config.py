@@ -25,6 +25,10 @@ GEOMETRY_FEEDBACK_DEFAULTS = {
     'diagnostic_views_per_object': 3,
     'auto_image_limit': 8,
 }
+GEOMETRY_ROTATE_DEFAULTS = {
+    'context_rotate_tokens': 180_000,
+    'episode_rotate_tokens': 100_000,
+}
 DEFAULT_OBJECT_COVERAGE = 'all'
 REASONING_EFFORTS = ('low', 'medium', 'high', 'xhigh')
 COVERAGE_MODES = ('agent', 'parallel')
@@ -71,6 +75,7 @@ _RUN_KEYS = frozenset({
 _INPUT_KEYS = frozenset({'video', 'frames', 'cameras', 'pi3x', 'reference', 'source_scene'})
 _GEOMETRY_KEYS = frozenset({
     *GEOMETRY_FEEDBACK_DEFAULTS,
+    *GEOMETRY_ROTATE_DEFAULTS,
     'enabled', 'model', 'reasoning_effort', 'source_inventory_reasoning_effort',
     'small_object_reasoning_effort', 'merge_reasoning_effort', 'coverage_mode', 'object_coverage',
     'max_refinement_rounds', 'shell_stage', 'geometry_agent_mode', 'task_instructions',
@@ -449,6 +454,7 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
         'object_coverage': DEFAULT_OBJECT_COVERAGE,
         'max_refinement_rounds': DEFAULT_REFINEMENT_ROUNDS,
         **GEOMETRY_FEEDBACK_DEFAULTS,
+        **GEOMETRY_ROTATE_DEFAULTS,
         'shell_stage': {
             'enabled': True,
             'record': None,
@@ -523,6 +529,15 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
                     errors.append(f'run.geometry.{key}: must be a positive integer')
                 else:
                     resolved_geom[key] = value
+
+            for key, default in GEOMETRY_ROTATE_DEFAULTS.items():
+                raw_rot = raw_geom.get(key)
+                if raw_rot is None:
+                    resolved_geom[key] = default
+                elif not _is_int(raw_rot) or raw_rot < 1:
+                    errors.append(f'run.geometry.{key}: must be null or a positive integer')
+                else:
+                    resolved_geom[key] = raw_rot
 
             if 'shell_stage' in raw_geom:
                 shell = raw_geom['shell_stage']
@@ -847,6 +862,7 @@ def compile_pipeline_config(
     geom_sub_default = 'low' if geom_effort == 'low' else 'medium'
     geom_out: dict = {
         **geometry_feedback(geom),
+        **{key: geom.get(key) or default for key, default in GEOMETRY_ROTATE_DEFAULTS.items()},
         'workbench_device': geom.get('workbench_device', workbench_default),
         'reasoning_effort': geom_effort,
         'source_inventory_reasoning_effort': geom.get('source_inventory_reasoning_effort') or geom_sub_default,
@@ -921,6 +937,7 @@ def scaffold_run_config(runtime_ref: str | Path, *, name: str = 'my_room') -> di
             'object_coverage': DEFAULT_OBJECT_COVERAGE,
             'max_refinement_rounds': DEFAULT_REFINEMENT_ROUNDS,
             **GEOMETRY_FEEDBACK_DEFAULTS,
+            **GEOMETRY_ROTATE_DEFAULTS,
             'shell_stage': {
                 'enabled': True,
                 'record': None,

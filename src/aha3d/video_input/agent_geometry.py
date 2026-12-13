@@ -829,7 +829,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                             runtime.restore_depth(state, data)
                             state['observation'] = coverage_dispatch.apply(state, saved, read(saved), rows)
                             state['pending_receipt'] = None
-                            coverage_conversation.rotate(state, reviewer, state['next_turn'], 'merge')
+                            coverage_conversation.rotate(state, reviewer, state['next_turn'], 'merge', config)
                     except (BudgetStop, DecisionError):
                         raise
                     except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as error:
@@ -837,7 +837,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                         if rows := revision.get('coverage_dispatch'):
                             state['observation']['groups'] = coverage_dispatch.summarize(rows)
                     if pending['opens_episode']:
-                        coverage_conversation.rotate(state, reviewer, state['next_turn'], 'episode')
+                        coverage_conversation.rotate(state, reviewer, state['next_turn'], 'episode', config)
                     del state['pending_save']
                     state['next_turn'] += 1
                     checkpoint()
@@ -1242,7 +1242,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                             continue
                         if q['cursor'] != cursor and not parallel and not state.get('coverage_assignment') and material_feedback is None:
                             if coverage_queue.current(q):
-                                coverage_conversation.rotate(state, reviewer, number, 'group')
+                                coverage_conversation.rotate(state, reviewer, number, 'group', config)
                             else:
                                 coverage_conversation.switch(state, state.get('controller_conversation', 'decisions'), reviewer)
                         state['pending_receipt'] = None
@@ -1367,7 +1367,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                                            data, state, request['candidate'], saved, request,
                                            folder/'automatic_feedback', root)
                     if operation == 'retry_candidate_verification' and receipt['result'].get('dispatch'):
-                        coverage_conversation.rotate(state, reviewer, number, 'merge')
+                        coverage_conversation.rotate(state, reviewer, number, 'merge', config)
                 except (BudgetStop, DecisionError, PendingDecision):
                     raise
                 except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as error:
@@ -1375,7 +1375,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     if dispatch_rows is not None:
                         state['observation']['groups'] = coverage_dispatch.summarize(dispatch_rows)
                 if episode is None and session.initialize(state)['active_episode'] is not None:
-                    coverage_conversation.rotate(state, reviewer, number, 'episode')
+                    coverage_conversation.rotate(state, reviewer, number, 'episode', config)
                 state['next_turn'] += 1
                 checkpoint()
         except (BudgetStop, DecisionError) as error:

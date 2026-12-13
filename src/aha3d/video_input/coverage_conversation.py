@@ -44,9 +44,12 @@ def switch(state, directory, reviewer=None):
     state['coverage_conversation'] = directory
 
 
-def rotate(state, reviewer, number, boundary):
+def rotate(state, reviewer, number, boundary, config=None):
     """A new controller owns its next receipt and snapshot, never earlier deliveries."""
-    limit = EPISODE_ROTATE_AT_INPUT_TOKENS if boundary == 'episode' else ROTATE_AT_INPUT_TOKENS
+    cfg = config or {}
+    limit = (cfg.get('episode_rotate_tokens', EPISODE_ROTATE_AT_INPUT_TOKENS)
+             if boundary == 'episode'
+             else cfg.get('context_rotate_tokens', ROTATE_AT_INPUT_TOKENS))
     if state.get('coverage_assignment') or not large_history(reviewer, limit):
         return
     directory = f'coverage_decisions/{boundary}_{number:05d}'
