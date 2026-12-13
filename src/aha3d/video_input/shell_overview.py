@@ -2,6 +2,7 @@
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
+from aha3d.video_input import wall_geometry
 from aha3d.io import file_record, write
 
 
@@ -43,7 +44,9 @@ def render(config, data, out, layout=None):
                 if part['kind']!='wall':continue
                 ends=pixel(np.asarray(part['xy']),panel);color=(180,40,30) if part.get('plane_mode')=='agent' else (30,45,70)
                 draw.line([tuple(x) for x in ends],fill=color,width=3)
-                mid=ends.mean(0);draw.text(tuple(mid),part['id'],fill=color)
+                mid, _ = wall_geometry.interpolate(part['xy'], part['thickness'],
+                    wall_geometry.total_length(part['xy']) / 2, normal=part.get('normal'))
+                draw.text(tuple(pixel(mid[None], panel)[0]),part['id'],fill=color)
         draw.line((panel*width+25,610,panel*width+25+scale,610),fill='black',width=2)
         draw.text((panel*width+25,615),'1 unit | blue: source slots',fill='black')
     path=out/'overview.png';image.save(path)

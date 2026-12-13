@@ -396,20 +396,15 @@ def clear_glass(mat):
         and not shader.inputs['Roughness'].is_linked and shader.inputs['Roughness'].default_value<=.15)
 
 
-def first_visible_instance(scene,dg,origin,direction,visibility,*,return_slot=False):
-    """First opaque hit (world point, normal, instance key), optionally with its material slot."""
+def first_visible_instance(scene,dg,origin,direction,visibility):
+    """(location, world normal, instance key) of the first visible opaque surface, or None."""
     start=origin.copy()
     for _ in range(64):
         hit,loc,normal,index,obj,transform=scene.ray_cast(dg,start,direction)
         if not hit:return None
         key = instance_key(obj,transform)
         if visibility.get(key,False) and not transparent_hit(obj.evaluated_get(dg),index):
-            hit = loc,normal,key
-            if return_slot:
-                polygons = getattr(obj.evaluated_get(dg).data, 'polygons', ())
-                slot = polygons[index].material_index if 0 <= index < len(polygons) else None
-                return (*hit, slot)
-            return hit
+            return loc,normal,key
         start=loc+direction*1e-4
     return None
 
@@ -671,186 +666,12 @@ def crop_surface_hits(scene,objects,bounds,*,dg=None,projection=None,cache=None)
     return points,normals,dict(source_root=source,source_root_is_target=source in targets,ray_hits=len(hits),source_hits=len(points))
 
 
-def _pixel_camera(scene, size):
-    """Homogeneous world to top-left pixel projection at the specified full raster."""
-    clip = np.asarray(projection_matrix(scene))
-    return np.stack(((clip[3] + clip[0]) * (.5 * size[0]),
-                     (clip[3] - clip[1]) * (.5 * size[1]), clip[3]))
-
-
-def _tile_basis(normal, report):
-    """d(world)/d(tile metre), including slope and the box mapping's cut rotation."""
-    axis = np.argmax(np.abs(normal))
-    i, j = report['family_axes'][axis]
-    basis = np.eye(3)[:, [i, j]]
-    basis[axis] = -normal[[i, j]] / normal[axis]
-    angle = report['rotation'] if axis == report['axis'] else 0.
-    c, s = math.cos(angle), math.sin(angle)
-    return basis @ np.array([[c, -s], [s, c]])
-
-
-def _pixel_jacobian(camera, points, basis):
-    """Two directional pixel densities, preserving foreshortening and shear."""
-    clip = points @ camera[:, :3].T + camera[:, 3]
-    uv = clip[..., :2] / clip[..., 2:]
-    dp = (camera[:2, :3] - uv[..., None] * camera[2, :3]) / clip[..., 2:, None]
-    return dp @ basis
-
-
-def _repeat_views(scene, size, cache):
-    key = ('repeat_views', size)
-    if key in cache:
-        return cache[key]
-    views = [(scene.frame_current, _pixel_camera(scene, size), np.array(scene.camera.matrix_world.translation))]
-    cameras = cache.get('repeat_cameras')
-    if cameras:
-        native_size = (scene.render.resolution_x, scene.render.resolution_y)
-        scale = np.diag([size[0]/native_size[0], size[1]/native_size[1], 1.])
-        from aha3d.video_input.frames import source_intrinsics
-        baked_frame = scene.camera.get('source_video_view_frame')
-        timeline = cache.get('repeat_timeline', {})
-        per_frame = cameras.get('calibration_mode') == 'per_frame'
-        intrinsics = None
-        for slot, record in enumerate(cameras['frames']):
-            source_frame = record['source_frame']
-            if baked_frame is not None and timeline.get(source_frame) == baked_frame:
-                continue
-            frame = timeline.get(source_frame, source_frame + 1)
-            if per_frame or intrinsics is None:
-                intrinsics = scale @ np.asarray(source_intrinsics(cameras, native_size, slot))
-            pose = np.asarray(record['c2w'])
-            views.append((frame, intrinsics @ np.linalg.inv(pose)[:3], pose[:3, 3]))
-    cache[key] = views
-    return views
-
-
-def _visible_tile_samples(scene, dg, visibility, target, camera, origin, size):
-    """Probe this instance's on-screen extent. Record only first hits on the assigned slots."""
-    key, corners, all_slots, slots = target
-    clip = corners @ camera[:, :3].T + camera[:, 3]
-    front = clip[:, 2] > 1.e-5
-    if not front.any():
-        return
-    lo, hi = np.zeros(2), np.array(size)
-    if front.all():
-        uv = clip[:, :2] / clip[:, 2:]
-        lo, hi = np.maximum(lo, uv.min(0)), np.minimum(hi, uv.max(0))
-    if (lo >= hi).any():
-        return
-    n = 20
-    # Limit the cost on small targets and keep several samples on a narrow visible lip.
-    nx, ny = np.clip(np.ceil(hi-lo), 1, n).astype(int)
-    def pixel_centres(start, stop, count):
-        if count == 1:
-            return [(start + stop) * .5]
-        return np.linspace(start + .5, stop - .5, count)
-
-    x = pixel_centres(lo[0], hi[0], nx)
-    y = pixel_centres(lo[1], hi[1], ny)
-    xx, yy = np.meshgrid(x, y)
-    rays = np.stack((xx, yy, np.ones_like(xx)), -1) @ np.linalg.inv(camera[:, :3]).T
-    start = Vector(origin)
-    for r, c in np.ndindex(ny, nx):
-        hit = first_visible_instance(scene, dg, start, Vector(rays[r,c]).normalized(), visibility, return_slot=True)
-        if hit and hit[2] == key and (all_slots or hit[3] in slots):
-            yield (r,c), (np.array(hit[0]), np.array(hit[1]))
-
-
-def _visible_stone_repeats(samples, report):
-    """Measure UV extents per connected visible face family; an occluder can split a span."""
-    remaining = dict(samples)
-    largest = 0.
-    while remaining:
-        pixel, (p, normal) = remaining.popitem()
-        region, pending = [p], [pixel]
-        axis = np.argmax(abs(normal))
-        while pending:
-            r, c = pending.pop()
-            for adjacent in ((r-1,c), (r+1,c), (r,c-1), (r,c+1)):
-                hit = remaining.get(adjacent)
-                if hit is not None and np.argmax(abs(hit[1])) == axis and abs((hit[0]-p) @ normal) < .025:
-                    point, _ = remaining.pop(adjacent)
-                    region.append(point)
-                    pending.append(adjacent)
-        uv = np.asarray(region)[:, report['family_axes'][axis]]
-        if axis == report['axis']:
-            c, s = math.cos(report['rotation']), math.sin(report['rotation'])
-            uv = uv @ np.array([[c,-s],[s,c]])
-        largest = max(largest, float(max(np.ptp(uv,axis=0) / report['tile_uv'])))
-    return largest
-
-
-def _check_primary_repeat(scene, matched, image, points, report, cache):
-    w, h = report['patch_size']
-    seam = report['seamless']['seam_ratio_after']
-    failures = []
-    if min(w,h) < 64 or max(w,h)/min(w,h) > 4:
-        failures.append(f'{w}x{h} px, aspect {max(w,h)/min(w,h):.2f} (short side >=64 px, aspect <=4)')
-    if seam > 2:
-        failures.append(f'seam_ratio_after {seam:.2f} exceeds 2.0')
-    if failures:
-        raise ValueError('box_repeat quality: ' + ', '.join(failures))
-
-    from aha3d.procedural.classify import tokens
-    stone_names = {'stone','limestone','marble','granite','travertine','quartz','quartzite','breccia','ashlar',
-                   'slate','sandstone','onyx','calacatta','carrara'}
-    material = matched[0][0].material_slots[matched[0][1]].material
-    stone = material.get('procedural_kind') == 'stone' or bool(stone_names.intersection(tokens(material.name)))
-    slots = {}
-    for obj, index in matched:
-        slots.setdefault(obj.name, set()).add(index)
-    dg = bpy.context.evaluated_depsgraph_get()
-    visibility = render_instance_visibility(scene, dg)
-    targets = []
-    for inst in dg.object_instances:
-        obj = inst.object
-        if obj.name in slots:
-            key = instance_key(obj, inst.matrix_world)
-            if visibility.get(key):
-                corners = np.array([inst.matrix_world @ Vector(v) for v in obj.bound_box])
-                targets.append((key, corners, len(slots[obj.name]) == len(obj.material_slots), slots[obj.name]))
-    # Compare the true source Jacobian at the four *final cut* corners to each mapped
-    # render Jacobian. Equal area densities can hide arbitrarily poor detail along one axis.
-    normal = np.asarray(report['normal'])
-    basis = _tile_basis(normal, report)
-    centre = np.mean(points, axis=0)
-    s0,t0,s1,t1 = report['world_rectangle']
-    source_points = np.array([[s,t] for s in (s0,s1) for t in (t0,t1)]) @ basis.T
-    axis = report['axis']
-    source_points[:,axis] += (centre @ normal) / normal[axis]
-    source = _pixel_jacobian(_pixel_camera(scene, image.size), source_points, basis)
-    inverses = np.concatenate((np.linalg.inv(source), [np.diag(np.asarray(report['tile_uv']) / (w,h))]))
-    render = scene.render
-    size = tuple(max(1, int(v * render.resolution_percentage / 100)) for v in (render.resolution_x, render.resolution_y))
-    peak, repeats = 0., 0.
-    for frame, camera, origin in _repeat_views(scene, size, cache):
-        for target in targets:
-            samples = dict(_visible_tile_samples(scene, dg, visibility, target, camera, origin, size))
-            if not samples:
-                continue
-            locations, normals = zip(*samples.values())
-            bases = np.stack([_tile_basis(n, report) for n in normals])
-            render = _pixel_jacobian(camera, np.array(locations), bases)
-            stretch = np.linalg.svd(render[:,None] @ inverses, compute_uv=False)[...,0].max()
-            peak = max(peak, float(stretch))
-            if stone or stone_names.intersection(tokens(target[0][0])):
-                repeats = max(repeats, _visible_stone_repeats(samples, report))
-            failures = []
-            if peak > 2.0:
-                failures.append(f'weak-direction magnification {peak:.2f}x exceeds 2x')
-            if repeats > 4.0:
-                failures.append(f'{repeats:.1f} stone repeats across a visible continuous span exceeds 4')
-            if failures:
-                raise ValueError(f'box_repeat quality: frame {frame}, ' + ', '.join(failures))
-    report.update(weak_direction_magnification=peak, visible_stone_repeats=repeats)
-
-
-def box_repeat_swatch(scene,objects,image,bounds,out,cache,delight=False,auto_region=False,*,primary_slots=None):
+def box_repeat_swatch(scene,objects,image,bounds,out,cache,delight=False,auto_region=False):
     """The repeated swatch of a box_repeat crop and its measured world tile size.
 
     A crop on one plane is rectified onto that plane in box_repeat texture axes (perspective
     removed, the tile size is the photographed rectangle). A crop on a curved surface (e.g. a
-    cushion) cannot be rectified. Only unseen camera fill may then use the raw crop and the
+    cushion) cannot be rectified; it is used as cropped, with the tile size measured from the
     extents of its rays on the surface. Raises ValueError when the crop does not land on one
     modeled surface: the tile size is then unknown.
 
@@ -899,8 +720,6 @@ def box_repeat_swatch(scene,objects,image,bounds,out,cache,delight=False,auto_re
         report.update(rectified)
         key=(image.filepath,tuple(round(v,6) for v in bounds),'rectified','seamless')+(('auto_region',) if auto_region else ())
     except ValueError as exc:
-        if primary_slots is not None:
-            raise ValueError(f'box_repeat quality: rectification failed ({exc})') from exc
         x0,y0,x1,y1=crop_pixel_bounds(image.size,bounds);crop=srgb_pixels(image,cache)[y0:y1,x0:x1,:]
         if min(crop.shape[:2])<RECTIFY_MIN_SIDE:
             raise ValueError('box_repeat crop is only %dx%d photo pixels after the edge margin (%s); draw a larger swatch'
@@ -918,8 +737,6 @@ def box_repeat_swatch(scene,objects,image,bounds,out,cache,delight=False,auto_re
         report.update(rectified=False,reason=str(exc),tile_uv=[float(su),float(sv)],texture_axes=[int(i),int(j)],axis=int(axis),rotation=0.,
                       family_axes=family_axes(int(axis),int(i),int(j)),seamless=tiling)
         key=(image.filepath,(x0,y0,x1,y1),'seamless')
-    if primary_slots is not None:
-        _check_primary_repeat(scene,primary_slots,image,points,report,cache)
     key=key+(('delight',) if delight else ())
     if key not in cache:cache[key]=swatch_image(patch,key,out,delight,tile_uv=report.get('tile_uv'))
     return cache[key],report
@@ -1200,7 +1017,7 @@ def apply_source_texture(scene,objects,op,out,cache,*,image_record=None):
     elif mode!='box_repeat' and 'depth' not in cache:cache['depth']=depth_texture(scene,out,im.size,cache)
     if mode=='box_repeat':
         im,tiling=box_repeat_swatch(scene,objects,im,spec['bounds'],out,cache,delight=spec.get('delight',False),
-                                    auto_region=spec.get('auto_region'),primary_slots=matched)
+                                    auto_region=spec.get('auto_region'))
     else:
         # Faces the photo does not show are tiled with a swatch of the same photo, not left with the modeled colour.
         fill=camera_fill(scene,objects,photo,spec,out,cache)

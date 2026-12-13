@@ -9,7 +9,7 @@ import numpy as np
 from aha3d.engine.decision import INTEGER, STRING, array, strict_object
 from aha3d.io import file_record, read, write
 from aha3d.json_query import command as json_command
-from aha3d.video_input import shell_review_context as review_context
+from aha3d.video_input import shell_review_context as review_context, wall_geometry
 
 
 NUMBER = dict(type='number')
@@ -107,6 +107,109 @@ def fit_plane(views, surface, tolerance=.055):
                 observed_xyz=[lo.tolist(), hi.tolist()], views=per_view)
 
 
+def _fold_rms(points):
+    """Best two-line orthogonal least squares split in angular order."""
+    x, y = (points - points.mean(axis=0)).T
+
+    # Cumulative moments score every split without refitting O(N) samples per split.
+    def errors(x, y):
+        n = np.arange(1, len(x)+1)
+        sx, sy = x.cumsum(), y.cumsum()
+        xx = (x*x).cumsum() - sx*sx/n
+        yy = (y*y).cumsum() - sy*sy/n
+        xy = (x*y).cumsum() - sx*sy/n
+        return (xx + yy - np.hypot(xx-yy, 2*xy)) / 2
+    scores = errors(x, y)[:-1] + errors(x[::-1], y[::-1])[-2::-1]
+    # At least two points define each line. Clamp roundoff on exact folds.
+    return float(np.sqrt(max(0., scores[1:-1].min()) / len(points)))
+
+
+def fit_curve(views, tolerance=.055, *, plane=None, local=False):
+    """Test one vertical circular arc against a plane and a discrete fold."""
+    if not views:
+        return None
+    xyz = np.concatenate([v[2] for v in views])
+    if len(xyz) < 32:
+        return None
+    xy = np.asarray(xyz[:, :2], dtype=float)
+    weights = np.concatenate([np.full(len(p), 1 / (len(p)*len(views))) for _, _, p in views])
+    rng = np.random.default_rng(0)
+    a, b, c = xy[rng.choice(len(xy), (3, 256), p=weights)]
+    u, v = b-a, c-a
+    det = 2 * wall_geometry.cross(u, v)
+    valid = np.abs(det) > 1e-10
+    u, v = u[valid], v[valid]
+    delta = (v * (u*u).sum(1)[:,None] - u * (v*v).sum(1)[:,None])[:,::-1] * [1,-1]
+    delta /= det[valid,None]
+    best, keep = 0., None
+    for center, radius in zip(a[valid]+delta, np.linalg.norm(delta, axis=1)):
+        if .25 <= radius <= 50:
+            mask = np.abs(np.linalg.norm(xy-center, axis=1)-radius) < tolerance
+            score = weights @ mask
+            if score > best:
+                best, keep = score, mask
+    if keep is None:
+        return None
+    for _ in range(2):
+        if keep.sum() < 32:
+            return None
+        points = xy[keep]
+        w = np.sqrt(weights[keep])
+        matrix = np.column_stack((2*points, np.ones(len(points))))
+        solution = np.linalg.lstsq(matrix*w[:,None], (points*points).sum(1)*w, rcond=None)[0]
+        center = solution[:2]
+        radius = float(np.sqrt(max(0., solution[2] + center @ center)))
+        residual = np.abs(np.linalg.norm(xy-center, axis=1) - radius)
+        keep = residual < tolerance
+    fraction = float(weights @ keep)
+    if not .25 <= radius <= 50 or fraction < (.80 if local else .75) or keep.sum() < 32:
+        return None
+    if not local:
+        if plane is None:
+            plane = fit_plane(views, 'wall', tolerance)
+        if plane and plane['confirmed']:
+            planar = weights @ (np.abs(xyz @ plane['normal'] - plane['offset']) < tolerance)
+            if planar >= .70 and fraction < planar + .10:
+                return None
+    supported = xyz[keep]
+    if np.ptp(supported[:,2]) < .35:
+        return None
+    angles = np.arctan2(*(supported[:,:2] - center).T[::-1])
+    ordered = np.sort(angles)
+    gaps = np.diff(np.r_[ordered, ordered[0]+2*np.pi])
+    start = ordered[(gaps.argmax()+1) % len(ordered)]
+    sweep = 2*np.pi - gaps.max()
+    sagitta = radius * (1 - np.cos(sweep / 2))
+    if (not np.deg2rad(18) <= sweep < np.deg2rad(350) or sagitta <= 2*tolerance
+            or np.partition(gaps, -2)[-2] > .35*sweep):
+        return None
+    order = np.argsort((angles - start) % (2*np.pi))
+    fold_rms = _fold_rms(xy[keep][order])
+    circle_rms = float(np.sqrt(np.mean(residual[keep]**2)))
+    sharp_fold = bool(fold_rms <= .35*tolerance or circle_rms >= .75*fold_rms)
+    rows, cameras, sides = [], [], []
+    for slot, camera, points in views:
+        error = np.abs(np.linalg.norm(points[:,:2]-center, axis=1) - radius)
+        score = float(np.mean(error < tolerance))
+        rows.append(dict(slot=slot, inlier_fraction=score, median_residual=float(np.median(error))))
+        if score >= .55:
+            cameras.append(camera)
+            inliers = points[error < tolerance, :2]
+            sides.append(np.median(np.sum((inliers-center)*(camera[:2]-inliers), axis=1)))
+    confirmed = any(np.linalg.norm(a-b) > 2*tolerance for a,b in combinations(cameras, 2))
+    count = int(np.clip(1 + np.ceil(sweep / max(.20/radius, np.deg2rad(10))), 5, 24))
+    theta = np.linspace(start, start+sweep, count)
+    profile = center + radius*np.column_stack((np.cos(theta), np.sin(theta)))
+    # The room lies to the left when cameras see the inside of a CCW arc.
+    if sides and np.median(sides) > 0:
+        profile = profile[::-1]
+    return dict(center=center.tolist(), radius=radius, sagitta=float(sagitta),
+                sweep_degrees=float(np.rad2deg(sweep)), confirmed=confirmed and not sharp_fold, xy=profile.tolist(),
+                circle_rms=circle_rms, fold_rms=fold_rms, sharp_fold_warning=sharp_fold,
+                observed_xyz=np.quantile(supported, [.02,.98], axis=0).tolist(), views=rows,
+                inlier_fraction=fraction)
+
+
 def source_evidence(index, clouds=None):
     result = []
     for obj in index['objects']:
@@ -114,10 +217,15 @@ def source_evidence(index, clouds=None):
         if surface and not obj.get('furniture'):
             views = clouds[obj['id']] if clouds is not None else observations(obj)
             plane = fit_plane(views, surface) if surface != 'column' else None
+            curve = None
+            if surface == 'wall' and views and (not plane or not plane['confirmed']
+                    or np.mean([v['inlier_fraction'] for v in plane['views']]) < .90
+                    or any(v['median_residual'] > .025 for v in plane['views'])):
+                curve = fit_curve(views, plane=plane)
             bounds = None
             if views:
                 bounds = np.quantile(np.concatenate([v[2] for v in views]), [.02, .98], axis=0).tolist()
-            result.append(dict(id=obj['id'], name=obj['name'], kind=surface, plane=plane,
+            result.append(dict(id=obj['id'], name=obj['name'], kind=surface, plane=plane, curve=curve,
                                bounds=bounds, observation=obj.get('observation', ''),
                                source_slots=[v['slot'] for v in obj['views']]))
     return result
@@ -150,7 +258,7 @@ def proposal_part(part):
 def resolve(proposal, evidence, clouds=None):
     """Commit topology, replacing supported plane coordinates with the measured fit."""
     by_id = {row['id']: row for row in evidence}
-    parts, walls, junctions = {}, {}, {}
+    parts, straight_walls, straight_junctions, endpoint_junctions = {}, {}, {}, {}
     for row in proposal['parts']:
         identity, surface = row['id'], row['kind']
         if (not re.fullmatch('[a-z][a-z0-9_]{0,63}', identity) or identity in parts
@@ -171,19 +279,21 @@ def resolve(proposal, evidence, clouds=None):
                     plane_source='agent_override' if mode == 'agent' else ('multiview_depth' if confirmed else 'source_layout'))
         if mode == 'agent': part['replaced_depth_plane'] = plane
         if surface == 'wall':
-            if len(xy) != 2 or np.linalg.norm(xy[1] - xy[0]) < 1e-4:
-                raise ValueError('A wall needs two distinct inner-face endpoints')
-            delta = xy[1] - xy[0]
-            length = np.linalg.norm(delta)
-            proposal_normal = np.array([-delta[1], delta[0]]) / length
-            normal = proposal_normal
-            offset = float(xy[0] @ normal)
-            if confirmed:
-                normal = np.asarray(plane['normal'][:2]); offset = plane['offset']
-            walls[identity] = dict(normal=normal, offset=offset, proposal_normal=proposal_normal,
-                                   length=length, plane_source=part['plane_source'])
-            for position, point in enumerate(xy):
-                junctions.setdefault(tuple(point), []).append((identity, position))
+            wall_geometry.validate_profile(xy, identity)
+            for position in (0, len(xy)-1):
+                endpoint_junctions.setdefault(tuple(xy[position]), []).append((identity, position))
+            if wall_geometry.is_polyline(part):
+                if mode != 'agent':
+                    curve = by_id.get(identity, {}).get('curve')
+                    part['plane_source'] = 'multiview_curve' if curve and curve['confirmed'] else 'source_layout'
+            else:
+                proposal_normal = wall_geometry.inward_normals(xy)[0]
+                normal = np.asarray(plane['normal'][:2]) if confirmed else proposal_normal
+                offset = plane['offset'] if confirmed else float(xy[0] @ normal)
+                straight_walls[identity] = dict(normal=normal, offset=offset, proposal_normal=proposal_normal,
+                    length=wall_geometry.total_length(xy), plane_source=part['plane_source'])
+                for position, point in enumerate(xy):
+                    straight_junctions.setdefault(tuple(point), []).append((identity, position))
         elif confirmed and surface in ('floor', 'ceiling'):
             part['z'] = [plane['offset']]
         parts[identity] = part
@@ -191,26 +301,44 @@ def resolve(proposal, evidence, clouds=None):
         raise ValueError('Layout needs at least one structural part')
     from aha3d.video_input.shell_corners import fit_returns, room_frame
 
-    fit_evidence = {k:v for k,v in by_id.items() if k in walls and v['kind'] == 'wall' and parts[k].get('plane_mode') != 'agent'}
+    fit_evidence = {k:v for k,v in by_id.items() if k in straight_walls and v['kind'] == 'wall' and parts[k].get('plane_mode') != 'agent'}
     fit_clouds = {k:v for k,v in (clouds or {}).items() if k in fit_evidence}
-    corner_fits = fit_returns(walls, junctions, fit_evidence, fit_clouds) if clouds else []
-    for identity, wall in walls.items():
+    corner_fits = fit_returns(straight_walls, straight_junctions, fit_evidence, fit_clouds) if clouds else []
+    for identity, wall in straight_walls.items():
         parts[identity].update(normal=wall['normal'].tolist(), plane_source=wall['plane_source'])
+    warnings = [f"{e['id']}: sharp fold may explain circular evidence. Review the profile in RGB."
+                for e in evidence if (e.get('curve') or {}).get('sharp_fold_warning')]
     anchors = {}
-    for point, incident in junctions.items():
-        # Shared source-layout corners stay joined when their fitted lines agree.
-        normals = np.asarray([walls[identity]['normal'] for identity, _ in incident])
-        offsets = np.asarray([walls[identity]['offset'] for identity, _ in incident])
+    for point, incident in endpoint_junctions.items():
+        fixed = [i for i, _ in incident if parts[i]['plane_mode'] == 'agent']
+        lines = [i for i, _ in incident if i in straight_walls and i not in fixed]
+        if not lines:
+            continue
         p = np.asarray(point)
-        shift = np.linalg.lstsq(normals, offsets - normals @ p, rcond=1e-4)[0]
-        candidate = p + shift
-        joined = np.linalg.norm(shift) <= .5 and np.max(np.abs(normals @ candidate - offsets)) < 1e-5
-        if joined:
-            anchors[point] = candidate.tolist()
-        for (identity, position), normal, offset in zip(incident, normals, offsets):
-            projected = p + (offset - p @ normal) * normal
-            if parts[identity].get('plane_mode') != 'agent':
-                parts[identity]['xy'][position] = (candidate if joined else projected).tolist()
+        normals = np.asarray([straight_walls[i]['normal'] for i in lines])
+        offsets = np.asarray([straight_walls[i]['offset'] for i in lines])
+        residual = offsets - normals @ p
+        candidate = p
+        if not fixed:
+            shift = np.linalg.lstsq(normals, residual, rcond=1e-4)[0]
+            if np.linalg.norm(shift) <= .5 and np.max(np.abs(normals @ shift - residual)) < 1e-5:
+                candidate = p + shift
+        anchors[point] = candidate.tolist()
+        # If no joint solution exists, only the unjoined straight walls
+        # project to their own planes. Curves and slab corners stay pinned.
+        for i, position in incident:
+            if i in fixed:
+                continue
+            endpoint = candidate
+            if i in straight_walls:
+                n = straight_walls[i]['normal']
+                error = straight_walls[i]['offset'] - n @ candidate
+                if abs(error) >= 1e-5:
+                    endpoint = candidate + error * n
+                    if fixed:
+                        warnings.append(f'{i}: measured plane misses fixed agent corner {fixed} at {point}. '
+                                        'The fitted wall remains on its plane.')
+            parts[i]['xy'][position] = endpoint.tolist()
     floors = {p['z'][0] for p in parts.values() if p['kind'] == 'floor'}
     ceilings = {p['z'][0] for p in parts.values() if p['kind'] == 'ceiling'}
     for part in parts.values():
@@ -219,11 +347,9 @@ def resolve(proposal, evidence, clouds=None):
             xy = np.asarray(part['xy'])
             if surface in ('floor', 'ceiling') and part.get('plane_mode') != 'agent':
                 xy = np.asarray([anchors.get(tuple(p), p) for p in xy])
-            part['xy'] = checked_polygon(xy).tolist()
-        else:
-            xy = np.asarray(part['xy'])
-            if np.linalg.norm(xy[1] - xy[0]) < 1e-4:
-                raise ValueError('Wall collapsed after applying fitted plane: ' + part['id'])
+            polygon = checked_polygon(xy)
+            if part['plane_mode'] != 'agent':
+                part['xy'] = polygon.tolist()
         if surface in ('wall', 'column') and part.get('plane_mode') != 'agent':
             for i, levels in enumerate((floors, ceilings)):
                 if not levels:
@@ -233,10 +359,87 @@ def resolve(proposal, evidence, clouds=None):
                     part['z'][i] = closest
             if part['z'][0] >= part['z'][1]:
                 raise ValueError('Shell height collapsed after joining the slabs')
-    frame = room_frame([part for part in parts.values()
-                        if part['kind'] == 'wall' and part['plane_source'] == 'multiview_depth'])
-    return dict(parts=list(parts.values()), limitations=proposal['limitations'], corner_fits=corner_fits,
+        if surface == 'wall':
+            warnings.extend(wall_geometry.validate_strip(part))
+    frame = room_frame([parts[i] for i in straight_walls if parts[i]['plane_source'] == 'multiview_depth'])
+    limitations = list(dict.fromkeys([*proposal['limitations'], *warnings]))
+    return dict(parts=list(parts.values()), limitations=limitations, warnings=warnings, corner_fits=corner_fits,
                 room_frame=frame)
+
+
+def _draft_connections(walls):
+    """Intersect observed end tangents. Only an unambiguous single cycle can define a slab."""
+    ends = []
+    for wall in walls:
+        xy = np.asarray(wall['xy'])
+        directions = wall_geometry.tangents(xy)
+        for k in (0, -1):
+            ends.append(((wall['id'], k), xy[k], directions[k]))
+    candidates, links = [], {}
+    for (a, p, u), (b, q, v) in combinations(ends, 2):
+        if a[0] == b[0] or abs(u @ v) > np.cos(np.deg2rad(20)):
+            continue
+        shifts = np.linalg.solve(np.column_stack((u, -v)), q-p)
+        if np.max(np.abs(shifts)) > .6:
+            continue
+        corner = (p + shifts[0]*u).tolist()
+        candidates.append(dict(endpoints=[list(a), list(b)], xy=corner))
+        links.setdefault(a, []).append((b, corner))
+        links.setdefault(b, []).append((a, corner))
+    if not ends or any(len(links.get(key, [])) != 1 for key, _, _ in ends):
+        return candidates, None
+    profiles = {w['id']: w['xy'] for w in walls}
+    start = current = ends[0][0]
+    polygon = []
+    while current[0] in profiles:
+        identity, k = current
+        xy = profiles.pop(identity)
+        polygon.append(links[current][0][1])
+        polygon.extend((xy if k == 0 else xy[::-1])[1:-1])
+        current, _ = links[identity, -1 if k == 0 else 0][0]
+    if profiles or current != start:
+        return candidates, None
+    try:
+        return candidates, checked_polygon(np.asarray(polygon)).tolist()
+    except ValueError:
+        return candidates, None
+
+
+def draft_layout(evidence, clouds):
+    """Editable extent and corner hypotheses, never an implicit proposal."""
+    levels, walls = [], []
+    for item in evidence:
+        identity, surface = item['id'], item['kind']
+        plane, curve = item.get('plane'), item.get('curve')
+        measured = plane and plane['confirmed']
+        if surface in ('floor', 'ceiling') and measured:
+            levels.append(dict(id=identity, kind=surface, z=plane['offset'], z_source='multiview_depth'))
+        if surface != 'wall':
+            continue
+        if curve and curve['confirmed']:
+            walls.append(dict(id=identity, xy=curve['xy'], xy_source='multiview_curve'))
+        elif measured and clouds.get(identity):
+            n, d = np.asarray(plane['normal'][:2]), plane['offset']
+            tangent = np.array([n[1], -n[0]])
+            xy = np.concatenate([points[:, :2] for _, _, points in clouds[identity]])
+            inliers = xy[np.abs(xy @ n - d) < .055]
+            if not len(inliers):
+                continue
+            span = np.quantile(inliers @ tangent, [.02, .98])
+            if span[1] - span[0] >= 1e-4:
+                profile = d*n + span[:, None]*tangent
+                walls.append(dict(id=identity, xy=profile.tolist(), xy_source='observed_plane_extent'))
+    heights = [points[:, 2] for views in clouds.values() for _, _, points in views if len(points)]
+    for surface, quantile in (('floor', .02), ('ceiling', .98)):
+        if heights and not any(row['kind'] == surface for row in levels):
+            levels.append(dict(kind=surface, z=float(np.quantile(np.concatenate(heights), quantile)),
+                               z_source='quantile_estimate'))
+    candidates, polygon = _draft_connections(walls)
+    draft = dict(levels=levels, walls=walls, corner_candidates=candidates,
+                 editable_priors=dict(thickness=.15, color=[.75, .75, .75]))
+    if polygon and len(walls) == sum(e['kind'] == 'wall' for e in evidence):
+        draft['slab_polygon'] = polygon
+    return draft
 
 
 def _source_cameras(data, slots):
@@ -244,7 +447,7 @@ def _source_cameras(data, slots):
                  c2w=data.pose(s).tolist()) for s in slots]
 
 
-def prepare(stage, index, plan, measurements):
+def prepare(stage, plan, measurements, clouds, evidence):
     from aha3d.video_input import geometry_review_pages
     from aha3d.video_input.shell_overview import render as render_overview
 
@@ -258,12 +461,10 @@ def prepare(stage, index, plan, measurements):
         plan['selected'] = list(dict.fromkeys([*plan['selected'], *layout.get('source_layout_slots', [])]))
         write(stage.out / 'selection/selection.json', plan)
         return dict(path=str(path), file=file_record(path))
-    clouds = {o['id']: observations(o) for o in index['objects']
-              if kind(o['semantic_class']) and not o.get('furniture')}
-    evidence = source_evidence(index, clouds)
     slots = plan.get('initial', plan['selected'])[:6]
     context_path = stage.out / 'source_context.json'
-    write(context_path, dict(source_structure=evidence, measurements=measurements,
+    draft = draft_layout(evidence, clouds)
+    write(context_path, dict(source_structure=evidence, draft_layout=draft, measurements=measurements,
         input_binding=stage.data.binding, anchor_cameras=[
             dict(slot=s, K=stage.data.K(s).tolist(), c2w=stage.data.pose(s).tolist()) for s in slots]))
     python = stage.config['runtime']['python']
@@ -271,16 +472,26 @@ def prepare(stage, index, plan, measurements):
         'Complete the structural shell before furnishing the room, using the source photos and depth below. '
         'Correct mistaken source inventory identities or kinds and add missing parts supported by the photos. '
         'Inspect objects whenever useful for occlusion, scale or layout; the shell parts table represents walls, floors, ceilings and columns. Use scene XYZ coordinates. '
-        'For walls, give xy as the two interior-face endpoints ordered with the room on the left, '
+        'For walls, give xy as two interior-face endpoints for a straight wall or 3+ ordered vertices '
+        'for a curved/polyline wall. Keep the room on the left. You may author any supported profile from RGB '
+        'and depth in either mode. Only the endpoints of fitted polylines can snap to adjoining planes. Give '
         'z as [bottom, top], and thickness outward. For floors/ceilings use a boundary-ordered XY polygon, '
         'z as [interior surface elevation], and thickness outward. Columns use an XY profile and [bottom, top]. '
         'Reuse identical XY vertices at shared corners and slab joins. Agent endpoints initialize every wall. Set plane_mode=fitted to propose a depth fit, or plane_mode=agent to retain your proposed coordinates; document evidence and uncertainty in limitations when depth is weak or multi-view RGB convinces you the fit is wrong. Pi3X is predicted evidence, never an immutable truth. Default to perpendicular short returns '
-        'where the photos support a right-angle junction. Consider predicted plane fits as evidence alongside RGB and '
+        'where the photos support a right-angle junction. Preserve real protruding corner pilasters, '
+        'boxed wall jogs and stepped returns (~8+ cm deep) as short walls, a column, or polyline wall '
+        'vertices instead of squaring them off. Consider predicted plane fits as evidence alongside RGB and '
         'observed spans. Place boundaries and unsupported planes from the best available photo evidence; '
         'record uncertain surfaces and corners in limitations. Give approximate linear RGB in [0,1]. '
-        'Door/window openings are added during object modeling. Query the saved evidence by path/IDs/keys instead of dumping whole indexes. '
+        'Door/window openings are added later with shell_opening using inner arc lengths from xy[0]. '
+        'The editable partial draft gives observed spans, possible joins and neutral color/thickness priors. '
+        'Choose straight, folded or curved profiles from the source. Check sharp_fold_warning. '
+        'Supply the complete parts table including missing topology and levels. Query the evidence by path or ID. '
         'Use --offset/--limit to page, or --all for every matching value; complete files and native tools remain available.\nSOURCE SUMMARY:\n'
         + json.dumps(review_context.source_summary(evidence, context_path, python=python), separators=(',', ':'))
+        + '\nDRAFT SUMMARY: ' + json.dumps(dict(walls=len(draft['walls']), levels=draft['levels'],
+            candidate_corners=len(draft['corner_candidates']), slab_polygon='slab_polygon' in draft))
+        + '\nDRAFT QUERY: ' + json_command(context_path, '/draft_layout', python=python, values=True)
         + '\nREFERENCE QUERY: ' + json_command(context_path, '/measurements', python=python, values=True)
         + '\nEXACT CAMERA QUERY: ' + json_command(context_path, '/anchor_cameras', ['slot', 'K', 'c2w'], python=python))
 
@@ -439,8 +650,9 @@ def prompt_text(record):
             'as limitations. Use root(id, kind) to reference an existing root. '
             'Keep its geometry and transform fixed. Attach fixtures to their own semantic roots. '
             'For a door or window hole call shell_opening(wall_id, start, end, bottom, top) in build(ctx), '
-            'using distances from xy[0] along the listed wall and absolute scene z. Keep this call in '
+            'using inner arc lengths from xy[0] along the two-point straight or 3+ point curved wall and absolute part z. Keep this call in '
             'subsequent scripts and adjust only the local bounds if evidence changes. '
+            'Native wall UVMap follows arc length. box_repeat and planar_complete still use planar projections. '
             'Use shell_material(id, material) for a custom wall/slab finish.\n'
             + json.dumps([{k: v for k, v in p.items() if k != 'color'} for p in parts], separators=(',', ':')))
     if basis:

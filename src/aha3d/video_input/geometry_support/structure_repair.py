@@ -11,7 +11,7 @@ import numpy as np
 
 from aha3d.engine.improved import CheckedThread
 from aha3d.io import file_record, lock, read, write, write_frozen
-from aha3d.video_input import shell_corners, shell_fit, shell_validation
+from aha3d.video_input import shell_corners, shell_fit, shell_validation, wall_geometry
 
 
 @contextmanager
@@ -22,7 +22,8 @@ def fit_policy(config, data, evidence):
     by_id={e['id']:e for e in evidence}
     for identity in preserved:
         item=by_id.get(identity,{})
-        if item.get('kind')!='wall' or not (item.get('plane') or {}).get('confirmed'):
+        if (item.get('kind')!='wall' or not (item.get('plane') or {}).get('confirmed')
+                or (item.get('curve') or {}).get('confirmed')):
             raise ValueError('Preserving a measured free plane requires confirmed wall evidence: '+identity)
     original_fit=shell_corners.fit_returns
     original_slots=shell_validation.review_slots
@@ -101,17 +102,18 @@ def run(config,data,out,root,*,seed,thread=None):
     root,out=Path(root).resolve(),Path(out).resolve()
     model=config.get('shell_model',structure.MODEL)
     config=dict(config,project_root=str(root),model=model,author_model=model,
-                reasoning_effort='high',evidence_limits='log_only')
-    config.pop('model_budget',None)
+                evidence_limits='log_only')
     saved=load_seed(config,data,seed)
     out.mkdir(parents=True,exist_ok=True)
     binding=dict(mode='prepared_shell_repair',source=data.binding,
                  reference=dict(path=config['reference'],file=file_record(config['reference'])),
-                 model=model,effort='high',seed=dict(path=saved['path'],files=saved['files']),
+                 model=model,effort=structure.effort(config, 'd0_shell_review_00'),
+                 model_budget=config.get('model_budget'),seed=dict(path=saved['path'],files=saved['files']),
                  structure_corrections=config.get('structure_corrections',[]),
                  preserve_measured_plane_ids=config.get('preserve_measured_plane_ids',[]),
                  producer={p.name:file_record(p) for p in (Path(__file__),Path(structure.__file__),Path(shell_fit.__file__),
-                           Path(shell_corners.__file__),Path(shell_validation.__file__),Path(structure_patches.__file__))})
+                           Path(shell_corners.__file__),Path(shell_validation.__file__),Path(structure_patches.__file__),
+                           Path(wall_geometry.__file__))})
     write_frozen(out/'binding.json', binding)
     with lock(out/'.prepare.lock'):
         if (out/'shell_record.json').exists():
@@ -125,14 +127,11 @@ def run(config,data,out,root,*,seed,thread=None):
         write(context/'index.json',index);write(context/'reviewed_index.json',index)
         write(context/'binding.json',saved['context_binding']);write(context/'patch_review.json',saved['patch_review'])
         write(context/'receipt.json',dict(saved['context_receipt'],index_file=file_record(context/'index.json')))
-        support=structure_patches.record_support(index,out)
-        # The complete reviewed observations are persisted references, not a
-        # sparse substitute and not previously authored geometry.
-        clouds={o['id']:shell_fit.observations(o) for o in index['objects']
-                if shell_fit.kind(o['semantic_class']) and not o.get('furniture')}
-        evidence=shell_fit.source_evidence(index,clouds)
+        clouds, evidence = structure_patches.evidence_state(index)
+        support = structure_patches.record_support(index, out, clouds, evidence)
         write(out/'recovery_proposal.json',saved['proposal'])
-        reviewer=thread or CheckedThread(out/'decisions',model=model,effort='high',transport='app-server')
+        reviewer=thread or CheckedThread(out/'decisions',model=model, effort=config.get('reasoning_effort', 'high'),
+            transport='app-server', budget=config.get('model_budget'), deadline_unix=config.get('geometry_deadline_unix'))
         stage=structure.Stage(config,data,out,root,reviewer)
         stage.extra_prompt=(
             '\nPREPARED-SHELL RECOVERY: This is a new validation, not approval of the old blocked result. '

@@ -196,9 +196,8 @@ def main():
     views, reference = diagnostic_views(scene, geometry, request['reference'], out, int(options['diagnostic_size']))
     renderer=dict(engine='BLENDER_WORKBENCH',rendered_reference_views=sum(bool(v['reference_image']) for v in views))
     if renderer['rendered_reference_views']:
-        import gpu
-        renderer.update(graphics_renderer=gpu.platform.renderer_get(),graphics_vendor=gpu.platform.vendor_get(),
-            graphics_backend=gpu.platform.backend_type_get())
+        from aha3d.blender.workbench import graphics_metadata
+        renderer.update(graphics_metadata())
     else:
         renderer.update(status='not_applicable',reason='No reference view rendered; model-edge export is CPU geometry computation')
     write(out / 'extraction.json', dict(binding_signature=request['binding'], geometry=geometry,

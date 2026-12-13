@@ -19,7 +19,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[4]
 sys.path[:0] = [str(ROOT), str(ROOT / 'src')]
 from aha3d.io import file_record, read, write
-from aha3d.blender.workbench import neutral
+from aha3d.blender.workbench import graphics_metadata, neutral
 from aha3d.video_input.adaptive_blender import check_render_camera, frame_camera
 
 
@@ -182,14 +182,7 @@ def render(spec, out):
             color_source='Authored constant Principled Base Color/RGB or procedural palette midpoint approximation; saved viewport fallback' if mode == 'material' else 'Uniform middle gray',
             CUDA_VISIBLE_DEVICES=os.environ.get('CUDA_VISIBLE_DEVICES'),
             LIBGL_ALWAYS_SOFTWARE=os.environ.get('LIBGL_ALWAYS_SOFTWARE'))
-        try:
-            import gpu
-            renderer['graphics_renderer'] = gpu.platform.renderer_get()
-            renderer['graphics_vendor'] = gpu.platform.vendor_get()
-            if hasattr(gpu.platform, 'backend_type_get'):
-                renderer['graphics_backend'] = gpu.platform.backend_type_get()
-        except Exception:
-            renderer['graphics_renderer'] = 'not reported'
+        renderer.update(graphics_metadata())
     if file_record(source) != before_file:
         raise ValueError('Saved input scene changed during Workbench rendering')
     result = dict(status='available', renderer=renderer, images=rows,

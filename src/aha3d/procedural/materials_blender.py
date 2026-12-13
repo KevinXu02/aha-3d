@@ -1,6 +1,7 @@
 """Inline Cycles materials with metre-scale patterns and render-camera filtering."""
 import math
 import random
+import struct
 
 import bpy
 
@@ -383,6 +384,60 @@ def inline_footprint_node(tree):
                 or target.data_path != prop or not target.use_fallback_value or target.fallback_value != fallback):
             return None
     return node
+
+
+def evaluate_inline_footprint(scene):
+    """Exact Python evaluation of _PIXEL_EXPRESSION for read-only multi-render sessions."""
+    r = scene.render
+    c = scene.camera.data if scene.camera else None
+    ax, ay = r.pixel_aspect_x, r.pixel_aspect_y
+    pct = r.resolution_percentage
+    width = max(1, math.floor(r.resolution_x * pct / 100)) * ax
+    height = max(1, math.floor(r.resolution_y * pct / 100)) * ay
+    fit = c.sensor_fit if c else 'AUTO'
+    if c is None:
+        scale = 36.0 / 50.0
+    elif c.type == 'ORTHO':
+        scale = -c.ortho_scale
+    elif c.type == 'PERSP':
+        scale = (c.sensor_height if fit == 'VERTICAL' else c.sensor_width) / c.lens
+    else:
+        scale = 0.0
+    extent = width if fit == 'HORIZONTAL' else height if fit == 'VERTICAL' else max(width, height)
+    return scale * max(ax, ay) / extent
+
+
+class FrozenInlineFootprints:
+    """Replace verified inline_footprint_node drivers with static sockets in read-only render processes.
+
+    Blender's depsgraph treats driven shader node trees as animated and re-syncs all of them on every
+    render call even with use_persistent_data=True. Never use before saving a .blend file.
+    """
+    def __init__(self, scene):
+        self.sockets = []
+        self.last_value = None
+        for material in bpy.data.materials:
+            tree = material.node_tree
+            if tree is None:
+                continue
+            node = inline_footprint_node(tree)
+            if node is None:
+                continue
+            tree.animation_data_clear()
+            self.sockets.append(node.outputs[0])
+        self.update(scene)
+
+    def update(self, scene):
+        if not self.sockets:
+            return
+        value = evaluate_inline_footprint(scene)
+        # Compare in float32 (Blender socket storage precision) so unchanged intrinsics skip all writes.
+        stored = struct.unpack('f', struct.pack('f', value))[0]
+        if stored == self.last_value:
+            return
+        for socket in self.sockets:
+            socket.default_value = stored
+        self.last_value = stored
 
 
 def _inline_footprint(g, geometry, *, area=False):

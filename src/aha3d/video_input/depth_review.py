@@ -1,6 +1,7 @@
 """Bounded signed-depth evidence for the fixed video geometry review."""
 from pathlib import Path
 import re
+import threading
 
 import numpy as np
 
@@ -69,6 +70,9 @@ def projected_depth(points, K, size, grid):
     return depth, np.isfinite(depth)
 
 
+_ARCHIVE_LOCK = threading.Lock()
+
+
 def pi3x_depths(data, path, samples, *, cache=None):
     from aha3d.reference_inputs import rigid
 
@@ -82,23 +86,36 @@ def pi3x_depths(data, path, samples, *, cache=None):
                       data.cameras.get('world_transform', np.eye(4)))
     files = [path / 'inputs.json', path / 'predictions.npz'] + ([alignment] if registered else [])
     archive_key = tuple((str(p.resolve()), tuple(sorted(file_record(p).items()))) for p in files)
-    loaded = cache.get('pi3x_archives', {}).get(archive_key) if cache is not None else None
-    if loaded is None:
+    if cache is not None:
+        with _ARCHIVE_LOCK:
+            archives = cache.setdefault('pi3x_archives', {})
+            loaded = archives.get(archive_key)
+            if loaded is None:
+                with np.load(path / 'predictions.npz', allow_pickle=False) as raw:
+                    local, confidence, edges = raw['local_points'], raw['conf'], raw['non_edge']
+                    poses, intrinsics = raw['camera_poses'], raw['intrinsics']
+                count, ph, pw = local.shape[:3]
+                if (local.shape != (count, ph, pw, 3) or confidence.shape != (count, ph, pw, 1)
+                        or edges.shape != (count, ph, pw) or poses.shape != (count, 4, 4)
+                        or intrinsics.shape != (count, 3, 3) or len(ids) != count
+                        or meta.get('processed_size_wh', [pw, ph]) != [pw, ph]):
+                    raise ValueError('Pi3X depth, camera and frame arrays differ')
+                loaded = (local, confidence, edges, poses, intrinsics)
+                for value in loaded: value.setflags(write=False)
+                archives[archive_key] = loaded
+            else:
+                local, confidence, edges, poses, intrinsics = loaded
+                count, ph, pw = local.shape[:3]
+    else:
         with np.load(path / 'predictions.npz', allow_pickle=False) as raw:
             local, confidence, edges = raw['local_points'], raw['conf'], raw['non_edge']
             poses, intrinsics = raw['camera_poses'], raw['intrinsics']
-    else:
-        local, confidence, edges, poses, intrinsics = loaded
-    count, ph, pw = local.shape[:3]
-    if (local.shape != (count, ph, pw, 3) or confidence.shape != (count, ph, pw, 1)
-            or edges.shape != (count, ph, pw) or poses.shape != (count, 4, 4)
-            or intrinsics.shape != (count, 3, 3) or len(ids) != count
-            or meta.get('processed_size_wh', [pw, ph]) != [pw, ph]):
-        raise ValueError('Pi3X depth, camera and frame arrays differ')
-    if cache is not None and loaded is None:
-        loaded = (local, confidence, edges, poses, intrinsics)
-        for value in loaded: value.setflags(write=False)
-        cache.setdefault('pi3x_archives', {})[archive_key] = loaded
+        count, ph, pw = local.shape[:3]
+        if (local.shape != (count, ph, pw, 3) or confidence.shape != (count, ph, pw, 1)
+                or edges.shape != (count, ph, pw) or poses.shape != (count, 4, 4)
+                or intrinsics.shape != (count, 3, 3) or len(ids) != count
+                or meta.get('processed_size_wh', [pw, ph]) != [pw, ph]):
+            raise ValueError('Pi3X depth, camera and frame arrays differ')
     index = {identity: i for i, identity in enumerate(ids)}
     rgb_scale = np.diag([data.size[0] / pw, data.size[1] / ph, 1])
     depths = {}

@@ -97,7 +97,7 @@ def prepare(config, data, state, out, shell):
             common_apertures=config.get('common_apertures'),
             behavior='Host creates these shell roots before build(ctx) and merges their declarations. Do not recreate, move or parent their geometry. Use separate roots for fixtures. Structural repairs use the existing explicit repair operations.',
             helpers=({'shell_material(id, material)':'Assign a material to one existing shell surface.',
-                'shell_opening(wall_id, start, end, bottom, top)':'Wall-local distances: start/end run from xy[0] toward xy[1]; bottom/top use that part coordinate z. Use source-supported bounds inside its span. Common apertures, when configured, remain locked.'} if shell else {})),
+                'shell_opening(wall_id, start, end, bottom, top)':'Use inner-face arc lengths from xy[0] for start/end on straight (2 points) or curved (3+ points) walls. Use part z for bottom/top. Use source-supported bounds inside its span. Common apertures, when configured, remain locked.'} if shell else {})),
         helpers=dict(
             context='ctx.scene, K, c2w, size, photo, frames, cameras, world_from_room, room_from_world, working_up',
             globals='bpy, np, math, random, Vector, Matrix, Euler',

@@ -72,9 +72,9 @@ def page(values, count=12):
 
 def source_summary(evidence, path, *, python):
     return dict(parts=len(evidence), kinds=dict(Counter(r['kind'] for r in evidence)),
-        confirmed_predictions=sum(bool((r.get('plane') or {}).get('confirmed')) for r in evidence),
+        confirmed_predictions=sum(any((r.get(k) or {}).get('confirmed') for k in ('plane', 'curve')) for r in evidence),
         ids=page([r['id'] for r in evidence]), complete_evidence=str(Path(path).resolve()),
-        query=command(path, '/source_structure', ['id', 'kind', 'bounds', 'plane', 'source_slots'], python=python),
+        query=command(path, '/source_structure', ['id', 'kind', 'bounds', 'plane', 'curve', 'source_slots'], python=python),
         note='Predictions and source observations, not GT or visual acceptance. Query any IDs or all rows.')
 
 
@@ -85,7 +85,7 @@ def review_summary(layout, checks, conflicts, binding, report_path, changed, *, 
     return dict(part_count=len(layout['parts']), kinds=dict(Counter(p['kind'] for p in layout['parts'])),
         part_ids=page([p['id'] for p in layout['parts']]),
         wall_support_counts=dict(Counter(r['status'] for r in walls)),
-        conflict_ids=page(list(dict.fromkeys(conflicts))),
+        warnings=page(checks.get('warnings', [])), conflict_ids=page(list(dict.fromkeys(conflicts))),
         possible_open_boundary_count=len(checks.get('possible_open_boundaries', [])),
         camera_clearance=dict(status=clearance.get('status', 'see_full_report'), collision_count=len(collisions),
                               affected_parts=page(sorted({r['root_id'] for r in collisions}))),

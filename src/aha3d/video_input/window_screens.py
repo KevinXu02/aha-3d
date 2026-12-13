@@ -289,13 +289,13 @@ def sam3_masks(config, runtime, jobs, out):
     sam = runtime.get('sam3') or {}
     if not sam.get('python') or not sam.get('checkpoint'):
         raise ValueError('window_screens needs runtime.sam3 (python, checkpoint) to cut the photographed glass')
-    from aha3d.runtime import gpu_choices, gpu_env, gpu_slot
+    from aha3d.runtime import gpu_choices, gpu_env, gpu_lease_fds, gpu_slot
     jobs_path = out / 'sam3_jobs.json'; write(jobs_path, todo)
     with gpu_slot(config.get('gpu_lock') or runtime.get('gpu_lock'), gpu_choices(runtime)) as gpu:
         with (out / 'sam3.log').open('w') as log:
             subprocess.run([sam['python'], '-I', str(Path(__file__).with_name('window_glass_sam3.py')), str(jobs_path),
                             sam['checkpoint']], check=True, stdout=log, stderr=subprocess.STDOUT,
-                           env=dict(os.environ, **gpu_env(gpu)), timeout=1800)
+                           env=dict(os.environ, **gpu_env(gpu)), pass_fds=gpu_lease_fds(), timeout=1800)
 
 
 def cut_for(row, masks):

@@ -57,16 +57,99 @@ def check_render_camera(scene, size, view):
         raise ValueError('Render changed the calibrated camera at slot %s' % view['slot'])
 
 
-def static_room(scene):
-    static_modifiers = {'BEVEL', 'WEIGHTED_NORMAL', 'SOLIDIFY', 'SUBSURF', 'TRIANGULATE', 'WELD', 'DECIMATE'}
-    if any(mat.animation_data or getattr(mat.node_tree, 'animation_data', None) for mat in bpy.data.materials):
-        return False
-    return not any(
-        obj.animation_data or obj.constraints or obj.particle_systems
+def static_object(obj):
+    """Check for animation or deformation on the object and its data."""
+    return not (
+        obj.type in {'GPENCIL', 'GREASEPENCIL', 'VOLUME', 'POINTCLOUD', 'ARMATURE'}
+        or (obj.type == 'FONT' and getattr(obj, 'instance_type', None) == 'VERTS')
+        or obj.animation_data or obj.constraints or obj.particle_systems
+        or getattr(obj, 'rigid_body', None) is not None
+        or (getattr(obj, 'parent', None) is not None
+            and getattr(obj, 'parent_type', None) in {'BONE', 'BONE_RELATIVE', 'ARMATURE'})
         or getattr(obj.data, 'animation_data', None) or getattr(obj.data, 'shape_keys', None)
-        or any(mod.type not in static_modifiers for mod in obj.modifiers)
-        for obj in scene.objects if obj.type != 'CAMERA'
+        or any(mod.type not in {'BEVEL', 'WEIGHTED_NORMAL', 'SOLIDIFY', 'SUBSURF',
+                                'TRIANGULATE', 'WELD', 'DECIMATE'} for mod in obj.modifiers)
     )
+
+
+def static_scene_settings(scene, *, include_render_handlers=True):
+    handlers = getattr(getattr(bpy, 'app', None), 'handlers', None)
+    names = ('frame_change_pre', 'frame_change_post', 'depsgraph_update_pre', 'depsgraph_update_post')
+    if include_render_handlers:
+        names += ('render_init', 'render_pre', 'render_post', 'render_write',
+                  'render_complete', 'render_cancel', 'render_stats')
+    if any(getattr(handlers, name, None) for name in names):
+        return False
+    if (getattr(scene, 'animation_data', None) is not None
+            or getattr(scene, 'background_set', None) is not None):
+        return False
+    return not any(mat.animation_data or getattr(mat.node_tree, 'animation_data', None)
+                   for mat in bpy.data.materials)
+
+
+def static_room(scene, *, include_render_handlers=True):
+    """Check scene objects and their dependencies before reusing evaluated geometry."""
+    if not static_scene_settings(scene, include_render_handlers=include_render_handlers):
+        return False
+
+    scene_collection = getattr(scene, 'collection', None)
+    if scene_collection is None:
+        objects = [obj for obj in scene.objects
+                   if obj.type != 'CAMERA' or getattr(obj, 'instance_collection', None) is not None]
+    else:
+        objects = []
+        scene_collections = [scene_collection]
+        seen_scene_collections = set()
+        while scene_collections:
+            collection = scene_collections.pop()
+            if collection in seen_scene_collections:
+                continue
+            seen_scene_collections.add(collection)
+            if getattr(collection, 'animation_data', None) is not None:
+                return False
+            objects.extend(obj for obj in collection.objects
+                           if obj.type != 'CAMERA' or getattr(obj, 'instance_collection', None) is not None)
+            scene_collections.extend(collection.children)
+
+    # Traverse instanced collections separately so their cameras are checked too.
+    collections = []
+    seen_objects = set()
+    seen_collections = set()
+    while objects or collections:
+        if collections:
+            collection = collections.pop()
+            if collection in seen_collections:
+                continue
+            seen_collections.add(collection)
+            if getattr(collection, 'animation_data', None) is not None:
+                return False
+            objects.extend(collection.objects)
+            collections.extend(collection.children)
+            continue
+
+        obj = objects.pop()
+        if obj in seen_objects:
+            continue
+        seen_objects.add(obj)
+        if obj.type == 'CAMERA':
+            if obj.animation_data or obj.constraints or getattr(obj, 'rigid_body', None) is not None:
+                return False
+        elif not static_object(obj):
+            return False
+
+        if obj.parent is not None:
+            if obj.type == 'CAMERA' and obj.parent_type in {'BONE', 'BONE_RELATIVE', 'ARMATURE'}:
+                return False
+            objects.append(obj.parent)
+
+        if (collection := obj.instance_collection) is not None:
+            collections.append(collection)
+
+        for dep_attr in ('bevel_object', 'taper_object', 'follow_curve'):
+            if (dep := getattr(obj.data, dep_attr, None)) is not None:
+                objects.append(dep)
+
+    return True
 
 
 def root_metadata(scene, objects):
@@ -248,7 +331,7 @@ def render_preview(scene, spec, out, rows):
     """Select a diagnostic or shader preview without saving the source scene."""
     if spec['style'] == 'material':
         return render_material_preview(scene, spec, out, rows)
-    from aha3d.blender.workbench import neutral
+    from aha3d.blender.workbench import graphics_metadata, neutral
 
     if spec['style'] != 'clay':
         raise ValueError('Geometry preview requires clay; use material for a shader preview')
@@ -273,14 +356,7 @@ def render_preview(scene, spec, out, rows):
                 color_source='Authored constant Base Color/RGB, palette midpoint approximation, or saved viewport fallback' if mode == 'material' else 'Uniform middle gray',
                 CUDA_VISIBLE_DEVICES=os.environ.get('CUDA_VISIBLE_DEVICES'),
                 LIBGL_ALWAYS_SOFTWARE=os.environ.get('LIBGL_ALWAYS_SOFTWARE'))
-            try:
-                import gpu
-                renderer['graphics_renderer'] = gpu.platform.renderer_get()
-                renderer['graphics_vendor'] = gpu.platform.vendor_get()
-                if hasattr(gpu.platform, 'backend_type_get'):
-                    renderer['graphics_backend'] = gpu.platform.backend_type_get()
-            except Exception:
-                renderer['graphics_renderer'] = 'not reported'
+            renderer.update(graphics_metadata())
     finally:
         scene.render.use_compositing, scene.render.use_sequencer = old_compositing, old_sequencer
     if file_record(source) != before:
@@ -339,11 +415,28 @@ def render_material_preview(scene, spec, out, rows):
         interpretation='Material/light preview, not neutral geometry diagnostics or formal acceptance'))
 
 
+def root_rows(scene, objects):
+    metadata = root_metadata(scene, objects)
+    return [dict(id=identity, semantic_class=obj.get('semantic_class', ''),
+                 role=obj.get('placement_role'), matrix_world=[list(row) for row in obj.matrix_world],
+                 **metadata[identity])
+            for identity, obj in objects.items()]
+
+
+def render_views(scene, spec, out):
+    from aha3d.video_input.frames import calibrated_preview
+
+    size, views = calibrated_preview(spec['size'], spec['views'], spec.get('percent', 100))
+    spec = dict(spec, size=size, views=views, percent=100)
+    render_preview(scene, spec, out, root_rows(scene, roots(scene)))
+
+
 def main():
     spec_file, destination = sys.argv[sys.argv.index('--') + 1:]
     spec, out = read(spec_file), Path(destination)
     scene = bpy.context.scene
-    if spec['operation'] == 'inventory_support':
+    operation = spec['operation']
+    if operation == 'inventory_support':
         from aha3d.blender.placement_check import inventory_support
         previous = read(spec['previous']) if spec.get('previous') else None
         placement = {}
@@ -351,19 +444,11 @@ def main():
         write(out / 'placement.json', dict(placement, support=rows))
         write(out / 'support.json', rows)
         return
-    objects = roots(scene)
-    metadata = root_metadata(scene, objects)
-    rows = [dict(id=identity, semantic_class=obj.get('semantic_class', ''),
-                 role=obj.get('placement_role'), matrix_world=[list(row) for row in obj.matrix_world],
-                 **metadata[identity])
-            for identity, obj in objects.items()]
-    operation = spec['operation']
     if operation == 'render_views':
-        from aha3d.video_input.frames import calibrated_preview
-        size, views = calibrated_preview(spec['size'], spec['views'], spec.get('percent', 100))
-        spec = dict(spec, size=size, views=views, percent=100)
-        render_preview(scene, spec, out, rows)
+        render_views(scene, spec, out)
         return
+    objects = roots(scene)
+    rows = root_rows(scene, objects)
     if operation == 'inventory':
         write(out / 'worker.json', dict(roots=rows))
         return

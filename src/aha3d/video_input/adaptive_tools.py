@@ -92,22 +92,22 @@ def blender(config, scene, out, operation, **inputs):
     command = [str(runtime['blender']), '-b', str(scene), '-t', str(runtime.get('threads', 4)),
                '--disable-autoexec', '--python-exit-code', '1', '-P', str(HERE / 'adaptive_blender.py'),
                '--', str(spec), str(out)]
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES='', PYTHONPATH=str(HERE.parents[1]))
+    env = dict(os.environ, PYTHONPATH=str(HERE.parents[1]))
     material = operation == 'render_views' and inputs.get('style') == 'material'
     workbench = operation == 'render_views' and not material
+    if not workbench or config.get('workbench_device', 'cpu') == 'cpu':
+        env['CUDA_VISIBLE_DEVICES'] = ''
     gpu_binding = None
     session = config.get('_diagnostic_worker')
     compatible = workbench or operation == 'sample_depth'
-    if compatible and session is None and config.get('workbench_device') == 'gpu':
+    if compatible and (session is not None or config.get('workbench_device') == 'gpu'):
         from . import diagnostic_worker
-        scope = diagnostic_worker.active_episode()
-        if scope is not None:
-            session = scope.get(config) if workbench else scope.live_worker()
-    if session is not None and compatible:
-        worker = session.request('adaptive', dict(scene=str(scene), spec=str(spec), out=str(out)))
-        write(out / 'worker.json', worker)
-        if workbench: write(out / 'gpu_execution.json', session.binding)
-        return worker
+        with diagnostic_worker.episode_worker(config, create=workbench) as session:
+            if session is not None:
+                worker = session.request('adaptive', dict(scene=str(scene), spec=str(spec), out=str(out)))
+                write(out / 'worker.json', worker)
+                if workbench: write(out / 'gpu_execution.json', session.binding)
+                return worker
     if session is not None and material:
         raise ValueError('Material rendering must run outside the geometry diagnostic worker')
     if material:

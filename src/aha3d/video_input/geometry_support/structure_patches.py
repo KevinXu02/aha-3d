@@ -10,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
+import zipfile
 
 import numpy as np
 
@@ -43,42 +45,62 @@ def select_patch(text, boxed, roi):
     Input candidates have mask, score and optional phrase. Candidate differences
     outside the declared patch do not establish a different local surface.
     """
-    count = int(roi.sum())
+    count = np.count_nonzero(roi)
     if not count:
         raise ValueError('Empty structural patch')
-    pairs = []
+    rows = np.flatnonzero(roi.any(axis=1))
+    cols = np.flatnonzero(roi.any(axis=0))
+    y0, y1 = int(rows[0]), int(rows[-1]) + 1
+    x0, x1 = int(cols[0]), int(cols[-1]) + 1
+    roi_crop = roi[y0:y1, x0:x1]
+    best = None
+    eligible = 0
+
     def coverage(item):
         mask = np.asarray(item['mask'], dtype=bool)
         if mask.shape != roi.shape:
             raise ValueError('SAM3 candidate raster differs from the native patch')
-        return mask & roi, float((mask & roi).sum() / count)
+        cropped = mask[y0:y1, x0:x1] & roi_crop
+        return cropped, np.count_nonzero(cropped)
+
     left = [(item, *coverage(item)) for item in text]
     right = [(item, *coverage(item)) for item in boxed]
     report = dict(text_candidates=len(left), box_candidates=len(right),
-                  best_text_coverage=max([v[2] for v in left], default=0.),
-                  best_box_coverage=max([v[2] for v in right], default=0.))
+                  best_text_coverage=max((v[2] for v in left), default=0) / count,
+                  best_box_coverage=max((v[2] for v in right), default=0) / count)
     for a, am, ac in left:
         for b, bm, bc in right:
-            union = int((am | bm).sum())
-            agree = float((am & bm).sum()/max(1, union))
-            intersection = am & bm
-            retained = float(intersection.sum()/count)
-            containment=float(intersection.sum()/max(1,bm.sum()))
-            if intersection.sum() >= MIN_PATCH_PIXELS and containment >= CONTAINMENT:
-                pairs.append((retained,containment,float(a['score'])+float(b['score']),a,b,intersection,agree,ac,bc))
-    if not pairs:
+            if min(ac, bc) < MIN_PATCH_PIXELS:
+                continue
+            pixels = np.count_nonzero(am & bm)
+            containment = pixels / bc
+            if pixels >= MIN_PATCH_PIXELS and containment >= CONTAINMENT:
+                eligible += 1
+                rank = (pixels/count, containment, float(a['score']) + float(b['score']))
+                if best is None or rank > best[0]:  # Keep first text-major tie.
+                    best = rank, a, b, am, bm, ac, bc, pixels
+    if best is None:
         return None, dict(report, decision='rejected: no sufficient box-supported subset contained in semantic text mask'), None
-    pairs.sort(key=lambda row: row[:3], reverse=True)
-    best = pairs[0]
-    # Different ceiling tiles or floor pieces may be equally valid subsets of
-    # one physical plane. Choose one; do not union, fill or reject them merely
-    # because their extent differs. Geometry and source review remain required.
-    return (best[5], dict(report, decision='accepted', patch_coverage=best[0],
-                        box_in_text_fraction=best[1],prompt_patch_iou=best[6],
-                        selected_text_coverage=best[7],selected_box_coverage=best[8],
-                        partial_evidence=best[0]<.95,eligible_subsets=len(pairs),score=float(best[3]['score']),
-                        box_score=float(best[4]['score']), phrase=best[3].get('phrase')),
-                        (best[3], best[4]))
+    rank, a, b, am, bm, ac, bc, pixels = best
+    full = np.zeros(roi.shape, dtype=bool)
+    np.logical_and(am, bm, out=full[y0:y1, x0:x1])
+    report.update(decision='accepted', patch_coverage=rank[0], box_in_text_fraction=rank[1],
+                  prompt_patch_iou=pixels/(ac + bc - pixels), selected_text_coverage=ac/count,
+                  selected_box_coverage=bc/count, partial_evidence=rank[0] < .95,
+                  eligible_subsets=eligible, score=float(a['score']), box_score=float(b['score']),
+                  phrase=a.get('phrase'))
+    return full, report, (a, b)
+
+
+def _savez_fast(path, arrays):
+    path = Path(path)
+    with TemporaryDirectory(dir=path.parent) as directory:
+        temporary = Path(directory) / path.name
+        with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+            for name, value in arrays.items():
+                with archive.open(f'{name}.npy', 'w', force_zip64=True) as entry:
+                    np.lib.format.write_array(entry, np.asanyarray(value), allow_pickle=False)
+        temporary.replace(path)
 
 
 def sam_batch(jobs_path):
@@ -87,7 +109,13 @@ def sam_batch(jobs_path):
     from PIL import Image
     from sam3.model.sam3_image_processor import Sam3Processor
     from sam3.model_builder import build_sam3_image_model
-    from aha3d.engine.object_masks import instances
+
+    def instances(result):
+        masks = (result['masks'].detach() > .5).cpu().numpy()
+        scores = result['scores'].detach().float().cpu().numpy().reshape(-1)
+        for mask, score in zip(masks, scores):
+            if mask.any():
+                yield np.squeeze(mask), float(score)
 
     jobs = read(jobs_path)
     checkpoints = {j['checkpoint'] for j in jobs}
@@ -99,27 +127,30 @@ def sam_batch(jobs_path):
         w, h = image.size
         processor = Sam3Processor(model, confidence_threshold=.3)
         masks, raw, rows = {}, {}, []
+        text_by_kind = {}
         with torch.inference_mode(), torch.autocast('cuda', dtype=torch.bfloat16):
             state = processor.set_image(image)
             for obj in read(job['objects']):
                 roi = patch_roi((w, h), obj['bbox_xyxy'])
-                text = []
-                # Canonical surface class avoids prompting for a named foreground
-                # whiteboard/cabinet embedded in a long wall description.
-                for phrase in (obj['kind'], obj['kind'] + ' surface'):
-                    processor.reset_all_prompts(state)
-                    for mask, score, _ in instances(processor.set_text_prompt(prompt=phrase, state=state)):
-                        text.append(dict(mask=mask, score=score, phrase=phrase))
+                text = text_by_kind.get(obj['kind'])
+                if text is None:
+                    text = []
+                    # Canonical surface class avoids prompting for a named foreground
+                    # whiteboard/cabinet embedded in a long wall description.
+                    for phrase in (obj['kind'], obj['kind'] + ' surface'):
+                        processor.reset_all_prompts(state)
+                        for mask, score in instances(processor.set_text_prompt(prompt=phrase, state=state)):
+                            text.append(dict(mask=mask, score=score, phrase=phrase))
+                    text_by_kind[obj['kind']] = text
                 processor.reset_all_prompts(state)
                 x0, y0, x1, y1 = obj['bbox_xyxy']
                 prompt = [(x0+x1)/2/w, (y0+y1)/2/h, (x1-x0)/w, (y1-y0)/h]
-                boxed = [dict(mask=m, score=s) for m, s, _ in instances(processor.add_geometric_prompt(prompt, True, state))]
-                mask, row, chosen = select_patch(text, boxed, roi)
-                # Retain raw predicted masks even when rejected. No semantic claim
-                # is inferred merely from their score, planarity or storage.
-                for mode, candidates in (('text', text), ('box', boxed)):
-                    for i, candidate in enumerate(candidates):
-                        raw[f"{obj['id']}__{mode}_{i:03d}"] = candidate['mask']
+                boxed = [dict(mask=m, score=s) for m, s in instances(processor.add_geometric_prompt(prompt, True, state))]
+                mask, row, _ = select_patch(text, boxed, roi)
+                if job['save_raw_candidates']:
+                    for mode, candidates in (('text', text), ('box', boxed)):
+                        for i, candidate in enumerate(candidates):
+                            raw[f"{obj['id']}__{mode}_{i:03d}"] = candidate['mask']
                 row.update(id=obj['id'], declared_bbox_xyxy=obj['bbox_xyxy'], kind=obj['kind'],
                            raw_candidates=[dict(mode=mode, index=i, score=float(c['score']), phrase=c.get('phrase'))
                                            for mode, cs in (('text',text),('box',boxed)) for i,c in enumerate(cs)])
@@ -130,8 +161,9 @@ def sam_batch(jobs_path):
                 rows.append(row)
                 print(json.dumps({k:v for k,v in row.items() if k!='raw_candidates'}), flush=True)
         output = Path(job['out'])
-        np.savez_compressed(output, **masks)
-        np.savez_compressed(output.with_name('raw_candidates.npz'), **raw)
+        _savez_fast(output, masks)
+        if job['save_raw_candidates']:
+            _savez_fast(output.with_name('raw_candidates.npz'), raw)
         write(output.with_suffix('.json'), dict(photo=job['photo'], size=[w,h],
               method='structural_visible_patch_text_box_intersection',
               rule=dict(min_box_in_text_fraction=CONTAINMENT,min_intersection_pixels=MIN_PATCH_PIXELS,
@@ -163,15 +195,17 @@ def reselect_masks(config,data,objects,out):
                 report['size']!=list(data.size) or read(objects_path)!=wanted):
             raise ValueError('Raw structural mask seed native photo, raster or patch declarations differ')
         raw=folder/'raw_candidates.npz'
-        if not raw.exists():
-            record=report.get('raw_candidate_source')
-            if not record or file_record(record['path'])!=record['file']:
-                raise ValueError('Raw structural candidates are missing or changed')
-            raw=Path(record['path'])
+        if not raw.is_file():
+            record = report.get('raw_candidate_source') or {}
+            raw = Path(record.get('path', ''))
+            if not raw.is_file() or file_record(raw) != record.get('file'):
+                raise ValueError('Raw structural candidates are missing or changed. Choose a valid raw seed '
+                                 'or rerun SAM3 with shell_stage.save_raw_candidates=true.')
         for path in (report_path,objects_path,raw):records[str(path)]=file_record(path)
         sources[slot]=(wanted,report,raw)
     binding=dict(source=data.binding,objects=objects,checkpoint=expected,producer=file_record(__file__),
-                 raw_seed=dict(path=str(source),files=records),method='cpu_partial_patch_reselection')
+                 save_raw_candidates=False, raw_seed=dict(path=str(source),files=records),
+                 method='cpu_partial_patch_reselection')
     bound=out/'binding.json'
     if bound.exists() and read(bound)!=binding:
         raise ValueError('Raw patch reselection binding changed; use a new output')
@@ -209,7 +243,7 @@ def reselect_masks(config,data,objects,out):
                         selected.update(box=[int(xs.min()),int(ys.min()),int(xs.max()+1),int(ys.max()+1)],pixels=int(mask.sum()))
                     new_rows.append(selected)
             write(folder/'objects.json',wanted)
-            np.savez_compressed(output,**masks)
+            _savez_fast(output, masks)
             write(report_path,dict(photo=report['photo'],size=report['size'],objects=new_rows,
                   method='cpu_partial_patch_reselection',raw_candidate_source=dict(path=str(raw_path),file=file_record(raw_path)),
                   source_report=dict(path=str(source/f'slot_{slot:06d}'/'masks.json'),file=records[str(source/f'slot_{slot:06d}'/'masks.json')]),
@@ -225,11 +259,12 @@ def run_masks(config, data, objects, out):
     """Run the dedicated selector once; the ordinary object selector is unchanged."""
     if config.get('structure_mask_seed'):
         return reselect_masks(config,data,objects,out)
-    from aha3d.runtime import gpu_choices, gpu_env, gpu_slot
+    from aha3d.runtime import cuda_job_slot, gpu_choices, gpu_env
     from aha3d.video_input.geometry_review import process
     out = Path(out).resolve(); out.mkdir(parents=True, exist_ok=True)
     sam = config['runtime']['sam3']
-    binding = dict(source=data.binding, objects=objects, checkpoint=dict(path=sam['checkpoint'],
+    save_raw = (config.get('shell_stage') or {}).get('save_raw_candidates', False)
+    binding = dict(source=data.binding, objects=objects, save_raw_candidates=save_raw, checkpoint=dict(path=sam['checkpoint'],
                    file=file_record(sam['checkpoint'])), producer=file_record(__file__))
     bound = out / 'binding.json'
     if bound.exists() and read(bound) != binding:
@@ -248,11 +283,13 @@ def run_masks(config, data, objects, out):
         folder = out / ('slot_%06d' % slot); folder.mkdir(exist_ok=True)
         write(folder/'objects.json', rows)
         jobs.append(dict(slot=slot, photo=data.frames[slot]['path'], objects=str(folder/'objects.json'),
-                         checkpoint=sam['checkpoint'], out=str(folder/'masks.npz')))
+                         checkpoint=sam['checkpoint'], save_raw_candidates=save_raw, out=str(folder/'masks.npz')))
     pending = []
     for job in jobs:
         output = Path(job['out'])
-        complete = [p.exists() for p in (output, output.with_suffix('.json'), output.with_name('raw_candidates.npz'))]
+        complete = [output.exists(), output.with_suffix('.json').exists()]
+        if save_raw:
+            complete.append(output.with_name('raw_candidates.npz').exists())
         if any(complete) and not all(complete):
             raise ValueError('Incomplete structural SAM3 output; preserve and inspect before retrying: '+str(output))
         if not all(complete):
@@ -260,7 +297,7 @@ def run_masks(config, data, objects, out):
     if pending:
         jobfile = out/'sam3_jobs.json'; write(jobfile, pending)
         runtime = config['runtime']
-        with gpu_slot(config.get('gpu_lock') or runtime.get('gpu_lock'), gpu_choices(runtime)) as gpu:
+        with cuda_job_slot(config.get('gpu_lock') or runtime.get('gpu_lock'), gpu_choices(runtime), places=1) as (gpu, _):
             process([sam['python'], '-I', Path(__file__), '--sam-batch', jobfile], out/'sam3.log',
                     timeout=config.get('object_context_sam_timeout', 1800), env=dict(os.environ, **gpu_env(gpu)))
         object_context.wait_for_masks(pending, timeout=config.get('output_visibility_timeout',45.))
@@ -268,40 +305,57 @@ def run_masks(config, data, objects, out):
 
 
 def filter_points(points, surface, camera, slot):
-    """Reject contaminated patches using the unchanged existing plane fitter."""
+    """Prefer a local plane and test one continuous arc for nonplanar wall patches."""
     if len(points) < 32:
         return None, dict(status='insufficient_points', points=len(points))
     if surface == 'column':
         return np.ones(len(points),bool), dict(status='accepted_column_support_not_a_plane',points=len(points),
                                                retained_points=len(points),retained_fraction=1.)
     sample = points[np.random.default_rng(0).choice(len(points), min(768,len(points)), replace=False)]
-    plane = shell_fit.fit_plane([(slot,np.asarray(camera),sample)], surface, tolerance=TOLERANCE)
-    if plane is None:
-        return None, dict(status='insufficient_local_plane_extent', points=len(points))
-    residual = np.abs(points @ np.asarray(plane['normal']) - plane['offset'])
-    keep = residual < TOLERANCE
-    fraction = float(keep.mean())
+    views = [(slot, np.asarray(camera), sample)]
+    plane = shell_fit.fit_plane(views, surface, tolerance=TOLERANCE)
+    if plane:
+        residual = np.abs(points @ np.asarray(plane['normal']) - plane['offset'])
+        keep = residual < TOLERANCE
+        fraction = float(keep.mean())
+    curve = None
+    if surface == 'wall' and (not plane or fraction < .80):
+        curve = shell_fit.fit_curve(views, TOLERANCE, local=True)
+        if curve and not curve['sharp_fold_warning']:
+            error = np.abs(np.linalg.norm(points[:, :2] - curve['center'], axis=1) - curve['radius'])
+            arc = error < TOLERANCE
+            if arc.mean() >= .80:
+                return arc, dict(status='accepted_curved_wall', curve=curve, points=len(points),
+                    retained_points=int(arc.sum()), retained_fraction=float(arc.mean()),
+                    median_residual_scene_units=float(np.median(error)), tolerance_scene_units=TOLERANCE)
+    if not plane:
+        return None, dict(status='insufficient_local_plane_extent', points=len(points), curve=curve)
     report = dict(status='accepted' if fraction >= .80 else 'rejected_nonplanar_or_contaminated',
                   points=len(points), retained_points=int(keep.sum()), retained_fraction=fraction,
                   median_residual_scene_units=float(np.median(residual)), plane=plane,
                   tolerance_scene_units=TOLERANCE)
+    if curve:
+        report['curve'] = curve
     return (keep if fraction >= .80 else None), report
 
 
-def point_card(view, retained_yx, rejected_yx, proc_size, out):
+def point_card(photo, view, retained_yx, rejected_yx, proc_size, out):
     """Source crop beside exact accepted/rejected projected prediction samples."""
     from PIL import Image, ImageDraw
-    photo = Image.open(view['photo']).convert('RGB')
     w,h = photo.size; pw,ph = proc_size
     x0,y0,x1,y1 = view['declared_bbox_xyxy']
     margin = max(12, int(.12*max(x1-x0,y1-y0)))
     crop = [max(0,x0-margin),max(0,y0-margin),min(w,x1+margin),min(h,y1+margin)]
-    base = photo.crop(crop); marked=base.copy(); draw=ImageDraw.Draw(marked)
-    for points,color in ((rejected_yx,(235,75,45)),(retained_yx,(20,205,120))):
-        for y,x in points:
-            xx=(float(x)+.5)*w/pw-crop[0]; yy=(float(y)+.5)*h/ph-crop[1]
-            if 0<=xx<base.width and 0<=yy<base.height:
-                draw.point((xx,yy),fill=color)
+    base = photo.crop(crop)
+    rgb = np.array(base)
+    for points, color in ((rejected_yx, (235,75,45)), (retained_yx, (20,205,120))):
+        y, x = np.floor((points.astype(float) + .5) * [h,w] / [ph,pw]).astype(int).T
+        x -= crop[0]
+        y -= crop[1]
+        inside = (x >= 0) & (x < base.width) & (y >= 0) & (y < base.height)
+        rgb[y[inside], x[inside]] = color
+    marked = Image.fromarray(rgb)
+    draw = ImageDraw.Draw(marked)
     draw.rectangle((x0-crop[0],y0-crop[1],x1-crop[0],y1-crop[1]),outline=(255,220,30),width=2)
     target_w=min(base.width,700); scale=target_w/base.width
     size=(target_w,max(1,round(base.height*scale)))
@@ -315,61 +369,108 @@ def point_card(view, retained_yx, rejected_yx, proc_size, out):
 
 
 def build_context(config, data, objects, mask_sources, out):
-    """Keep original masks/lifts, publish a separate plane-filtered shell index."""
-    out=Path(out).resolve(); out.mkdir(parents=True,exist_ok=True)
-    raw = object_context.build(data,config['reference'],objects,mask_sources,out/'raw_context')
-    index=json.loads(json.dumps(raw)); cards=[]
-    for obj in index['objects']:
-        for view in obj['views']:
-            view['patch_id']=obj['id']; retained=np.empty((0,2)); rejected=np.empty((0,2))
-            if view.get('points'):
-                with np.load(view['points'],allow_pickle=False) as z:
-                    fields={k:z[k] for k in z.files}
-                points=fields['xyz']; eligible=np.isfinite(points).all(1)
-                if 'non_edge' in fields: eligible &= fields['non_edge'].astype(bool)
-                ids=np.flatnonzero(eligible)
-                keep, report=filter_points(points[ids],shell_fit.kind(obj['semantic_class']),
-                                          np.asarray(view['c2w'])[:3,3],view['slot'])
-                accepted_ids=ids[keep] if keep is not None else np.array([],dtype=int)
-                retained=fields['pixel_yx'][accepted_ids]
-                rejected=fields['pixel_yx'][np.setdiff1d(np.arange(len(points)),accepted_ids)]
-                view.update(unfiltered_points=view['points'],patch_filter=report)
-                if keep is not None:
-                    path=out/f"{obj['id']}_{view['slot']:06d}_points.npz"
-                    np.savez_compressed(path,**{k:v[accepted_ids] for k,v in fields.items()})
-                    view['points']=str(path)
+    """Lift structural masks one source raster at a time, in inventory order."""
+    from PIL import Image
+
+    objects = object_context.validate_objects(objects, data)
+    reference = Path(config['reference']).resolve()
+    validation = object_context.validate_reference(data, reference)
+    out = Path(out).resolve()
+    method = 'Structural mask lift with non-edge local plane or arc support'
+    sources = {}
+    mask_sources = {int(k): v for k, v in mask_sources.items()}
+    entries, slots = [], {}
+    for obj in objects:
+        entry = dict(id=obj['id'], name=obj['name'], semantic_class=obj['semantic_class'],
+                     observation=obj.get('observation', ''), furniture=False, views=[])
+        entries.append(entry)
+        for box in obj['photo_boxes']:
+            slot = box['slot']
+            frame = data.frames[slot]
+            view = dict(patch_id=obj['id'], slot=slot, source_frame=frame['source_frame'],
+                        photo=frame['path'], photo_file=frame['file'], declared_bbox_xyxy=box['bbox_xyxy'],
+                        K=data.K(slot).tolist(), c2w=data.pose(slot).tolist(), mask_status='unavailable')
+            entry['views'].append(view)
+            slots.setdefault(slot, []).append((view, shell_fit.kind(obj['semantic_class'])))
+
+    with np.load(reference, allow_pickle=False) as z:
+        xyz, pixels, frames = z['vertices'], z['pixel_yx'], z['frame_slot']
+        extra = {k: z[k] for k in ('confidence', 'colors', 'non_edge') if k in z.files}
+        valid = np.isfinite(xyz).all(axis=1)
+        if 'measurement_valid' in z.files:
+            valid &= z['measurement_valid'].astype(bool)
+        if 'layer' in z.files:
+            valid &= z['layer'] == 0
+    if xyz.shape != (len(xyz), 3) or pixels.shape != (len(xyz), 2) or frames.shape != (len(xyz),):
+        raise ValueError('Malformed reference point provenance')
+    if np.any(frames < 0) or np.any(frames >= len(data.frames)):
+        raise ValueError('Reference frame slots are outside the source frame list')
+    proc_size = data.cameras['processed_size_wh']
+    out.mkdir(parents=True, exist_ok=True)
+    for slot, views in slots.items():
+        source = object_context._load_masks(data, objects, {slot: mask_sources[slot]})[slot]
+        sources[str(slot)] = dict(npz=source['npz'], report=source['report'],
+                                  npz_file=file_record(source['npz']), report_file=file_record(source['report']))
+        with Image.open(data.frames[slot]['path']) as image:
+            photo = image.convert('RGB')
+        indices = np.flatnonzero(valid & (frames == slot))
+        yx = pixels[indices].astype(np.int64)
+        inside = ((yx >= 0) & (yx < proc_size[::-1])).all(axis=1)
+        indices = indices[inside]
+        y, x = np.floor((yx[inside] + .5) * data.size[::-1] / proc_size[::-1]).astype(int).T
+        for view, surface in views:
+            identity = view['patch_id']
+            row = source['rows'].get(identity, {})
+            view.update(mask_status=row.get('decision', 'unavailable'),
+                        mask_evidence={k:row[k] for k in ('score','box','pixels') if k in row})
+            selected = retained = np.empty(0, dtype=int)
+            if identity in source['masks']:
+                view.update(mask_npz=source['npz'], mask_key=identity)
+                selected = indices[source['masks'][identity][y, x]]
+                eligible = selected[extra['non_edge'][selected].astype(bool)] if 'non_edge' in extra else selected
+                keep, report = filter_points(xyz[eligible], surface, np.asarray(view['c2w'])[:3,3], slot)
+                view['patch_filter'] = report
+                if keep is None:
+                    view['mask_status'] = 'rejected: ' + report['status']
                 else:
-                    view['mask_status']='rejected: '+report['status']
-                    view.pop('points',None)
+                    retained = eligible[keep]
+                    path = out / f'{identity}_{slot:06d}_points.npz'
+                    _savez_fast(path, dict(reference_indices=retained, xyz=xyz[retained], pixel_yx=pixels[retained],
+                                           **{k:v[retained] for k,v in extra.items()}))
+                    view['points'] = str(path)
             else:
-                view['patch_filter']=dict(status='no_accepted_semantic_patch', mask_status=view['mask_status'])
-            view['patch_card']=point_card(view,retained,rejected,data.cameras['processed_size_wh'],
-                                         out/f"{obj['id']}_{view['slot']:06d}_patch.jpg")
-            cards.append(view['patch_card'])
-        # Original furniture-oriented aggregate relations are not authoritative
-        # after filtering individual structural observations.
-        obj.update(aggregate_visible_geometry=None,aggregate_points_view=None,projected_candidates=[],spatial_relations=[],
-                   aggregate_status='Use individual reviewed structural patches; no furniture aggregate is asserted')
-    index.update(method='SAM3 patch-contained intersection, reference-valid non-edge points, local plane filtering',
-                 patch_cards=cards, raw_context=str(out/'raw_context/index.json'))
-    publish_context(index,out)
+                view['patch_filter'] = dict(status='no_accepted_semantic_patch', mask_status=view['mask_status'])
+            rejected = np.setdiff1d(selected, retained, assume_unique=True)
+            view['patch_card'] = point_card(photo, view, pixels[retained], pixels[rejected], proc_size,
+                                            out / f'{identity}_{slot:06d}_patch.jpg')
+        del source
+    write(out/'binding.json', dict(input_binding=data.binding, reference=str(reference),
+          reference_file=file_record(reference), inventory=objects, mask_sources=sources,
+          method=method, producer_file=file_record(__file__)))
+    index = dict(schema_version=2, method=method, reference=str(reference), cameras=str(data.cameras_path),
+                 units=data.cameras.get('units', 'unknown'), reference_validation=validation,
+                 source_frame_count=len(data.frames), object_count=len(entries), objects=entries,
+                 patch_cards=[v['patch_card'] for o in entries for v in o['views']])
+    publish_context(index, out)
     return index
 
 
-def publish_context(index,out):
-    """Maintain the normal source-context receipt API for later on-demand queries."""
-    out=Path(out)
-    binding=read(out/'raw_context/binding.json')
-    write(out/'binding.json',dict(binding,method=index['method']))
-    write(out/'index.json',index)
-    paths={v[key] for o in index['objects'] for v in o['views']
-           for key in ('points','unfiltered_points','patch_card','crop','mask_crop','mask_npz') if v.get(key)}
-    write(out/'receipt.json',dict(index_file=file_record(out/'index.json'),
-          outputs={p:file_record(p) for p in sorted(paths)},policy='Reviewed structure patch points, not complete object shapes'))
+def publish_context(index, out):
+    """Maintain the source-context receipt for on-demand queries and repair."""
+    out = Path(out)
+    write(out/'index.json', index)
+    paths = {v[key] for o in index['objects'] for v in o['views']
+             for key in ('points', 'patch_card', 'mask_npz') if v.get(key)}
+    write(out/'receipt.json', dict(index_file=file_record(out/'index.json'),
+          outputs={p:file_record(p) for p in sorted(paths)}, policy='Reviewed structural patch evidence'))
 
 
-def support_report(index):
-    evidence=shell_fit.source_evidence(index)
+def evidence_state(index):
+    clouds = {o['id']: shell_fit.observations(o) for o in index['objects']}
+    return clouds, shell_fit.source_evidence(index, clouds)
+
+
+def support_report(index, clouds, evidence):
     floors=[e for e in evidence if e['kind']=='floor' and e['plane'] and e['plane']['confirmed']]
     ceilings=[e for e in evidence if e['kind']=='ceiling' and e['plane'] and e['plane']['confirmed']]
     heights=[c['plane']['offset']-f['plane']['offset'] for c in ceilings for f in floors
@@ -379,10 +480,15 @@ def support_report(index):
     for item in evidence:
         if item['kind']!='wall': continue
         obj=next(o for o in index['objects'] if o['id']==item['id'])
-        cloud=shell_fit.observations(obj); plane=item['plane']
-        row=dict(id=item['id'],confirmed=bool(plane and plane['confirmed']),plane=plane,
+        cloud = clouds[item['id']]
+        plane, curve = item['plane'], item['curve']
+        curved = bool(curve and curve['confirmed'])
+        row=dict(id=item['id'],confirmed=curved or bool(plane and plane['confirmed']),plane=plane,curve=curve,
                  patches=[dict(slot=v['slot'],status=v['mask_status'],filter=v.get('patch_filter')) for v in obj['views']])
-        if plane and cloud:
+        if curved:
+            row.update(observed_arc_span=float(curve['radius'] * np.deg2rad(curve['sweep_degrees'])),
+                       main_plane=False)
+        elif plane and cloud:
             tangent=np.array([-plane['normal'][1],plane['normal'][0],0.])
             agreeing={v['slot'] for v in plane['views'] if v['inlier_fraction']>=.55}
             spans=[]; area=0.; accepted=[]; excluded=[]
@@ -418,7 +524,7 @@ def support_report(index):
                 units=index.get('units','source scene units; metric accuracy unknown'),tolerance_scene_units=TOLERANCE,
                 fitted_clearance=height,confirmed_floor_ids=[e['id'] for e in floors],
                 confirmed_ceiling_ids=[e['id'] for e in ceilings],anchor_pairs=anchors,walls=walls,
-                unsupported_ids=[e['id'] for e in evidence if not e['plane'] or not e['plane']['confirmed']],
+                unsupported_ids=[e['id'] for e in evidence if not any((e[k] or {}).get('confirmed') for k in ('plane', 'curve'))],
                 deficient_anchor_ids=[w['id'] for w in walls if not w['main_plane']],
                 main_plane_rule=dict(min_observed_tangent_span_over_clearance=.30,
                                      min_observed_patch_area_over_clearance_squared=.02,
@@ -426,9 +532,10 @@ def support_report(index):
                 evidence=evidence,policy='Numerical predicted-reference consistency only; RGB patch identity requires review')
 
 
-def record_support(index,out):
+def record_support(index, out, clouds, evidence):
     """Save predicted-reference quality, including deficiencies, for agent review."""
-    report=support_report(index); path=Path(out)/'numeric_support.json'; write(path,report)
+    report = support_report(index, clouds, evidence)
+    write(Path(out)/'numeric_support.json', report)
     return report
 
 

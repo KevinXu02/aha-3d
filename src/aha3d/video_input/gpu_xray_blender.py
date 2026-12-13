@@ -11,6 +11,7 @@ import gpu
 import numpy as np
 from gpu_extras.batch import batch_for_shader
 
+from aha3d.blender.workbench import graphics_metadata
 from aha3d.video_input.gpu_visibility import _project
 
 AA = 3
@@ -385,9 +386,7 @@ def run(payload):
     for request in payload['requests']:
         outputs.extend(_COMPOSITOR.render(request))
     return dict(outputs=outputs, elapsed_seconds=time.monotonic() - started,
-                renderer=dict(engine='GPU_XRAY_FEATURE_QUADS', graphics_renderer=gpu.platform.renderer_get(),
-                              graphics_vendor=gpu.platform.vendor_get(),
-                              graphics_backend=gpu.platform.backend_type_get(),
+                renderer=dict(engine='GPU_XRAY_FEATURE_QUADS', **graphics_metadata(),
                               visibility='nearest optical depth; max(.0002,.002*z)',
                               strokes='RGBA replacement at 3x; GPU premultiplied Lanczos3 resolve',
                               cpu_subpixel_segments=0))

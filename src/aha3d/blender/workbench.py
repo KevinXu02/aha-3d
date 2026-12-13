@@ -1,9 +1,47 @@
 """Reversible neutral Workbench settings for geometry preview and review."""
 from contextlib import contextmanager
+import os
+import subprocess
+from xml.etree import ElementTree
 
 import bpy
 
 from aha3d.preview_size import blender_preview_size
+
+
+def graphics_metadata():
+    """Report Blender's graphics backend and its physical NVIDIA Vulkan device."""
+    try:
+        import gpu
+        graphics = dict(graphics_renderer=gpu.platform.renderer_get(),
+                        graphics_vendor=gpu.platform.vendor_get())
+        if hasattr(gpu.platform, 'backend_type_get'):
+            graphics['graphics_backend'] = gpu.platform.backend_type_get()
+    except Exception:
+        return dict(graphics_renderer='not reported')
+    hardware = f"{graphics['graphics_vendor']} {graphics['graphics_renderer']}"
+    if 'NVIDIA' not in hardware.upper() or str(graphics.get('graphics_backend')).upper() != 'VULKAN':
+        return graphics
+
+    try:
+        result = subprocess.run(
+            ['nvidia-smi', '-q', '-x'], capture_output=True, text=True, check=True, timeout=10)
+        devices = ElementTree.fromstring(result.stdout)
+    except (OSError, subprocess.SubprocessError, ElementTree.ParseError):
+        return graphics
+    pid = str(os.getpid())
+    uuids = {}
+    for device in devices.iter('gpu'):
+        uuid = device.findtext('uuid', '').strip()
+        if uuid.casefold().startswith('gpu-') and any(
+                process.findtext('pid', '').strip() == pid and 'G' in process.findtext('type', '')
+                for process in device.iter('process_info')):
+            uuids[uuid.casefold()] = uuid
+    if len(uuids) > 1:
+        raise ValueError(f'Ambiguous physical NVIDIA GPU UUIDs for Blender PID {pid}: {sorted(uuids.values())}')
+    if uuids:
+        graphics['graphics_device_uuid'] = next(iter(uuids.values()))
+    return graphics
 
 
 def preview_raster(render, size=None):

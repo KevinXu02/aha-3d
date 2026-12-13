@@ -61,11 +61,15 @@ _RUN_KEYS = frozenset({
 })
 _INPUT_KEYS = frozenset({'video', 'frames', 'cameras', 'pi3x', 'reference', 'source_scene'})
 _GEOMETRY_KEYS = frozenset({
-    'enabled', 'model', 'reasoning_effort', 'coverage_mode', 'object_coverage',
+    'enabled', 'model', 'reasoning_effort', 'source_inventory_reasoning_effort',
+    'small_object_reasoning_effort', 'merge_reasoning_effort', 'coverage_mode', 'object_coverage',
     'max_refinement_rounds', 'shell_stage', 'geometry_agent_mode', 'task_instructions',
-    'model_budget', 'geometry_deadline_unix', 'initial_candidate',
+    'model_budget', 'geometry_deadline_unix', 'initial_candidate', 'workbench_device',
 })
-_SHELL_KEYS = frozenset({'enabled', 'record', 'model', 'repair_seed', 'recovery_attempts'})
+_SHELL_KEYS = frozenset({
+    'enabled', 'record', 'model', 'reasoning_effort', 'review_reasoning_effort',
+    'save_raw_candidates', 'repair_seed', 'recovery_attempts',
+})
 _APPEARANCE_KEYS = frozenset({'enabled', 'mode', 'model', 'reasoning_effort', 'lighting_fit_views'})
 _EXPORT_KEYS = frozenset({'enabled', 'bake_lighting', 'bake_indirect', 'no_albedo_bake', 'static', 'out'})
 
@@ -428,10 +432,19 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
         'enabled': True,
         'model': DEFAULT_GEOMETRY_MODEL,
         'reasoning_effort': 'high',
+        'source_inventory_reasoning_effort': 'medium',
+        'small_object_reasoning_effort': 'medium',
+        'merge_reasoning_effort': 'medium',
         'coverage_mode': DEFAULT_COVERAGE_MODE,
         'object_coverage': DEFAULT_OBJECT_COVERAGE,
         'max_refinement_rounds': DEFAULT_REFINEMENT_ROUNDS,
-        'shell_stage': {'enabled': True, 'record': None, 'model': DEFAULT_SHELL_MODEL},
+        'shell_stage': {
+            'enabled': True,
+            'record': None,
+            'model': DEFAULT_SHELL_MODEL,
+            'reasoning_effort': 'high',
+            'review_reasoning_effort': 'medium',
+        },
     }
     if raw_geom is not None:
         if not isinstance(raw_geom, dict):
@@ -443,6 +456,13 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
                 errors.append('run.geometry.enabled: must be a boolean')
             else:
                 resolved_geom['enabled'] = enabled
+
+            if 'workbench_device' in raw_geom:
+                device = raw_geom['workbench_device']
+                if device not in ('cpu', 'gpu'):
+                    errors.append('run.geometry.workbench_device: must be cpu or gpu')
+                else:
+                    resolved_geom['workbench_device'] = device
 
             if 'model' in raw_geom:
                 if raw_geom['model'] is None:
@@ -457,6 +477,16 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
                 errors.append(f'run.geometry.reasoning_effort: must be one of {", ".join(REASONING_EFFORTS)}')
             else:
                 resolved_geom['reasoning_effort'] = effort
+
+            sub_default = 'low' if resolved_geom['reasoning_effort'] == 'low' else 'medium'
+            for effort_key in ('source_inventory_reasoning_effort', 'small_object_reasoning_effort', 'merge_reasoning_effort'):
+                raw_sub = raw_geom.get(effort_key)
+                if raw_sub is None:
+                    resolved_geom[effort_key] = sub_default
+                elif raw_sub not in REASONING_EFFORTS:
+                    errors.append(f'run.geometry.{effort_key}: must be null or one of {", ".join(REASONING_EFFORTS)}')
+                else:
+                    resolved_geom[effort_key] = raw_sub
 
             cmode = raw_geom.get('coverage_mode', DEFAULT_COVERAGE_MODE)
             if cmode not in COVERAGE_MODES:
@@ -494,6 +524,23 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
                         else DEFAULT_SHELL_MODEL
                     )
                     s_out: dict = {'enabled': s_enabled, 'record': None, 'model': default_s_model}
+                    s_effort = shell.get('reasoning_effort')
+                    if s_effort is None:
+                        s_out['reasoning_effort'] = resolved_geom['reasoning_effort']
+                    elif s_effort not in REASONING_EFFORTS:
+                        errors.append(f'run.geometry.shell_stage.reasoning_effort: must be null or one of {", ".join(REASONING_EFFORTS)}')
+                        s_out['reasoning_effort'] = resolved_geom['reasoning_effort']
+                    else:
+                        s_out['reasoning_effort'] = s_effort
+                    s_review_effort = shell.get('review_reasoning_effort')
+                    if s_review_effort is None:
+                        s_out['review_reasoning_effort'] = 'low' if s_out['reasoning_effort'] == 'low' else 'medium'
+                    elif s_review_effort not in REASONING_EFFORTS:
+                        errors.append(f'run.geometry.shell_stage.review_reasoning_effort: must be null or one of {", ".join(REASONING_EFFORTS)}')
+                    else:
+                        s_out['review_reasoning_effort'] = s_review_effort
+                    if type(shell.get('save_raw_candidates', False)) is not bool:
+                        errors.append('run.geometry.shell_stage.save_raw_candidates: must be boolean')
                     if shell.get('record') is not None:
                         if not _is_nonempty_str(shell['record']):
                             errors.append('run.geometry.shell_stage.record: must be null or a nonempty path')
@@ -513,12 +560,15 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
                             s_out['model'] = shell['model'].strip()
                             if raw_geom.get('geometry_agent_mode') == 'shared' and s_out['model'] != resolved_geom['model']:
                                 errors.append('run.geometry.shell_stage.model must match geometry.model in shared mode')
-                    for extra in ('repair_seed', 'recovery_attempts'):
+                    for extra in ('repair_seed', 'recovery_attempts', 'save_raw_candidates'):
                         if extra in shell and shell[extra] is not None:
                             s_out[extra] = shell[extra]
                     resolved_geom['shell_stage'] = s_out
-            elif raw_geom.get('geometry_agent_mode') == 'shared':
-                resolved_geom['shell_stage']['model'] = resolved_geom['model']
+            else:
+                resolved_geom['shell_stage']['reasoning_effort'] = resolved_geom['reasoning_effort']
+                resolved_geom['shell_stage']['review_reasoning_effort'] = sub_default
+                if raw_geom.get('geometry_agent_mode') == 'shared':
+                    resolved_geom['shell_stage']['model'] = resolved_geom['model']
 
             for extra in ('geometry_agent_mode', 'task_instructions', 'model_budget',
                           'geometry_deadline_unix', 'initial_candidate'):
@@ -686,7 +736,6 @@ def resolve_devices(runtime_cfg: dict, gpus: str | None = None, detected: list[i
         detected = probe_tools()['gpus']
     available = runtime_helpers.visible_gpus(detected)
     out = {k: v for k, v in runtime_cfg.items() if k not in ('gpus', 'device')}
-    out['single_nvml_gpu'] = len(detected) == 1
     if gpus == 'cpu' or (gpus is None and not available):
         out['device'] = 'cpu'
         return out, None if gpus == 'cpu' else 'no usable NVIDIA GPU found: GPU work runs on the CPU'
@@ -742,7 +791,7 @@ def compile_pipeline_config(
         app['mode'] = appearance_mode_override
 
     compiled: dict = {
-        'runtime': {k: v for k, v in runtime_cfg.items() if v is not None and k != 'single_nvml_gpu'},
+        'runtime': {k: v for k, v in runtime_cfg.items() if v is not None},
         # One lock file per device, shared by every run on the machine, so the jobs of a run spread over every GPU
         # in runtime.gpus and runs of different rooms serialize CUDA work on each device.
         'gpu_lock': runtime_cfg.get('gpu_lock') or runtime_helpers.default_gpu_lock(),
@@ -761,10 +810,17 @@ def compile_pipeline_config(
         compiled['reference'] = str(Path(compiled['pi3x']) / 'reference_samples.npz')
 
     # Geometry section (merged over top-level by fixed_pipeline.run)
+    workbench_default = 'gpu' if runtime_cfg.get('device') != 'cpu' and runtime_cfg.get('gpus') else 'cpu'
+    if geom.get('workbench_device') == 'gpu' and workbench_default == 'cpu':
+        raise ValueError("geometry.workbench_device='gpu' requires a GPU in the resolved runtime")
+    geom_effort = geom.get('reasoning_effort', 'high')
+    geom_sub_default = 'low' if geom_effort == 'low' else 'medium'
     geom_out: dict = {
-        'workbench_device': ('gpu' if runtime_cfg.get('single_nvml_gpu') and len(runtime_cfg.get('gpus', [])) == 1
-                             and runtime_cfg.get('device') != 'cpu' else 'cpu'),
-        'reasoning_effort': geom.get('reasoning_effort', 'high'),
+        'workbench_device': geom.get('workbench_device', workbench_default),
+        'reasoning_effort': geom_effort,
+        'source_inventory_reasoning_effort': geom.get('source_inventory_reasoning_effort') or geom_sub_default,
+        'small_object_reasoning_effort': geom.get('small_object_reasoning_effort') or geom_sub_default,
+        'merge_reasoning_effort': geom.get('merge_reasoning_effort') or geom_sub_default,
         'coverage_mode': geom.get('coverage_mode', DEFAULT_COVERAGE_MODE),
         'object_coverage': geom.get('object_coverage', DEFAULT_OBJECT_COVERAGE),
         'max_refinement_rounds': geom.get('max_refinement_rounds', DEFAULT_REFINEMENT_ROUNDS),
@@ -778,7 +834,12 @@ def compile_pipeline_config(
             shell_out['model'] = geom_out['model']
         else:
             shell_out['model'] = shell.get('model') or DEFAULT_SHELL_MODEL
-        for extra in ('repair_seed', 'recovery_attempts'):
+        shell_effort = shell.get('reasoning_effort') or geom_effort
+        shell_out['reasoning_effort'] = shell_effort
+        shell_out['review_reasoning_effort'] = shell.get('review_reasoning_effort') or (
+            'low' if shell_effort == 'low' else 'medium'
+        )
+        for extra in ('repair_seed', 'recovery_attempts', 'save_raw_candidates'):
             if shell.get(extra) is not None:
                 shell_out[extra] = shell[extra]
         geom_out['shell_stage'] = shell_out
@@ -820,6 +881,9 @@ def scaffold_run_config(runtime_ref: str | Path, *, name: str = 'my_room') -> di
             'enabled': True,
             'model': DEFAULT_GEOMETRY_MODEL,
             'reasoning_effort': 'high',
+            'source_inventory_reasoning_effort': 'medium',
+            'small_object_reasoning_effort': 'medium',
+            'merge_reasoning_effort': 'medium',
             'coverage_mode': DEFAULT_COVERAGE_MODE,
             'object_coverage': DEFAULT_OBJECT_COVERAGE,
             'max_refinement_rounds': DEFAULT_REFINEMENT_ROUNDS,
@@ -827,6 +891,8 @@ def scaffold_run_config(runtime_ref: str | Path, *, name: str = 'my_room') -> di
                 'enabled': True,
                 'record': None,
                 'model': DEFAULT_SHELL_MODEL,
+                'reasoning_effort': 'high',
+                'review_reasoning_effort': 'medium',
             },
         },
         'appearance': {

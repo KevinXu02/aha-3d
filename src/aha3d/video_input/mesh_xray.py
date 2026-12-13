@@ -236,27 +236,36 @@ def render_xray(config, data, scene_path, slots, out, *, validate_cameras=False)
         from .adaptive_tools import views
         spec.update(camera_views=views(data, slots), camera_size=list(data.size))
     write(out / 'request.json', spec)
+    from aha3d import workbench_runtime
     log = out / 'extract.log'
-    if not (out / 'extraction.json').exists():
+    extraction_path = out / 'extraction.json'
+    gpu_binding = None
+    if not extraction_path.exists():
         if log.exists():
             raise ValueError('Previous X-ray extraction is incomplete; inspect extract.log and use a new output directory')
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES='', PYTHONPATH=str(HERE.parents[1]))
+        env = dict(os.environ, PYTHONPATH=str(HERE.parents[1]))
+        if execution_device == 'cpu':
+            env['CUDA_VISIBLE_DEVICES'] = ''
         command = [str(config['runtime']['blender']), '-b', '-t', str(config['runtime'].get('threads', 8)),
                    '--disable-autoexec', '--python-exit-code', '1', str(scene_path),
                    '-P', str(HERE / 'mesh_xray_blender.py'), '--', str(out / 'request.json'), str(out)]
-        from aha3d import workbench_runtime
         gpu_binding = workbench_runtime.run(dict(config,blender_timeout=options['timeout'],workbench_device=execution_device), command, log, env=env)
-        worker = read(out / 'extraction.json')
-        workbench_runtime.verify(worker, gpu_binding)
-        write(out / 'extraction.json', worker)
-    extraction = read(out / 'extraction.json')
-    from aha3d import workbench_runtime
     if Path(str(log)+'.exit').read_text().strip() != '0':
         raise ValueError('X-ray worker did not exit successfully')
-    gpu_binding = read(out/'gpu_execution.json') if execution_device=='gpu' else None
-    workbench_runtime.verify(extraction,gpu_binding)
+    extraction = read(extraction_path)
+    if execution_device == 'gpu' and gpu_binding is None:
+        gpu_binding = read(out / 'gpu_execution.json')
+        if not (isinstance(gpu_binding, dict)
+                and isinstance(gpu_binding.get('nvml_uuid'), str) and gpu_binding['nvml_uuid'].strip()
+                and type(gpu_binding.get('multi_gpu')) is bool
+                and 'vulkan_uuid' in gpu_binding
+                and (gpu_binding['vulkan_uuid'] is None
+                     or (isinstance(gpu_binding['vulkan_uuid'], str) and gpu_binding['vulkan_uuid'].strip()))):
+            raise ValueError('GPU execution receipt must be a valid GPU binding object')
+    workbench_runtime.verify(extraction, gpu_binding)
     if extraction['binding_signature'] != binding:
         raise ValueError('Extracted model edges are bound to different inputs')
+    write(extraction_path, extraction)
     with np.load(out / 'model_edges.npz') as archive:
         edges = archive['edges']
     source_views, artifacts = [], []

@@ -52,6 +52,22 @@ SMALL_FURNITURE_MAX = 3
 FURNITURE_GROUP_SIZE = 6
 MAX_FURNITURE_MERGE_DIST_M = 2.5
 REOPEN_TOLERANCE_M = 0.003
+SEAT_KINDS = frozenset(('chair', 'armchair', 'sofa', 'couch', 'bench', 'stool'))
+SEAT_SOFT_SUFFIXES = frozenset(('pad', 'cushion', 'pillow', 'throw', 'blanket', 'bolster'))
+ARCHITECTURAL_HUB_KINDS = frozenset((
+    'baseboard', 'baseboards',
+    'trim', 'architectural_trim',
+    'molding', 'crown_molding',
+    'doorframe', 'door_frame', 'door_casing', 'doorway',
+    'window', 'window_trim', 'window_frame',
+    'beam', 'soffit',
+))
+
+
+def _is_structural_hub(obj):
+    label = obj.get('semantic_class') or ''
+    kind = label.strip('/').split('/')[-1].lower().replace(' ', '_')
+    return shell_fit.kind(label) is not None or kind in ARCHITECTURAL_HUB_KINDS
 
 
 def _pair_owners(key, before, after, objects, changed):
@@ -61,6 +77,10 @@ def _pair_owners(key, before, after, objects, changed):
     code, a, b = key
     endpoints = objects.keys() & ({a} if code.startswith('support_') else {a, b})
     if key not in before:
+        if code == 'surface_overlap':
+            editable = {i for i in endpoints if not shell_fit.kind(objects[i].get('semantic_class', ''))}
+            if moved := editable & changed:
+                return moved
         return endpoints
     old, new = before[key], after[key]
     if old == new:
@@ -83,7 +103,7 @@ def _pair_owners(key, before, after, objects, changed):
 def _support_trigger(before, after):
     availability = {'available': 2, 'partial': 1}
     return (availability.get(before[0], 0) > availability.get(after[0], 0)
-            or before[1] != after[1] and after[1] in ('unknown', 'missing'))
+            or before[1] in ('contact_observed', 'overlap') and after[1] in ('unknown', 'missing'))
 
 
 def _centers(record, revision):
@@ -149,21 +169,43 @@ def penetration_roots(objects, rows, pairs):
 
 def furniture_units(objects, rows, pairs):
     kinds = {i: diagnostic_schedule.kind(obj) for i, obj in objects.items()
-             if not shell_fit.kind(obj.get('semantic_class', ''))}
+             if not _is_structural_hub(obj)}
     major = {i for i, kind in kinds.items() if kind in diagnostic_schedule.FURNITURE}
     if not major:
         return []
     neighbors = _penetrations(kinds, objects, rows, pairs)
-    seats = {i for i in major if kinds[i] in ('chair', 'armchair', 'sofa', 'couch', 'bench', 'stool')}
-    pads = {i for i, kind in kinds.items() if kind.split('_')[-1] in ('pad', 'cushion')}
-    # A pad can sit on the seat or support it. Couple only physically associated roots.
-    for i in seats | pads:
+    seats = {i for i in major if kinds[i] in SEAT_KINDS}
+    soft = {i for i, kind in kinds.items() if kind.split('_')[-1] in SEAT_SOFT_SUFFIXES}
+    seat_furnishings = seats | soft
+    soft_links = defaultdict(set)
+    seat_supports = {}
+    for i in seat_furnishings:
         placement = rows.get(i, {}).get('placement', {})
+        support = (placement.get('support') or {}).get('target')
+        if i in soft and support in seats:
+            seat_supports[i] = support
         partners = {c['partner'] for c in placement.get('contacts', [])}
-        partners.add((placement.get('support') or {}).get('target'))
-        for partner in partners & (pads if i in seats else seats):
-            neighbors[i].add(partner)
-            neighbors[partner].add(i)
+        partners.add(support)
+        partners.discard(i)
+        for partner in partners & (soft if i in seats else seat_furnishings):
+            soft_links[i].add(partner)
+            soft_links[partner].add(i)
+
+    frontier = sorted(seats)
+    owner = {seat: seat for seat in seats}
+    while frontier:
+        next_frontier = []
+        for node in frontier:
+            for partner in sorted(soft_links[node] & soft):
+                # Reserve directly supported items for their seat in the first wave.
+                if partner in owner or seat_supports.get(partner, node) != node:
+                    continue
+                owner[partner] = owner[node]
+                neighbors[node].add(partner)
+                neighbors[partner].add(node)
+                next_frontier.append(partner)
+        frontier = sorted(next_frontier, key=lambda node: (node, owner[node]))
+
     return [unit for unit in connected_components(major | neighbors.keys(), neighbors, key=str)
             if not major.isdisjoint(unit)]
 
@@ -173,15 +215,16 @@ def _floor_center(unit, centers):
     return tuple(sum(c[k] for c in known) / len(known) for k in (0, 1)) if known else None
 
 
-def _pack_furniture(units, centers, penetrations, full_units):
-    """Pack small same-tier furniture units with bounded floor distances."""
+def _pack_furniture(units, centers, penetrations, full_units, kinds=None):
+    """Pack small same-tier non-seat furniture units with bounded floor distances."""
+    seats = {i for i, kind in (kinds or {}).items() if kind in SEAT_KINDS}
     sizes = {i: len(unit) for unit in full_units for i in unit}
     original_units = {i: index for index, unit in enumerate(full_units) for i in unit}
     focused, packed, positions, cluster_centers, owners = [], {}, {}, {}, {}
     tiers = defaultdict(list)
     for unit in sorted(map(sorted, units)):
-        # Keep fragments of large units and existing mixed repair assignments focused.
-        if (len(unit) > SMALL_FURNITURE_MAX
+        # Keep seats, fragments of large units and mixed repair assignments focused.
+        if (not seats.isdisjoint(unit) or len(unit) > SMALL_FURNITURE_MAX
                 or any(i not in sizes or sizes[i] > SMALL_FURNITURE_MAX for i in unit)
                 or len({original_units[i] for i in unit}) > 1
                 or (center := _floor_center(unit, centers)) is None):
@@ -228,7 +271,8 @@ def _draft(ids, objects, rows, centers, pairs, prior_groups, *, furniture=None, 
         furniture = furniture_units(objects, rows, pairs)
     penetrating = penetration_roots(objects, rows, pairs)
     pending_units = [members for unit in furniture if (members := [i for i in unit if i in ids])]
-    focused = [piece for unit in _pack_furniture(pending_units, centers, penetrating, furniture)
+    kinds = {i: diagnostic_schedule.kind(objects[i]) for unit in pending_units for i in unit}
+    focused = [piece for unit in _pack_furniture(pending_units, centers, penetrating, furniture, kinds)
                for piece in split_large(unit, centers)]
     ids = set(ids).difference(i for group in focused for i in group)
     neighbors = _penetrations(ids, objects, rows, pairs)
@@ -260,10 +304,32 @@ def _draft(ids, objects, rows, centers, pairs, prior_groups, *, furniture=None, 
     units = [piece for unit in connected_components(ids, neighbors, key=priority)
              for piece in split_large(unit, centers)]
 
-    # Keep components with cross-container penetrations in the spatial draft.
+    # Couple editable clutter across containers without treating fixed supports as shared links.
+    unit_of = {i: idx for idx, unit in enumerate(units) for i in unit}
+    coupled = defaultdict(set)
+    for i, idx in unit_of.items():
+        if _fixed_support(objects[i]):
+            continue
+        sup = supports.get(i)
+        if sup in unit_of and unit_of[sup] != idx and not _fixed_support(objects[sup]):
+            coupled[idx].add(unit_of[sup])
+            coupled[unit_of[sup]].add(idx)
+        for contact in rows.get(i, {}).get('placement', {}).get('contacts', ()):
+            partner = contact.get('partner')
+            if partner in unit_of and unit_of[partner] != idx and not _fixed_support(objects[partner]):
+                coupled[idx].add(unit_of[partner])
+                coupled[unit_of[partner]].add(idx)
+    coupled_units = []
+    for idxs in connected_components(range(len(units)), coupled, key=lambda idx: priority(units[idx][0])):
+        if len(idxs) > 1 and sum(len(units[idx]) for idx in idxs) <= GROUP_SIZE:
+            coupled_units.append(sorted((i for idx in idxs for i in units[idx]), key=priority))
+        else:
+            coupled_units.extend(units[idx] for idx in idxs)
+
+    # Keep cross-container units in the spatial draft.
     containers = defaultdict(list)
     spatial = []
-    for unit in units:
+    for unit in coupled_units:
         targets = {roots[i] for i in unit}
         target = next(iter(targets)) if len(targets) == 1 else None
         if target is not None:
@@ -378,10 +444,15 @@ def refresh_with_owners(state, candidate, record, *, dispatch_basis=None, owner_
     residuals = {tuple(key) for key in previous.get('protected_residuals', []) if tuple(key) in pairs}
     # Compare once per distinct endpoint baseline and keep only its decisions.
     for key in pair_keys if basis else ():
-        _, a, b = key
+        code, a, b = key
         left, right = prior_pairs.get(a, before), prior_pairs.get(b, before)
         comparisons = [(left, {a, b})] if left is right else [(left, {a}), (right, {b})]
         for baseline, endpoints in comparisons:
+            # A newly detected surface below an unchanged root with no prior observed support
+            # is evidence of a gap, but does not establish a loss of support.
+            if (code == 'support_gap' and key not in baseline and a not in changed
+                    and prior_support.get(a, [None, None])[1] in ('unknown', 'missing')):
+                continue
             owners = _pair_owners(key, baseline, pairs, objects, changed)
             if owners == set():
                 residuals.add(key)

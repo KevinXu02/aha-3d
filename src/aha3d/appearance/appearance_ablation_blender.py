@@ -23,6 +23,7 @@ from aha3d.appearance.appearance_mix_blender import (Fingerprints, _remap_materi
 from aha3d.appearance.source_texture import MATERIAL_SURFACE_TYPES
 from aha3d.appearance.source_texture_blender import depth_texture
 from aha3d.io import digest, read, write
+from aha3d.procedural.materials_blender import FrozenInlineFootprints
 
 
 def set_region(scene, box):
@@ -68,11 +69,11 @@ def run(spec, out):
         fingerprints[name] = [cache.material(s.material) for s in obj.material_slots]
         for material in list(obj.data.materials) + [s.material for s in obj.material_slots]:
             if material and material.name not in sources:
-                specific = Fingerprints()
-                sources[material.name] = dict(fingerprint=specific.material(material), object_references=specific.references)
+                sources[material.name] = cache.material_source(material)
     bpy.ops.wm.open_mainfile(filepath=str(source))
     scene = bpy.context.scene
     baseline_objects = {o.name: o for o in bpy.data.objects}
+    baseline_object_set = set(baseline_objects.values())
     baseline_collections = set(bpy.data.collections)
     before_surfaces = {name: raw_surface(bpy.data.objects[name]) for name in sorted(wanted)}
     before_materials = {m.name: m for m in bpy.data.materials}
@@ -84,9 +85,9 @@ def run(spec, out):
     append = []
     baseline_by_content = {}
     for material in bpy.data.materials:
-        baseline_by_content.setdefault(json.dumps(base_cache.material(material), sort_keys=True, default=str), material)
+        baseline_by_content.setdefault(base_cache.material_sha256(material), material)
     for name, value in sources.items():
-        existing = baseline_by_content.get(json.dumps(value['fingerprint'], sort_keys=True, default=str))
+        existing = baseline_by_content.get(value['sha256'])
         if existing is not None:
             materials[name] = existing
         else:
@@ -96,11 +97,12 @@ def run(spec, out):
             if set(append) - set(available.materials):
                 raise ValueError('Candidate materials disappeared')
             loaded.materials = list(append)
+        image_cache = Fingerprints()
         for name, material in zip(append, loaded.materials):
-            _remap_material(material, sources[name], baseline_objects)
+            _remap_material(material, sources[name], baseline_objects, image_cache=image_cache)
             materials[name] = material
         for obj in list(bpy.data.objects):
-            if obj not in baseline_objects.values():
+            if obj not in baseline_object_set:
                 bpy.data.objects.remove(obj, do_unlink=True)
         for collection in list(bpy.data.collections):
             if collection not in baseline_collections:
@@ -113,6 +115,7 @@ def run(spec, out):
     depth_texture(scene, out, (scene.render.resolution_x, scene.render.resolution_y), maps)
     ids, names = maps['root_ids']
     np.savez_compressed(out / 'root_map.npz', ids=ids, names=np.asarray(names, dtype=object))
+    FrozenInlineFootprints(scene)
     scene.render.use_persistent_data = True
     results = {}
     for root in roots:

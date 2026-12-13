@@ -1,6 +1,7 @@
 """Durable model-admission budget; estimates cannot guarantee provider billing caps."""
 import json
 from pathlib import Path
+from threading import Lock
 import time
 
 from aha3d.io import lock, now, read, write
@@ -11,9 +12,14 @@ class BudgetStop(RuntimeError):
 
 
 class ModelBudget:
+    # Each ledger has one pending ticket. Its filesystem lock protects individual
+    # updates, so local decision threads must also take turns through settlement.
+    _turn_locks = {}
+
     def __init__(self, policy):
         self.policy = dict(policy)
         self.path = Path(self.policy['ledger']).resolve()
+        self.turn_lock = self._turn_locks.setdefault(self.path, Lock())
         for key in ('limit_usd', 'reserve_usd', 'request_timeout_seconds', 'max_answer_chars', 'max_requests'):
             value = self.policy[key]
             if type(value) not in (int, float) or not 0 < value < float('inf'):
@@ -129,6 +135,9 @@ class ModelBudget:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with lock(self.path.with_suffix('.lock')):
             state = self._state()
+            if state.get('status') == 'budget_stopped':
+                reason = 'unresolved usage' if state['pending'] else state.get('stop_reason', 'limit reached')
+                raise BudgetStop(f'Model budget already stopped: {reason}')
             state['threads'][thread] = str(Path(directory).resolve())
             try:
                 self._sync(state)

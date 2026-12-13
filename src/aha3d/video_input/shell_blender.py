@@ -1,12 +1,16 @@
 """Install fixed shell meshes and cut editable local openings in wall faces."""
 from collections import defaultdict
-from math import isfinite, dist
+from math import cos, isfinite, radians
+import warnings
+
+import numpy as np
 
 import bpy
 from mathutils import Vector, Matrix
 
 from aha3d.core.author import make_material
 from aha3d.blender.semantics import tag_root, tag_surface
+from aha3d.video_input import wall_geometry
 from aha3d.video_input.shell_fit import kind
 
 
@@ -20,65 +24,118 @@ def prism(profile, bottom, top):
     return vertices, faces
 
 
-def wall_mesh(part, openings):
-    a, b = (Vector(point) for point in part['xy'])
-    normal = Vector(part['normal'])
-    bottom, top = part['z']
-    length = dist(*part['xy'])
-    tangent = (b - a).normalized()
-    u = sorted({0., length, *(x for hole in openings for x in hole[:2])})
-    z = sorted({bottom, top, *(x for hole in openings for x in hole[2:])})
-    cells = {(i, j) for i in range(len(u) - 1) for j in range(len(z) - 1)
-             if not any(l <= u[i] and u[i + 1] <= r and lo <= z[j] and z[j + 1] <= hi
-                        for l, r, lo, hi in openings)}
+def _grid(profile, cuts):
+    # Prefer exact profile coordinates over nearly coincident aperture edges.
+    values = list(profile)
+    for cut in sorted(cuts):
+        if all(abs(cut - v) > 1e-6 for v in values):
+            values.append(cut)
+    return sorted(values)
+
+
+def wall_mesh(part, openings, face_data=None):
+    xy, thickness = part['xy'], part['thickness']
+    profile = wall_geometry.arc_lengths(xy)
+    u = _grid(profile, (x for hole in openings for x in hole[:2]))
+    z = _grid(part['z'], (x for hole in openings for x in hole[2:]))
+    skins = wall_geometry.interpolate(xy, thickness, u, normal=part.get('normal'))
+    flip = len(xy) == 2 and 'normal' in part and wall_geometry.inward_normals(xy)[0] @ part['normal'] < 0
+    holes = []
+    for left, right, lo, hi in openings:
+        bounds = [int(np.argmin(np.abs(np.asarray(grid) - v)))
+                  for grid, v in ((u,left), (u,right), (z,lo), (z,hi))]
+        if bounds[0] >= bounds[1] or bounds[2] >= bounds[3]:
+            raise ValueError('Degenerate opening on wall ' + part['id'])
+        holes.append(bounds)
+    cells = {(i, j) for i in range(len(u)-1) for j in range(len(z)-1)
+             if not any(l <= i < r and lo <= j < hi for l, r, lo, hi in holes)}
     if not cells:
         raise ValueError('Openings remove the entire locked wall: ' + part['id'])
+    contacts = set()
+    for i in range(1, len(u)-1):
+        for j in range(1, len(z)-1):
+            if (((i-1,j-1) in cells) == ((i,j) in cells) != ((i-1,j) in cells) == ((i,j-1) in cells)):
+                contacts.add((i, j))
+                warnings.warn(f"{part['id']}: corner-only opening contact at s={u[i]}, z={z[j]}. "
+                              "Keeping separate vertices for diagonally adjacent cells.")
     vertices, faces, indices = [], [], {}
 
-    def face(keys):
-        if tangent.x * normal.y - tangent.y * normal.x < 0:
+    def face(role, keys):
+        if flip:
             keys = keys[::-1]
-        loop = []
+        loop, coords = [], []
         for i, j, side in keys:
-            key = (i, j, side)
+            key = (i, j, side, cell if (i, j) in contacts else None)
             if key not in indices:
                 indices[key] = len(vertices)
-                x, y = a + tangent * u[i] - normal * (part['thickness'] * side)
-                vertices.append((x, y, z[j]))
+                vertices.append((*skins[side][i], z[j]))
             loop.append(indices[key])
+            coords.append((u[i], z[j], thickness * side))
         faces.append(loop)
+        if face_data is not None:
+            face_data.append((role, coords))
 
-    for i, j in sorted(cells):
-        # Front/back and exterior reveals only. Neighboring wall cells share vertices.
+    for cell in sorted(cells):
+        i, j = cell
         corners = [(i, j), (i, j + 1), (i + 1, j + 1), (i + 1, j)]
-        face([(*p, 0) for p in corners])
-        face([(*p, 1) for p in reversed(corners)])
+        face('interior', [(*p, 0) for p in corners])
+        face('exterior', [(*p, 1) for p in reversed(corners)])
         neighbors = [(i - 1, j), (i, j + 1), (i + 1, j), (i, j - 1)]
+        roles = ['end_cap' if i == 0 else 'jamb', 'top' if j+2 == len(z) else 'sill',
+                 'end_cap' if i+2 == len(u) else 'jamb', 'bottom' if j == 0 else 'head']
         for k, neighbor in enumerate(neighbors):
             if neighbor not in cells:
                 p, q = corners[k], corners[(k + 1) % 4]
-                face([(*q, 0), (*p, 0), (*p, 1), (*q, 1)])
+                face(roles[k], [(*q, 0), (*p, 0), (*p, 1), (*q, 1)])
     return vertices, faces
 
 
-def shell_mesh(part, openings=()):
+def shell_mesh(part, openings=(), face_data=None):
     surface = part['kind']
     if surface == 'wall':
-        return wall_mesh(part, openings)
+        return wall_mesh(part, openings, face_data)
     z = part['z']
     bottom = z[0] - part['thickness'] if surface == 'floor' else z[0]
     top = z[0] + part['thickness'] if surface == 'ceiling' else z[-1]
-    return prism(part['xy'], bottom, top)
+    profile = part['xy']
+    if part.get('plane_mode') == 'agent':
+        # Agent polygons retain their submitted order in the layout.
+        from aha3d.video_input.shell_fit import checked_polygon
+        profile = checked_polygon(np.asarray(profile))
+    return prism(profile, bottom, top)
 
 
 def set_mesh(obj, part, openings=()):
     mesh = obj.data
     mesh.clear_geometry()
-    vertices, faces = shell_mesh(part, openings)
+    face_data = []
+    vertices, faces = shell_mesh(part, openings, face_data)
     mesh.from_pydata(vertices, [], faces)
     mesh.update()
     # Give initial materials and downstream UV restoration a native map.
     uv = mesh.uv_layers.get('UVMap') or mesh.uv_layers.new(name='UVMap')
+    if face_data:
+        # Both skins follow inner arc length, so exterior scale varies slightly
+        # with curvature. Downstream box_repeat/planar_complete project separately.
+        curved = wall_geometry.is_polyline(part)
+        sharp = set()
+        directions = wall_geometry.tangents(part['xy'])
+        bends = {s for s, a, b in zip(wall_geometry.arc_lengths(part['xy'])[1:], directions, directions[1:])
+                 if a @ b <= cos(radians(35)) + 1e-12}
+        for face, (role, coords) in zip(mesh.polygons, face_data):
+            skin = role in ('interior', 'exterior')
+            face.use_smooth = curved and skin
+            for loop, (s, z, depth) in zip(face.loop_indices, coords):
+                uv.data[loop].uv = ((s, z) if skin else (depth, z) if role in ('jamb', 'end_cap')
+                                    else (s, depth))
+            for key, a, b in zip(face.edge_keys, coords, coords[1:] + coords[:1]):
+                if not skin or a[0] == b[0] and a[0] in bends:
+                    sharp.add(key)
+        if curved:
+            attr = mesh.attributes.get('sharp_edge') or mesh.attributes.new('sharp_edge', 'BOOLEAN', 'EDGE')
+            for edge in mesh.edges:
+                attr.data[edge.index].value = edge.key in sharp
+        return
     for face in mesh.polygons:
         axis = max(range(3), key=lambda axis: abs(face.normal[axis]))
         axes = [i for i in range(3) if i != axis]
@@ -119,7 +176,7 @@ class Shell:
         part = self.parts.get(wall_id)
         if not part or part['kind'] != 'wall':
             raise ValueError('shell_opening needs a locked wall ID')
-        length = dist(*part['xy'])
+        length = wall_geometry.total_length(part['xy'])
         lo, hi = part['z']
         bounds = max(start, 0.), min(end, length), max(bottom, lo), min(top, hi)
         if not (all(isfinite(v) for v in (start, end, bottom, top))

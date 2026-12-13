@@ -25,6 +25,8 @@ DEFAULT_CLOTH_THICKNESS = dict(
     throw=0.005, tablecloth=0.002, runner=0.003,
 )
 CLEARANCE_M = 0.0022
+_PILLOW_SUPPORT_DEFECT_STATUSES = ('unknown', 'missing', 'gap')
+_CLOTH_MAX_SUPPORT_GAP_M = 0.0045
 
 
 def _context(ctx=None, layout_path=None):
@@ -2911,7 +2913,7 @@ def _pillow_has_support_defect(contacts, repo):
         return True
     if repo is not None:
         sup_st = (repo.get('support') or {}).get('status')
-        if sup_st in ('unknown', 'missing', 'gap'):
+        if sup_st in _PILLOW_SUPPORT_DEFECT_STATUSES:
             return True
     return False
 
@@ -3046,7 +3048,90 @@ def _cloth_has_support_defect(kind, contacts):
     c0 = contacts[0]
     if kind == 'curtain':
         return c0.get('role') == 'unattached' or int(c0.get('contact_samples', 0)) <= 0
-    return int(c0.get('contact_samples', 0)) <= 0 or float(c0.get('support_gap_m', 1e6)) > 0.0045
+    gap = c0.get('support_gap_m')
+    gap = float(gap) if gap is not None else None
+    return (int(c0.get('contact_samples', 0)) <= 0
+            or gap is None or not math.isfinite(gap) or gap > _CLOTH_MAX_SUPPORT_GAP_M)
+
+
+def _fit_failure_reasons(metrics, repo, *, item_id, kind, contacts, bullet=None, verify_bullet=False):
+    """Describe failed checks using the measured fit evidence."""
+    metrics = metrics or {}
+    reasons = [reason for flag, reason in (
+        ('watertight', 'not watertight'),
+        ('consistent_winding', 'inconsistent_winding'),
+        ('outward_oriented', 'not outward_oriented'),
+    ) if not metrics.get(flag, False)]
+    intersections = int(metrics.get('self_intersections') or 0)
+    if intersections > 0:
+        reasons.append(f'self_intersections={intersections}')
+
+    repo = repo or {}
+    support = repo.get('support') or {}
+    repo_reasons = []
+    for issue in repo.get('issues') or ():
+        if issue.get('severity') != 'error':
+            continue
+        code = issue.get('code', 'unknown') or 'unknown'
+        partners = sorted(set(issue.get('objects') or ()) - {item_id})
+        details = []
+        if partners:
+            partner = partners[0] if len(partners) == 1 else partners
+            details.append(f'with={partner!r}')
+        if code == 'penetration':
+            evidence = issue.get('evidence')
+            evidence = evidence if isinstance(evidence, dict) else {}
+            depth = evidence.get('sampled_interior_depth_m')
+            if depth is not None:
+                details.append(f'depth_m={depth}')
+        elif code == 'support_gap' and support.get('gap_m') is not None:
+            # Placement records the numeric gap on the support result, outside the issue evidence.
+            details.append(f"gap_m={support['gap_m']}")
+        repo_reasons.append(f"{code}({', '.join(details)})" if details else code)
+    reasons.extend(sorted(repo_reasons)[:6])
+    if len(repo_reasons) > 6:
+        reasons.append(f'{len(repo_reasons) - 6} more repository errors')
+
+    contact = (contacts[0] or {}) if contacts else {}
+    if kind in PILLOW_KINDS:
+        seat_contacts = int(contact.get('contact_vertices') or 0)
+        if seat_contacts <= 0:
+            reasons.append(f'seat_contacts={seat_contacts}')
+        status = support.get('status')
+        if status in _PILLOW_SUPPORT_DEFECT_STATUSES:
+            details = []
+            target = support.get('target')
+            if target is None and isinstance(support.get('declared'), str):
+                target = support['declared']
+            if target is not None:
+                details.append(f'target={target!r}')
+            if support.get('gap_m') is not None:
+                details.append(f"gap_m={support['gap_m']}")
+            reason = f'repo_support_status={status}'
+            reasons.append(f"{reason} ({', '.join(details)})" if details else reason)
+    else:
+        contact_samples = int(contact.get('contact_samples') or 0)
+        if kind == 'curtain' and contact.get('role') == 'unattached':
+            reasons.append('curtain_unattached')
+        if contact_samples <= 0:
+            reasons.append(f'contact_samples={contact_samples}')
+        if contacts and kind != 'curtain':
+            gap = contact.get('support_gap_m')
+            gap = float(gap) if gap is not None else None
+            if gap is None or not math.isfinite(gap):
+                if gap is not None or contact_samples > 0:
+                    reasons.append(f'support_gap_m={gap}')
+            elif gap > _CLOTH_MAX_SUPPORT_GAP_M:
+                reasons.append(f'support_gap_m={gap}>{_CLOTH_MAX_SUPPORT_GAP_M}')
+
+    bullet = bullet or {}
+    if verify_bullet and not bullet.get('passed'):
+        details = [f'{key}={bullet[key]!r}' for key in (
+            'max_displacement_m', 'final_displacement_m', 'rotation_degrees', 'final_speed_m_s', 'reason',
+        ) if key in bullet]
+        reason = f"bullet_status={bullet.get('status')}"
+        reasons.append(f"{reason} ({', '.join(details)})" if details else reason)
+    return reasons
 
 
 def _prepare_pillow_record(ctx, item, entries_g, *, furniture_only_entries_g=None, r_up=None, is_z_up=True):
@@ -3184,7 +3269,7 @@ def pillow_craft(ctx, item, *, verify_bullet=False):
         bullet = (
             _run_bullet_verification(scene, [rec['id']], r_up=r_up, is_z_up=is_z_up)[rec['id']]
             if verify_bullet else dict(status='not_run')
-        )
+        ) or {}
         bad = (
             _geometry_has_defect(metrics_world)
             or _repo_has_error(repo)
@@ -3195,9 +3280,15 @@ def pillow_craft(ctx, item, *, verify_bullet=False):
         if status == 'failed':
             if rec['mode'] == 'create':
                 _remove_created_root(root_obj)
+            c0 = rec['contacts'][0] if rec['contacts'] else {}
+            reasons = _fit_failure_reasons(
+                metrics_world, repo, item_id=rec['id'], kind=rec['kind'], contacts=rec['contacts'],
+                bullet=bullet, verify_bullet=verify_bullet,
+            )
             raise ValueError(
                 f"{rec['kind']} {rec['id']!r} failed fit validation "
-                f"(seat_contacts={rec['contacts'][0].get('contact_vertices', 0)}, bullet={bullet.get('status')})"
+                f"(seat_contacts={c0.get('contact_vertices', 0)}, bullet={bullet.get('status')}) "
+                f"reasons=[{'; '.join(reasons)}]"
             )
         return dict(
             id=rec['id'], kind=rec['kind'], semantic_class=rec['semantic_class'], status=status,
@@ -4120,7 +4211,7 @@ def cloth_drape(ctx, item, *, _skip_repo_check=False):
                 root_obj['placement_fixed'] = bool(is_att)
             else:
                 min_gap_m, close_cnt = _measure_cloth_support_proximity(v_g_final, support_entries)
-                contacts[0]['support_gap_m'] = round(float(min_gap_m), 5)
+                contacts[0]['support_gap_m'] = round(float(min_gap_m), 5) if min_gap_m is not None else None
                 contacts[0]['contact_samples'] = int(close_cnt)
         repo = None
         bad = _geometry_has_defect(metrics) or _cloth_has_support_defect(kind, contacts)
@@ -4132,9 +4223,11 @@ def cloth_drape(ctx, item, *, _skip_repo_check=False):
                 if mode == 'create':
                     _remove_created_root(root_obj)
                 c0 = contacts[0] if contacts else {}
+                reasons = _fit_failure_reasons(metrics, repo, item_id=item_id, kind=kind, contacts=contacts)
                 raise ValueError(
                     f"{kind} {item_id!r} failed fit validation "
-                    f"(support_gap_m={c0.get('support_gap_m')}, contact_samples={c0.get('contact_samples')})"
+                    f"(support_gap_m={c0.get('support_gap_m')}, contact_samples={c0.get('contact_samples')}) "
+                    f"reasons=[{'; '.join(reasons)}]"
                 )
         return dict(
             id=item_id, kind=kind, semantic_class=sem_class,

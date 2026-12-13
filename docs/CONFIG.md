@@ -85,14 +85,20 @@ All six fields accept a nonempty path or `null`. Supply either a prepared Pi3X d
 | --- | --- | --- |
 | `enabled` | `true` | Boolean. Include geometry in the default run mode. |
 | `model` | `"gpt-6.2-astra"` | Nonempty model ID or `null` for the default. Authors and reviews geometry. |
-| `reasoning_effort` | `"high"` | `low`, `medium`, `high`, `xhigh`. |
+| `reasoning_effort` | `"high"` | `low`, `medium`, `high`, `xhigh`. Main geometry controller and major furniture coverage workers. |
+| `source_inventory_reasoning_effort` | `"medium"` (`"low"` if `reasoning_effort` is `"low"`) | `low`, `medium`, `high`, `xhigh`, or `null` for default. Initial source-object inventory pass. |
+| `small_object_reasoning_effort` | `"medium"` (`"low"` if `reasoning_effort` is `"low"`) | `low`, `medium`, `high`, `xhigh`, or `null` for default. Non-furniture / small-object coverage workers. |
+| `merge_reasoning_effort` | `"medium"` (`"low"` if `reasoning_effort` is `"low"`) | `low`, `medium`, `high`, `xhigh`, or `null` for default. Coverage merge conversations. |
 | `coverage_mode` | `"parallel"` | `agent` uses one controller. `parallel` dispatches multiple coverage workers per round and costs significantly more tokens. `gpt-6.2-sol` is recommended for experimental parallel coverage. |
 | `object_coverage` | `"all"` | **`"main"` is recommended for your first try** (room structure, major furniture and appliances only). `"all"` (used in our experiments) includes visible small objects. |
 | `max_refinement_rounds` | `1` | Nonnegative integer episode limit, or `null` for no configured limit. Starter default is `1` to save cost; **our experiments use `2`** (`--rounds 2`). `0` skips refinement. An aborted episode spends a round. |
-| `shell_stage` | `{"enabled":true,"record":null,"model":"gpt-6.2-sol"}` | Object or `null` to skip. In shared agent mode the default shell model is the geometry model. |
+| `shell_stage` | `{"enabled":true,"record":null,"model":"gpt-6.2-sol","reasoning_effort":"high","review_reasoning_effort":"medium"}` | Object or `null` to skip. In shared agent mode the default shell model is the geometry model. |
 | `shell_stage.enabled` | `true` in the default block | Boolean, required when supplying a shell object. Enables structural shell fitting. |
 | `shell_stage.record` | `null` | Reviewed shell record file or `null`. Requires an enabled shell and matching source/reference bindings. |
 | `shell_stage.model` | `"gpt-6.2-sol"` in separate mode | Nonempty model ID or `null` for the default. Covers source-object inventory and shell preparation. Shared mode requires the geometry model. |
+| `shell_stage.reasoning_effort` | Inherit `geometry.reasoning_effort` (`"high"`) | `low`, `medium`, `high`, `xhigh`, or `null` to inherit. Applies to shell inventory and layout decisions. |
+| `shell_stage.review_reasoning_effort` | `"medium"` (`"low"` if `shell_stage.reasoning_effort` is `"low"`) | `low`, `medium`, `high`, `xhigh`, or `null` for default. Applies to shell patch, layout and repair reviews. |
+| `shell_stage.save_raw_candidates` | `false` | Set to `true` to save full SAM3 candidate masks for offline reselection. Selected masks and review evidence are always retained. |
 | `shell_stage.repair_seed` | `null` | Prepared shell directory for a fresh review using its saved patches and planes. |
 | `shell_stage.recovery_attempts` | `0` | Integer `0`, `1` or `2`. Extra attempts after a blocked shell validation. |
 | `geometry_agent_mode` | `"separate"` | `separate` uses a preparation conversation. `shared` runs preparation in the modeling conversation. |

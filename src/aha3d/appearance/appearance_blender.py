@@ -264,14 +264,24 @@ def datablocks():
     return {kind: set(getattr(bpy.data, kind).keys()) for kind in DATABLOCKS}
 
 
-def discard_unused(before):
+def discard_unused(before, cache):
     """Remove the unused data blocks a skipped operation created before it failed (an atlas image, a material copy),
-    which saving would drop and the reopened-scene check would report."""
+    which saving would drop and the reopened-scene check would report. Evict references before removing images."""
     for kind in DATABLOCKS:
         blocks = getattr(bpy.data, kind)
         for name in sorted(set(blocks.keys()) - before[kind]):
             if blocks[name].users == 0:
-                blocks.remove(blocks[name])
+                block = blocks[name]
+                if kind == 'images':
+                    for key, value in list(cache.items()):
+                        if isinstance(value, bpy.types.Image) and value == block:
+                            del cache[key]
+                blocks.remove(block)
+    if 'depth' not in cache:
+        cache.pop('root_ids', None)
+        cache.pop('distance', None)
+    if 'silhouette_guard' not in cache:
+        cache.pop('silhouette_guard_for', None)
 
 
 def material_target_parts(op, error):
@@ -288,17 +298,12 @@ def material_target_parts(op, error):
     return [dict(op, objects=names) for names in groups.values()]
 
 
-def material_ops(ops, out=None, guards=None, skipped=None, skip_failed=False, source_image=None,
-                 repeat_cameras=None, repeat_frames=None):
+def material_ops(ops, out=None, guards=None, skipped=None, skip_failed=False, source_image=None):
     """Apply material operations in order. With texture guards (skip_failed) or skip_failed alone an
     operation that fails its checks is recorded in `skipped` and the others are still applied."""
     report = []; cache = dict(guards=guards) if guards else {}
     if source_image:
         cache['source_image'] = source_image
-    if repeat_cameras and any(op.get('source_texture', {}).get('mapping') == 'box_repeat' for op in ops):
-        cache['repeat_cameras'] = read(repeat_cameras)
-        if repeat_frames:
-            cache['repeat_timeline'] = {f['source_frame']: f['timeline_frame'] for f in read(repeat_frames)['frames']}
     skip = bool(guards and guards['skip_failed']) or bool(skip_failed)
     def failed(index, op, exc):
         if not skip: raise exc
@@ -335,7 +340,7 @@ def material_ops(ops, out=None, guards=None, skipped=None, skip_failed=False, so
         except ValueError as exc:
             if skip:
                 before['images'].update(im.name for im, _ in cache.get('source_photos', {}).values())
-                discard_unused(before)
+                discard_unused(before, cache)
                 parts = material_target_parts(op, exc) if retry_parts else [op]
                 if len(parts) > 1:
                     for part in parts:
@@ -709,8 +714,7 @@ def saved_appearance_evidence(appearance):
                 saved_appearance_sha256=state_hash(appearance))
 
 
-def run(spec, out, *, joint=False, image_store=None, render_outputs=True, ceiling_fill=False,
-        repeat_cameras=None, repeat_frames=None):
+def run(spec, out, *, joint=False, image_store=None, render_outputs=True, ceiling_fill=False):
     """Apply recipe SPEC to the open scene, save OUT/scene.blend, reopen and check it, render. IMAGE_STORE: an
     intermediate texture-group scene, saved with its images as files (save_images); render_outputs=False: no
     render (an intermediate scene nothing shows). Returns what the saved scene was checked against."""
@@ -742,8 +746,7 @@ def run(spec, out, *, joint=False, image_store=None, render_outputs=True, ceilin
         guards=validate_guards(recipe['texture_guards'])
     materials=[] if joint else material_ops(recipe.get('materials',[]),out,guards,skipped,
                                             skip_failed=recipe.get('skip_failed_operations',False),
-                                            source_image=recipe.get('source_image'), repeat_cameras=repeat_cameras,
-                                            repeat_frames=repeat_frames)
+                                            source_image=recipe.get('source_image'))
     switches,lights=({},[]) if preserve_lighting else configure_groups(recipe['light_groups'], allow_unbound_world=ceiling_fill)
     if joint:
         materials=apply_responses(scene,recipe['material_responses'],skipped)
@@ -874,8 +877,7 @@ if __name__=='__main__':
     p.add_argument('--ceiling-fill',action='store_true')
     p.add_argument('--restore-out',type=Path);p.add_argument('--cameras',type=Path);p.add_argument('--frames',type=Path)
     a=p.parse_args(sys.argv[sys.argv.index('--')+1:])
-    expected=run(a.spec,a.out,image_store=a.image_store,render_outputs=not a.no_render,ceiling_fill=a.ceiling_fill,
-                 repeat_cameras=a.cameras, repeat_frames=a.frames)
+    expected=run(a.spec,a.out,image_store=a.image_store,render_outputs=not a.no_render,ceiling_fill=a.ceiling_fill)
     if a.restore_out:
         from aha3d.video_input.views_blender import restore_saved
         restore_saved(a.out/'scene.blend',a.cameras,a.frames,a.restore_out,expected)

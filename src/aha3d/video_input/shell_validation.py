@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
+from aha3d.video_input import wall_geometry
 from aha3d.video_input.fixed_selection import select_views
 
 
@@ -27,26 +28,26 @@ def wall_support(layout, evidence, clouds):
         if part is None:
             result.append(dict(id=identity, status='missing', views=[]))
             continue
-        normal = np.asarray(part['normal'])
-        offset = np.asarray(part['xy'][0]) @ normal
+        curved = wall_geometry.is_polyline(part)
+        model = item.get('curve') if curved else plane
         rows, strong = [], []
         for slot, camera, points in clouds[identity]:
-            # Local foreground contamination is kept out of a span check. Record
-            # conflicting masks separately even when they disagree with the fitted plane.
-            if plane:
-                inliers = np.abs(points @ np.asarray(plane['normal']) - plane['offset']) <= .075
+            if model:
+                if curved:
+                    residual = np.linalg.norm(points[:, :2] - model['center'], axis=1) - model['radius']
+                else:
+                    residual = points @ np.asarray(model['normal']) - model['offset']
+                inliers = np.abs(residual) <= .075
                 if inliers.mean() < .55:
-                    rows.append(dict(slot=slot, status='source_plane_conflict',
+                    rows.append(dict(slot=slot, status='source_curve_conflict' if curved else 'source_plane_conflict',
                                      source_inlier_fraction=round(float(inliers.mean()), 3)))
                     continue
                 points = points[inliers]
             if len(points) < 32:
                 continue
-            distance = np.abs(points[:, :2] @ normal - offset)
-            along, length = segment_coordinates(points[:, :2], part['xy'])
+            distance, _, overhang = wall_geometry.project_points(part['xy'], points[:, :2])
             bottom, top = part['z']
-            span_error = np.maximum.reduce([-along, along - length, bottom - points[:, 2],
-                                           points[:, 2] - top])
+            span_error = np.maximum.reduce([overhang, bottom - points[:, 2], points[:, 2] - top])
             outside = float(np.mean(span_error > .12))
             depth = float(np.median(distance))
             if outside >= .45 or depth > .12:
@@ -56,7 +57,7 @@ def wall_support(layout, evidence, clouds):
                 status = 'consistent'
             rows.append(dict(slot=slot, status=status, normal_p50=round(depth, 4),
                              outside_span_fraction=round(outside, 3)))
-        if any(np.linalg.norm(a - b) > .11 for a, b in combinations(strong, 2)) and plane and plane['confirmed']:
+        if any(np.linalg.norm(a - b) > .11 for a, b in combinations(strong, 2)) and model and model['confirmed']:
             status = 'contradicted'
         elif any(r['status'] != 'consistent' for r in rows):
             status = 'review'
@@ -73,30 +74,31 @@ def boundary_gaps(layout):
     for part in layout['parts']:
         if part['kind'] != 'floor':
             continue
+        samples, lengths = [], []
         for a, b in zip(part['xy'], part['xy'][1:] + part['xy'][:1]):
-            a, b = np.asarray(a), np.asarray(b)
-            length = float(np.linalg.norm(b - a))
-            if length < .45:
-                continue
+            length = float(np.linalg.norm(np.subtract(b, a)))
             count = int(np.clip(np.ceil(length / .08), 8, 160))
-            points = a + (b - a) * ((np.arange(count) + .5) / count)[:, None]
-            backed = np.zeros(count, dtype=bool)
-            for xy in walls:
-                along, wall_length = segment_coordinates(points, xy)
-                start, end = np.asarray(xy)
-                nearest = start + (end - start) * (np.clip(along / wall_length, 0, 1)[:, None])
-                backed |= np.linalg.norm(points - nearest, axis=1) <= .15
-            runs = np.flatnonzero(np.diff(np.r_[False, ~backed, False]))
-            for lo, hi in zip(runs[::2], runs[1::2]):
-                if (hi - lo) * length / count >= .45:
-                    start, end = (a + (b - a) * (i / count) for i in (lo, hi))
-                    gaps.append(dict(floor=part['id'], start=start.round(3).tolist(),
-                                     end=end.round(3).tolist(), length=round((hi - lo) * length / count, 3)))
+            samples.extend(np.linspace(a, b, count, endpoint=False))
+            lengths.extend([length/count] * count)
+        vertices = np.asarray(samples)
+        centers = (vertices + np.roll(vertices, -1, axis=0)) / 2
+        backed = np.zeros(len(vertices), bool)
+        for xy in walls:
+            backed |= wall_geometry.project_points(xy, centers)[0] <= .15
+        # Start on a backed interval so a run through vertex zero stays intact.
+        order = np.roll(np.arange(len(vertices)), -int(backed.argmax()))
+        runs = np.flatnonzero(np.diff(np.r_[False, ~backed[order], False]))
+        for lo, hi in zip(runs[::2], runs[1::2]):
+            length = float(np.sum(np.asarray(lengths)[order[lo:hi]]))
+            if length >= .45:
+                start, end = vertices[order[lo]], vertices[order[hi % len(order)]]
+                gaps.append(dict(floor=part['id'], start=start.round(3).tolist(),
+                                 end=end.round(3).tolist(), length=round(length, 3)))
     return sorted(gaps, key=lambda row: -row['length'])
 
 
 def diagnostics(layout, evidence, clouds):
-    return dict(walls=wall_support(layout, evidence, clouds),
+    return dict(warnings=layout.get('warnings', []), walls=wall_support(layout, evidence, clouds),
                 possible_open_boundaries=boundary_gaps(layout))
 
 
@@ -125,17 +127,16 @@ def preview(layout, K, pose, size, raster):
     depth = np.full((h, w), np.inf)
     owners = np.full((h, w), -1, dtype=int)
     surfaces = []
-    for p in layout['parts']:
-        if p['kind'] != 'column':
-            surfaces.append(p)
-            continue
-        for a, b in zip(p['xy'], p['xy'][1:] + p['xy'][:1]):
-            delta = np.subtract(b, a)
-            n = np.array([delta[1], -delta[0]]) / np.linalg.norm(delta)
-            surfaces.append(dict(p, kind='wall', xy=[a, b], normal=n))
+    for owner, p in enumerate(layout['parts']):
+        if p['kind'] in ('wall', 'column'):
+            xy = p['xy'] + (p['xy'][:1] if p['kind'] == 'column' else [])
+            for a, b, n in zip(xy, xy[1:], wall_geometry.inward_normals(xy, p.get('normal'))):
+                surfaces.append((owner, dict(p, kind='wall', xy=[a, b], normal=n)))
+        else:
+            surfaces.append((owner, p))
     image = np.full((h, w, 3), [34, 42, 50], dtype=np.uint8)
     palette = [(198, 207, 212), (177, 199, 205), (205, 193, 170), (188, 201, 185)]
-    for i, part in enumerate(surfaces):
+    for i, part in surfaces:
         wall = part['kind'] == 'wall'
         if wall:
             n = np.asarray(part['normal'])
@@ -148,7 +149,7 @@ def preview(layout, K, pose, size, raster):
         hit = origin + t[..., None] * rays
         if wall:
             s, length = segment_coordinates(hit[..., :2], part['xy'])
-            inside = (s >= 0) & (s <= length) & (hit[..., 2] >= part['z'][0]) & (hit[..., 2] <= part['z'][1])
+            inside = (s >= -1e-10) & (s <= length + 1e-10) & (hit[..., 2] >= part['z'][0]) & (hit[..., 2] <= part['z'][1])
             color = palette[i % len(palette)]
         else:
             inside = in_polygon(hit[..., 0], hit[..., 1], part['xy'])

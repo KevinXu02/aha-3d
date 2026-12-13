@@ -98,8 +98,10 @@ def validate_objects(objects):
         raise ValueError('Declare nonempty semantic roots')
     ids = set()
     for obj in objects:
+        if not isinstance(obj, dict):
+            raise ValueError('Each root declaration must be an object')
         identity = obj.get('id', '')
-        if not re.fullmatch('[a-z][a-z0-9_]{0,63}', identity) or identity in ids:
+        if not isinstance(identity, str) or not re.fullmatch('[a-z][a-z0-9_]{0,63}', identity) or identity in ids:
             raise ValueError('Use distinct stable lower_snake_case root IDs')
         if any(not isinstance(obj.get(k), str) or not obj[k].strip() for k in ('semantic_class', 'name')):
             raise ValueError('Each root needs semantic_class and name')
@@ -107,12 +109,56 @@ def validate_objects(objects):
     return objects
 
 
+def resolve_edit_objects(previous, request):
+    """Resolve complete declarations for a new scene or an edit to a saved parent."""
+    incremental = 'add_objects' in request or 'update_objects' in request
+    if previous is None:
+        if incremental:
+            raise ValueError('add_objects and update_objects require an existing parent candidate')
+        return validate_objects(request.get('objects'))
+    if 'objects' in request:
+        if incremental:
+            raise ValueError('Supply either objects or incremental add_objects/update_objects, not both')
+        return validate_objects(request['objects'])
+
+    add_objects = request.get('add_objects', [])
+    update_objects = request.get('update_objects', [])
+    for key, objects in (('add_objects', add_objects), ('update_objects', update_objects)):
+        if not isinstance(objects, list):
+            raise ValueError(key + ' must be a list of objects')
+        if objects:
+            validate_objects(objects)
+
+    scope = request.get('edit_scope') or {}
+    if not isinstance(scope, dict):
+        scope = {}
+    remove_ids = set(scope.get('remove', []))
+    add_ids = set(scope.get('add', []))
+    parent_ids = {obj['id'] for obj in previous['objects']}
+    merged = [dict(obj) for obj in previous['objects'] if obj['id'] not in remove_ids]
+    by_id = {obj['id']: index for index, obj in enumerate(merged)}
+    for obj in update_objects:
+        identity = obj['id']
+        if identity in remove_ids:
+            raise ValueError('Cannot update a removed root: ' + identity)
+        if identity not in by_id:
+            raise ValueError('update_objects requires an existing root ID: ' + identity)
+        merged[by_id[identity]] = dict(obj)
+    for obj in add_objects:
+        if obj['id'] in parent_ids:
+            raise ValueError('add_objects ID already exists in parent candidate: ' + obj['id'])
+        merged.append(dict(obj))
+    if 'edit_scope' in request and {obj['id'] for obj in add_objects} != add_ids:
+        raise ValueError('Declare exactly the edit_scope.add roots in add_objects, or supply objects')
+    return validate_objects(merged)
+
+
 def adopt(config,data,request,out,root):
     """Copy a native-script artifact into host-owned immutable candidate storage."""
     previous=candidate(request['candidate'],data)
     source=Path(request['scene']).resolve()
     original=file_record(source)
-    objects=validate_objects(request.get('objects',previous['objects']))
+    objects=resolve_edit_objects(previous,request)
     out=Path(out);out.mkdir(parents=True,exist_ok=True)
     scope = request['edit_scope']
     expected = ({r['id'] for r in previous['objects']} | set(scope.get('add', []))) - set(scope.get('remove', []))
@@ -154,8 +200,7 @@ def build(config, data, request, out, root, previous=None):
         return structure.build(config, data, request, out, root, previous=previous, shell=shell)
     from .reconstruction_scripts import build_source
     script = compile_script(build_source(request))
-    declarations = request['objects'] if 'objects' in request else previous['objects'] if previous else None
-    objects = validate_objects(declarations)
+    objects = resolve_edit_objects(previous, request)
     slots = atomic.selected_slots(data, request.get('slots', [0]))
     path = out / 'author.py'; path.write_text(script)
     spec = dict(frames=str(data.frames_path), cameras=str(data.cameras_path), size=list(data.size),

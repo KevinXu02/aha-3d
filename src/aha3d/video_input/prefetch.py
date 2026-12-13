@@ -1,8 +1,8 @@
 """Keyframe-view work while the video appearance controller waits for an agent decision.
 
 The fixed controller waits for every agent decision in fixed_appearance.Stage.ask, the single hook point
-(`decision_wait`). Meanwhile one worker coroutine on the job loop (aha3d.jobs, shared with the texture lanes
-and keyframe views) runs keyframe-view producers whose inputs are already fixed, in this order:
+(`decision_wait`). Meanwhile independent CPU and GPU workers on the job loop (aha3d.jobs, shared with the texture
+lanes and keyframe views) each run the first ready producer in their queue:
 
 - every wait: bake the original view and inventory the texture-only keyframes on the CPU;
 - a lighting review: render the planned regions of the lighting guesses, newest fit first;
@@ -13,16 +13,17 @@ The main flow claims each view and reuses its bake, inventory and regional recei
 producer outputs and fixed/prefetch.json. Only the main flow registers state and reports.
 
 Exclusion. Tasks only enter views without `state.json`. view_state() claims a view before it makes its state
-(`claim`): a queued task of the view is cancelled, a running one is awaited, and no task enters the view
+(`claim`): queued tasks of the view are cancelled, running tasks are awaited, and no task enters the view
 afterwards. Every process a task starts is killed JOB_TIMEOUT after its start (300 s,
 about ten times a keyframe-view job; owned_process.time_limit, its process-group kill); waiting for a GPU job place
 held by other rooms does not count. GPU jobs keep the lock files
-(run_gpu_blender); a task starts only while a job place of this room's GPU is free, and a speculative one only
-while no other job holds or waits for that GPU (it yields to other rooms).
+(run_gpu_blender); a task starts only while a job place of this room's GPU is available, and a speculative one
+requires both an idle GPU and a free render lock.
 
-Stop rule. When the answer (or an error) arrives, queued tasks are cancelled and the running one is awaited;
-only a lighting selection queues its certain follow-up. After MAX_FAILURES consecutive task failures (two by
-default), prefetching is disabled for the rest of the run. A successful task resets the failure count.
+Stop rule. An answer cancels queued tasks and lets running tasks finish in the background. A lighting
+selection queues its follow-up behind running work in each lane. A claim waits for tasks of its view.
+Stage close or an ordinary API error waits for both lanes. After MAX_FAILURES consecutive task failures
+(two by default), prefetching is disabled for the rest of the run. A successful task resets the failure count.
 
 Not prefetched: score rows. A task could score one finished candidate render per view through the unchanged
 evaluate_crop_packet (its packet from metric_cache.packet_paths, regions from the baseline's metric_inventory),
@@ -33,7 +34,6 @@ not guessed: their cache is keyed by name, so a wrong guess would block the main
 import asyncio
 import atexit
 import collections
-import fcntl
 import os
 from pathlib import Path
 import sys
@@ -44,6 +44,7 @@ import weakref
 from aha3d import jobs
 from aha3d.io import now, read, write
 from aha3d.owned_process import time_limit
+from aha3d.runtime import GpuBusyError
 
 JOB_TIMEOUT = 300.
 MAX_FAILURES = 2
@@ -76,18 +77,18 @@ def note_region_use(path, slot, name, used):
 
 class Task:
     """One producer call: IDENTITY names its outputs, KEY the view it writes into. READY() is checked right
-    before it starts: True starts it, False skips it, None waits (polled). FUTURE (on the job loop) is set when
-    the task is planned."""
+    before it starts. True starts it, False skips it, None defers it until a wake or poll.
+    FUTURE (on the job loop) is set when the task is planned."""
 
-    def __init__(self, identity, key, produce, *, ready=None, speculative=False, info=None):
+    def __init__(self, identity, key, produce, *, lane='gpu', ready=None, speculative=False, info=None):
+        self.lane = lane
         self.identity, self.key, self.produce, self.ready = identity, str(key), produce, ready
         self.speculative, self.info, self.future = speculative, dict(info or {}), None
 
 
 class Prefetch:
-    """One worker coroutine on the job loop (aha3d.jobs) over a queue of producer tasks, with one future per
-    identity, so a job is produced at most once. Its state changes only on the loop: the main flow's calls (plan,
-    claim, get, stop) run there with jobs.run."""
+    """One worker per lane on the job loop (aha3d.jobs), with one future per identity across lanes.
+    State changes only on the loop. The main flow's calls (plan, claim, get, stop) run there with jobs.run."""
 
     def __init__(self, record=None, *, timeout=JOB_TIMEOUT, poll=None, adopted=None, max_failures=MAX_FAILURES):
         self.record = Path(record) if record else None
@@ -95,13 +96,16 @@ class Prefetch:
         self.poll = POLL if poll is None else poll
         self.max_failures = max(1, int(max_failures))
         self._consecutive_failures = 0
-        self._queue = collections.deque()
+        self._queue = {'cpu': [], 'gpu': []}
         self._tasks = {}
+        self._taking = collections.Counter()
         self._claimed = set()
-        self._running = None
+        self._running = {}
+        self._follow_after_spec = {}
         self._stopped = False
-        self._wake = None
-        self._worker = None
+        self._wake = {lane: asyncio.Event() for lane in self._queue}
+        self._workers = {}
+        self._worker = None  # Shared join future, resolved when the last lane exits.
         self.disabled = None
         earlier = read(self.record) if self.record and self.record.exists() else {}
         self._rows = earlier.get('tasks', {})
@@ -116,22 +120,27 @@ class Prefetch:
     # ---------- main flow
 
     def plan(self, tasks, label):
-        """Replace the queue by TASKS (in order) and run it. A task produced or running keeps its future."""
+        """Replace both queues by TASKS in lane order. A task produced or running keeps its future."""
         jobs.run(self._plan(list(tasks), label))
 
     def claim(self, key):
-        """Hand KEY to the main flow: its queued tasks are cancelled, a running one is awaited (each of its processes
-        is killed after the job timeout) and no task of KEY starts afterwards."""
+        """Hand KEY to the main flow: its queued tasks are cancelled, running tasks are awaited
+        (each process is killed after the job timeout) and no task of KEY starts afterwards."""
         jobs.run(self._claim(str(key)))
 
     def get(self, identity, produce):
         """A finished result is used; a running task is awaited; a task not started is cancelled. Without a result
         (not started, failed, or killed late by the job timeout) PRODUCE() makes it in the main flow."""
         found = jobs.run(self._take(identity))
-        return found[0] if found else produce()
+        if found is not None:
+            return found[0]
+        try:
+            return produce()
+        finally:
+            jobs.run(self._finish_take(identity))
 
     def stop(self, join=True):
-        """No new task starts; queued tasks are cancelled; JOIN waits for the running one."""
+        """No new task starts; queued tasks are cancelled; JOIN waits for both workers."""
         jobs.run(self._stop(join))
 
     def close(self, join=True):
@@ -140,42 +149,56 @@ class Prefetch:
             _LIVE.discard(self)
 
     def alive(self):
-        worker = self._worker
-        return worker is not None and not worker.done()
+        return bool(self._workers)
 
     # ---------- on the job loop
+
+    def _enqueue(self, task, label, position):
+        task.future = asyncio.get_running_loop().create_future()
+        self._tasks[task.identity] = task
+        lane = task.lane
+        self._queue[lane].insert(position, task)
+        if not self._workers:
+            self._worker = asyncio.get_running_loop().create_future()
+        if lane not in self._workers:
+            self._workers[lane] = asyncio.create_task(self._work(lane))
+        self._rows[task.identity] = dict(task.info, key=task.key, speculative=task.speculative, wait=label,
+                                         status='queued', queued_at=now())
+
+    def _cancel_queued(self, reason):
+        self._follow_after_spec.clear()
+        for queue in self._queue.values():
+            for task in queue:
+                if task.future.cancel():
+                    self._row(task, status='cancelled', reason=reason)
+            queue.clear()
+        self._poke()
 
     async def _plan(self, tasks, label):
         if self.disabled:
             return
-        for task in self._queue:
-            if self._cancel(task):
-                self._row(task, status='cancelled', reason='replaced by the queue of ' + label)
-        self._queue.clear()
-        current = asyncio.get_running_loop()
-        for task in tasks:
-            old = self._tasks.get(task.identity)
-            if task.key in self._claimed or (old is not None and not old.future.cancelled()):
-                continue
-            task.future = current.create_future()
-            self._tasks[task.identity] = task
-            self._queue.append(task)
-            self._rows[task.identity] = dict(task.info, key=task.key, speculative=task.speculative, wait=label,
-                                             status='queued', queued_at=now())
+        self._cancel_queued('replaced by the queue of ' + label)
         self._stopped = False
-        if self._queue and not self.alive():
-            self._wake = asyncio.Event()
-            self._worker = current.create_task(self._work())
+        for task in tasks:
+            if task.key in self._claimed or task.identity in self._taking:
+                continue
+            position = len(self._queue[task.lane])
+            old = self._tasks.get(task.identity)
+            if old is not None and not old.future.cancelled():
+                if old is self._running.get(old.lane) and old.speculative and not task.speculative:
+                    # Reserve its place in this plan only if the running guess skips.
+                    self._follow_after_spec[old.identity] = (task, label, position)
+                continue
+            self._enqueue(task, label, position)
         self._save()
 
     async def _claim(self, key):
-        if key in self._claimed:
-            return
         self._claimed.add(key)
         running = []
         for task in self._tasks.values():
             if task.key != key or task.future.done():
                 continue
+            self._follow_after_spec.pop(task.identity, None)
             if self._cancel(task):
                 self._row(task, status='cancelled', reason='the main flow reached this view first')
             else:
@@ -185,25 +208,35 @@ class Prefetch:
             await asyncio.wait(running)  # failed or killed: the main flow produces it
 
     async def _take(self, identity):
-        task = self._tasks.get(identity)
-        if task is None or task.future.cancelled():
-            return None
-        if self._cancel(task):
-            self._row(task, status='cancelled', reason='requested by the main flow before it started')
-            return None
-        await asyncio.wait([task.future])
-        if task.future.cancelled() or task.future.exception() is not None:
-            return None
-        self._row(task, adopted=True)
-        return (task.future.result(),)
+        """On a miss, leave the identity reserved until get() finishes producing it."""
+        self._taking[identity] += 1
+        try:
+            self._follow_after_spec.pop(identity, None)
+            task = self._tasks.get(identity)
+            if task is None:
+                return None
+            if self._cancel(task):
+                self._row(task, status='cancelled', reason='requested by the main flow before it started')
+                return None
+            await asyncio.wait([task.future])
+            if task.future.cancelled() or task.future.exception() is not None:
+                return None
+            self._row(task, adopted=True)
+            result = task.future.result()
+        except BaseException:
+            await self._finish_take(identity)
+            raise
+        await self._finish_take(identity)
+        return (result,)
+
+    async def _finish_take(self, identity):
+        self._taking[identity] -= 1
+        if not self._taking[identity]:
+            del self._taking[identity]
 
     async def _stop(self, join):
         self._stopped = True
-        for task in self._queue:
-            if self._cancel(task):
-                self._row(task, status='cancelled', reason='the answer arrived')
-        self._queue.clear()
-        self._poke()
+        self._cancel_queued('the answer arrived')
         if join and self._worker is not None:
             await asyncio.wait([self._worker])
         self._save(adoption=join)
@@ -214,55 +247,108 @@ class Prefetch:
 
     def _cancel(self, task):
         """Cancel TASK unless it is running or done; whether it was cancelled now."""
-        return task is not self._running and task.future.cancel()
+        if task is self._running.get(task.lane) or not task.future.cancel():
+            return False
+        self._poke()
+        return True
+
+    def _pending(self, identity):
+        task = self._tasks.get(identity)
+        return task is not None and not task.future.done()
 
     def _poke(self):
-        if self._wake is not None:
-            self._wake.set()
+        for wake in self._wake.values():
+            wake.set()
 
     def _halted(self, task):
         return self._stopped or self.disabled or task.key in self._claimed or task.future.cancelled()
 
-    async def _work(self):
-        while self._queue and not self._stopped and not self.disabled:
-            task = self._queue.popleft()
-            if task.future.cancelled():
-                continue
-            verdict = await self._gate(task)
-            if verdict is not True or self._halted(task):
+    def _fail(self, task, exc, started=None):
+        self._consecutive_failures += 1
+        seconds = time.monotonic() - started if started is not None else 0.
+        self._row(task, status='failed', error=str(exc)[:2000], finished_at=now(), seconds=round(seconds, 3))
+        task.future.set_exception(exc)
+        task.future.exception()  # retrieved: the main flow produces it
+        if self._consecutive_failures >= self.max_failures:
+            self.disabled = '%s: %s: %s' % (task.identity, type(exc).__name__, str(exc)[:500])
+            self._cancel_queued('prefetch disabled after consecutive failures')
+
+    def _next_ready(self, queue):
+        """Leave waiting tasks in place. Scan without yielding so a replan cannot change their futures."""
+        for task in queue.copy():
+            if self._halted(task):
+                queue.remove(task)
                 if self._cancel(task):
-                    self._row(task, status='skipped' if verdict is False else 'cancelled',
-                              reason='outputs exist or the view has a state'
-                              if verdict is False else 'stopped before it started')
+                    self._row(task, status='cancelled', reason='stopped before it started')
                 continue
-            self._running = task
-            self._row(task, status='running', started_at=now())
-            self._save()
-            started = time.monotonic()
             try:
-                result = await jobs.blocking(self._produce, task)
+                verdict = True if task.ready is None else task.ready()
             except Exception as exc:
-                self._consecutive_failures += 1
-                self._row(task, status='failed', error=str(exc)[:2000], finished_at=now(),
-                          seconds=round(time.monotonic() - started, 3))
-                task.future.set_exception(exc)
-                task.future.exception()  # retrieved: the main flow produces it
-                if self._consecutive_failures >= self.max_failures:
-                    self.disabled = '%s: %s: %s' % (task.identity, type(exc).__name__, str(exc)[:500])
-                    for queued in self._queue:
-                        if queued.future.cancel():
-                            self._row(queued, status='cancelled', reason='prefetch disabled after consecutive failures')
-                    self._queue.clear()
-            else:
-                self._consecutive_failures = 0
-                seconds = time.monotonic() - started
-                self._row(task, status='done', finished_at=now(), seconds=round(seconds, 3),
-                          output=None if result is None else str(result))
-                task.future.set_result(result)
-            finally:
-                self._running = None
-                self._save()
-        self._save()
+                queue.remove(task)
+                self._fail(task, exc)
+                self._poke()
+                self._save_progress()
+                if self.disabled:
+                    break
+                continue
+            if verdict is None:
+                continue
+            queue.remove(task)
+            if verdict:
+                return task
+            self._cancel(task)
+            self._row(task, status='skipped', reason='outputs exist, view has state or baseline is missing')
+        return None
+
+    async def _work(self, lane):
+        queue, wake = self._queue[lane], self._wake[lane]
+        try:
+            while queue:
+                wake.clear()
+                task = self._next_ready(queue)
+                if task is None:
+                    if not queue:
+                        break
+                    try:
+                        await asyncio.wait_for(wake.wait(), self.poll)
+                    except TimeoutError:
+                        pass
+                    continue
+                started = None
+                try:
+                    self._running[lane] = task
+                    self._row(task, status='running', started_at=now())
+                    self._save()
+                    started = time.monotonic()
+                    result = await jobs.blocking(self._produce, task)
+                except Exception as exc:
+                    if task.speculative and isinstance(exc, GpuBusyError):
+                        self._row(task, status='skipped', reason=str(exc), finished_at=now())
+                        task.future.cancel()
+                        follow = self._follow_after_spec.get(task.identity)
+                        if follow is not None:
+                            self._enqueue(*follow)
+                        continue
+                    self._fail(task, exc, started)
+                else:
+                    self._consecutive_failures = 0
+                    seconds = time.monotonic() - started
+                    self._row(task, status='done', finished_at=now(), seconds=round(seconds, 3),
+                              output=None if result is None else str(result))
+                    task.future.set_result(result)
+                finally:
+                    self._running[lane] = None
+                    if not task.future.done():
+                        task.future.cancel()
+                    self._follow_after_spec.pop(task.identity, None)
+                    self._poke()
+                    self._save_progress()
+        finally:
+            del self._workers[lane]
+            if not self._workers:
+                self._worker.set_result(None)
+                self._worker = None
+            self._save_progress()
 
     def _produce(self, task):
         token = time_limit.set(self.timeout)
@@ -271,24 +357,16 @@ class Prefetch:
         finally:
             time_limit.reset(token)
 
-    async def _gate(self, task):
-        """True to start TASK, False to skip it, None when stopped or cancelled first."""
-        while True:
-            if self._halted(task):
-                return None
-            verdict = True if task.ready is None else task.ready()
-            if verdict is not None:
-                return bool(verdict)
-            try:
-                await asyncio.wait_for(self._wake.wait(), self.poll)
-            except TimeoutError:
-                pass
-            self._wake.clear()
-
     # ---------- record
 
     def _row(self, task, **fields):
         self._rows.setdefault(task.identity, dict(task.info, key=task.key, speculative=task.speculative)).update(fields)
+
+    def _save_progress(self):
+        try:
+            self._save()
+        except Exception:
+            pass  # A record write during cleanup must not strand the rest of the queue.
 
     def _save(self, adoption=False):
         if self.record is None:
@@ -341,7 +419,7 @@ def decision_wait(stage, name, ask):
         # An interrupted run does not wait; its owned processes die with it.
         prefetch.stop(join=isinstance(exc, Exception))
         raise
-    prefetch.stop()
+    prefetch.stop(join=False)
     try:
         follow = follow_up(stage, name, answer)
         if follow:
@@ -352,7 +430,7 @@ def decision_wait(stage, name, ask):
 
 
 def close(stage):
-    """End STAGE's prefetch: wait for its running task, unless the run is being interrupted."""
+    """End STAGE's prefetch: wait for both workers, unless the run is being interrupted."""
     prefetch = getattr(stage, '_prefetch', None)
     if prefetch is not None:
         error = sys.exc_info()[1]
@@ -368,7 +446,7 @@ def _prefetcher(stage):
 
 
 def _disable(prefetch, reason):
-    prefetch.stop()
+    prefetch.stop(join=False)
     jobs.run(prefetch._disable(reason))
 
 
@@ -392,12 +470,14 @@ def _baseline(stage, state, slot, speculative):
         return None
     root, config = stage.root, stage.config
     return Task('s%02d/baseline' % slot, work, lambda: backend.prefetch_view(root, config, state, slot, render=False),
-                ready=ready, speculative=speculative, info=dict(kind='baseline', slot=slot, name='original'))
+                lane='cpu', ready=ready, speculative=speculative, info=dict(kind='baseline', slot=slot, name='original'))
 
 
 def _regions(stage, state, slot, name, speculative):
     from aha3d.video_input import appearance as backend
     root, config = stage.root, stage.config
+    if speculative:
+        config = dict(config, _cuda_require_idle=True)
     work = _view(config, slot)
     receipt = work / 'regions' / name / 'regions.json'
     authored = state['candidates'][name]['provenance'].get('authored_view')
@@ -408,11 +488,19 @@ def _regions(stage, state, slot, name, speculative):
     if finished():
         return None
     def ready():
-        if finished() or not (work / 'backend' / 'baseline' / 'selected.json').exists():
+        if finished():
+            return False
+        identity = 's%02d/baseline' % slot
+        if stage._prefetch._pending(identity):
+            return None
+        baseline = stage._prefetch._tasks.get(identity)
+        if baseline is not None and not baseline.future.cancelled() and baseline.future.exception() is not None:
+            return False
+        if not (work / 'backend' / 'baseline' / 'selected.json').exists():
             return False
         return gpu_ready(config, speculative)
     return Task('s%02d/regions_%s' % (slot, name), work, lambda: backend.prefetch_regions(root, config, state, slot, name),
-                ready=ready, speculative=speculative,
+                lane='gpu', ready=ready, speculative=speculative,
                 info=dict(kind='regions', slot=slot, name=name, master_file=state['candidates'][name]['scene_file']))
 
 
@@ -484,37 +572,29 @@ def adopted(row):
 
 # ---------- GPU admission
 
-def _free(path):
-    """Whether lock file PATH is free now (opened and tried as gpu_slot and gpu_job_place do)."""
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    with open(path, 'a+') as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return False
-    return True
-
-
 def gpu_ready(config, speculative):
-    """True when a GPU job of this room can start without waiting: a free job place of one of its GPUs (or its
-    free lock without places); for SPECULATIVE work that GPU must be idle (no job holds its lock or a place).
+    """True when a GPU can admit the job, or when an idle GPU is available for speculative work.
     Always true on a CPU-only runtime: its jobs wait for a CPU job place (run_gpu_blender)."""
-    lock = config.get('gpu_lock')
-    if not lock:
-        return True
-    from aha3d.runtime import gpu_choices
+    from aha3d.runtime import (
+        _workbench_idle, cuda_admission_modes, cuda_job_locks, gpu_choices, gpu_render_lock, try_file_locks,
+    )
     gpus = gpu_choices(config['runtime'])
-    if not gpus:
+    lock = config.get('gpu_lock')
+    if speculative and not lock:
+        return not gpus
+    modes = cuda_admission_modes(gpus)
+    if not lock or not modes:
         return True
+    gpus = list(modes)
     if '{gpu}' not in str(lock):
         gpus = gpus[:1]
     places = int(config.get('gpu_job_places', config['runtime'].get('gpu_job_places', 3)))
     for gpu in gpus:
-        device = str(lock).format(gpu=gpu)
-        jobs = [(str(lock) + '.job{place}').format(gpu=gpu, place=p) for p in range(places)] if places > 1 else []
-        if speculative:
-            if _free(device) and all(_free(job) for job in jobs):
-                return True
-        elif any(_free(job) for job in jobs) if jobs else _free(device):
-            return True
+        base = Path(gpu_render_lock(lock, gpu))
+        exclusive = speculative or modes[gpu] != 'Default'
+        candidates = (None,) if exclusive or places <= 1 else range(places)
+        for place in candidates:
+            with try_file_locks(cuda_job_locks(base, exclusive=exclusive, place=place)) as streams:
+                if streams is not None and (not speculative or _workbench_idle(lock, gpu)):
+                    return True
     return None

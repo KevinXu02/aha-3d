@@ -13,6 +13,8 @@ from aha3d.io import file_record, read, write
 
 
 def _wall_geometry(wall):
+    if len(wall['xy']) > 2:
+        raise ValueError('Witness clearance is unsupported for polyline wall containers')
     xy, normal, z = (np.asarray(wall[k], float) for k in ('xy', 'normal', 'z'))
     thickness = float(wall['thickness'])
     if (xy.shape != (2, 2) or normal.shape != (2,) or z.shape != (2,)
@@ -179,24 +181,12 @@ def propose_clearance(data, wall, seed_bounds, observations, *, max_expansion,
     """
     seed = np.asarray(seed_bounds, float)
     caps = np.asarray(max_expansion, float)
-    xy = np.asarray(wall['xy'], float)
-    normal = np.asarray(wall['normal'], float)
-    z = np.asarray(wall['z'], float)
-    thickness = float(wall['thickness'])
-    if (seed.shape != (4,) or caps.shape != (4,) or xy.shape != (2, 2)
-            or normal.shape != (2,) or z.shape != (2,)
-            or not all(np.isfinite(v).all() for v in (seed, caps, xy, normal, z))
-            or not np.isfinite(thickness) or thickness <= 0
+    xy, normal, z, thickness, length, tangent = _wall_geometry(wall)
+    if (seed.shape != (4,) or caps.shape != (4,) or not np.isfinite(seed).all() or not np.isfinite(caps).all()
             or (caps < 0).any() or not np.isfinite(numeric_padding)
             or not 0 < numeric_padding <= 1e-4
             or not np.isfinite(minimum_baseline) or minimum_baseline <= 0):
         raise ValueError('Invalid finite geometry, caps, padding or baseline')
-    length = float(np.linalg.norm(xy[1]-xy[0]))
-    if length <= 0 or z[0] >= z[1]:
-        raise ValueError('Degenerate wall')
-    tangent = (xy[1]-xy[0])/length
-    if not np.isclose(np.linalg.norm(normal), 1., atol=1e-7) or abs(normal @ tangent) > 1e-7:
-        raise ValueError('Wall normal must be unit and perpendicular to tangent')
 
     def inside(bounds):
         a, b, c, d = bounds

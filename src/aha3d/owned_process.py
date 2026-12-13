@@ -1,4 +1,5 @@
 """Run an owned process group and keep inherited GPU admission until it exits."""
+from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -7,10 +8,12 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 # Seconds after which each process this context starts is killed, counted from its start (None: only each call's
 # own timeout). Background prefetch (aha3d.video_input.prefetch) sets it per task; other callers never do.
 time_limit = ContextVar('aha3d_owned_process_time_limit', default=None)
+cancel_event = ContextVar('aha3d_owned_process_cancel_event', default=None)
 
 
 def capped(timeout):
@@ -90,6 +93,31 @@ def parent_bound_command(command, death_signal):
             str(os.getpid()), str(int(death_signal)), *command]
 
 
+def _communicate(child, prompt, timeout, cancel):
+    if cancel is None:
+        child.communicate(prompt, timeout=timeout)
+        return
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    if prompt is not None:
+        def write_prompt():
+            try:
+                with child.stdin as stream:
+                    stream.write(prompt)
+            except OSError:
+                pass
+
+        threading.Thread(target=write_prompt, daemon=True).start()
+    while not cancel.is_set():
+        wait = .1 if deadline is None else min(.1, max(0, deadline - time.monotonic()))
+        try:
+            child.wait(timeout=wait)
+            return
+        except subprocess.TimeoutExpired:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(child.args, timeout) from None
+    raise CancelledError()
+
+
 def run(command, log, *, cwd=None, env=None, timeout=None, prompt=None, grace=5):
     from aha3d.io import now, write
     from aha3d.runtime import gpu_lease_fds
@@ -98,6 +126,9 @@ def run(command, log, *, cwd=None, env=None, timeout=None, prompt=None, grace=5)
     receipt = dict(command=command, started_at=now())
     child = None
     launch = parent_bound_command(command, signal.SIGKILL)
+    cancel = cancel_event.get()
+    if cancel is not None and cancel.is_set():
+        raise CancelledError()
     with log.open('x') as stream, interruptible_signals():
         try:
             # Protect the spawn/assignment window; the exec shim restores these.
@@ -111,7 +142,7 @@ def run(command, log, *, cwd=None, env=None, timeout=None, prompt=None, grace=5)
                 write(str(log)+'.process.json', receipt)
             finally:
                 signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-            child.communicate(prompt.encode() if prompt is not None else None, timeout=capped(timeout))
+            _communicate(child, prompt.encode() if prompt is not None else None, capped(timeout), cancel)
         except BaseException as error:
             mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
             try:

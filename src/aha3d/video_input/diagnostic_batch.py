@@ -4,10 +4,13 @@ ROI metrics and X-ray cards are still independent. The two Workbench policies
 are intentionally rendered separately; their cavity/outline settings differ.
 No cache discovery, renderer substitution or reduced sampling.
 """
-from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 import errno
 import os
+from pathlib import Path
 import shutil
+import threading
 
 from aha3d.engine.budget import BudgetStop
 from aha3d.io import file_record, read, write
@@ -45,6 +48,7 @@ def prepare(config, data, candidate, before, slots, out, root, *, panels, xray_t
         depth_ready = depth_review.source_spec(config)['status'] == 'ready'
     except Exception:
         depth_ready = False  # The ordinary per-target producer records its own error.
+    entries, tasks = [], {}
     for label, path in [('after', candidate), *([('before', before)] if before else [])]:
         try:
             record = agent_tools.candidate(path, data)
@@ -55,6 +59,7 @@ def prepare(config, data, candidate, before, slots, out, root, *, panels, xray_t
         row = dict(candidate=path, candidate_id=record['candidate_id'], scene=record['scene'],
                    scene_file=record['scene_file'], failures={})
         batch['records'].append(row)
+        entries.append((label, row))
         if prior and label=='before':
             try:
                 cached=_entry({'_diagnostic_batch':prior},data,agent_tools._legacy(record),slots)
@@ -83,43 +88,84 @@ def prepare(config, data, candidate, before, slots, out, root, *, panels, xray_t
                 reused=[kind for kind in ('depth','rgb','panel') if kind in row]
                 if reused:row.update(reused_from=str(prior_path),reused_modalities=reused)
         if panels and cohorts['panel'] and label=='after' and xray_targets:
-            from . import group_xray
-            try:
-                atlas=group_xray.prepare_visibility(config,data,agent_tools._legacy(record),xray_targets,cohorts['panel'],out/'after_gpu_visibility',
-                    per_target_slots=per_target_slots,angle=group_xray._angle(config,{}))
-                gpu_visibility[record['candidate_id']]=atlas
-            except BudgetStop:raise
-            except Exception as error:row['failures']['gpu_visibility']=str(error)
+            tasks[label, 'gpu_visibility'] = (path, record)
         if cohorts['depth'] and depth_ready and 'depth' not in row:
-            folder = out/(label+'_depth')
-            try:
-                atomic.blender(config, record['scene'], folder, 'sample_depth',
+            tasks[label, 'depth'] = (path, record)
+        if cohorts['rgb'] and 'rgb' not in row:
+            tasks[label, 'rgb'] = (path, record)
+        if panels and cohorts['panel'] and 'panel' not in row:
+            tasks[label, 'panel'] = (path, record)
+
+    # Keep ray samples on CPU even when an episode has a live GPU worker.
+    depth_config = dict(config, _diagnostic_worker=None, workbench_device='cpu')
+    stop = threading.Event()
+
+    def produce(key, path, record):
+        label, kind = key
+        if stop.is_set():
+            return kind, False, 'stopped'
+        try:
+            if kind == 'gpu_visibility':
+                from . import group_xray
+                result = group_xray.prepare_visibility(config, data, agent_tools._legacy(record),
+                    xray_targets, cohorts['panel'], out/'after_gpu_visibility',
+                    per_target_slots=per_target_slots, angle=group_xray._angle(config, {}))
+            elif kind == 'depth':
+                folder = out/(label+'_depth')
+                atomic.blender(depth_config, record['scene'], folder, 'sample_depth',
                     size=data.size, views=atomic.views(data, cohorts['depth']))
                 # This uses the same native camera/sample checks as the per-ROI path.
                 atomic.read_samples(folder, data, cohorts['depth'])
-                row['depth'] = dict(directory=str(folder), files={str(p):file_record(p)
+                result = dict(directory=str(folder), files={str(p):file_record(p)
                     for p in [folder/'worker.json', *[folder/('slot_%06d.npz'%s) for s in cohorts['depth']]]})
-            except BudgetStop: raise
-            except Exception as error: row['failures']['depth'] = str(error)
-        if cohorts['rgb'] and 'rgb' not in row:
-            try:
+            elif kind == 'rgb':
                 folder = out/(label+'_rgb_atomic')
                 agent_tools.run('render_views', config, data,
                     dict(candidate=path, slots=cohorts['rgb'], style='clay', samples=8, percent=100, diagnostic_mode='material'),
                     folder, root)
-                row['rgb'] = str(folder/'receipt.json')
-            except BudgetStop: raise
-            except Exception as error: row['failures']['rgb'] = str(error)
-        if panels and cohorts['panel']:
-            try:
-                if 'panel' not in row:
-                    folder = out/(label+'_rgb_panel')
-                    rendering.run('render_views', config, data,
-                        dict(candidate=path, slots=cohorts['panel'], style='clay', samples=8, percent=100), folder, root)
-                    row['panel']=str(folder/'receipt.json')
-                panel_receipts.append(row['panel'])
-            except BudgetStop: raise
-            except Exception as error: row['failures']['panel'] = str(error)
+                result = str(folder/'receipt.json')
+            else:
+                folder = out/(label+'_rgb_panel')
+                rendering.run('render_views', config, data,
+                    dict(candidate=path, slots=cohorts['panel'], style='clay', samples=8, percent=100), folder, root)
+                result = str(folder/'receipt.json')
+            return kind, True, result
+        except BudgetStop:
+            stop.set()
+            raise
+        except Exception as error:
+            return kind, False, str(error)
+
+    shared_gpu = config.get('_diagnostic_worker') is not None or config.get('workbench_device', 'cpu') == 'gpu'
+    gpu_tasks = [key for key in tasks if shared_gpu and key[1] != 'depth']
+    parallel_tasks = [key for key in tasks if not shared_gpu or key[1] == 'depth']
+    if len(parallel_tasks) + bool(gpu_tasks) <= 1:
+        results = {key: produce(key, *args) for key, args in tasks.items()}
+    else:
+        with ThreadPoolExecutor(max_workers=min(len(parallel_tasks), 4)) as executor:
+            futures = {key: executor.submit(copy_context().run, produce, key, *tasks[key]) for key in parallel_tasks}
+            # Keep the shared Workbench state on the calling thread. Executor shutdown
+            # joins every submitted producer before a BudgetStop can leave this block.
+            results = {}
+            for key in gpu_tasks:
+                if stop.is_set():
+                    break
+                results[key] = produce(key, *tasks[key])
+            results.update((key, future.result()) for key, future in futures.items())
+
+    for label, row in entries:
+        for kind in ('gpu_visibility', 'depth', 'rgb', 'panel'):
+            key = label, kind
+            if key in results:
+                _, success, result = results[key]
+                if not success:
+                    row['failures'][kind] = result
+                elif kind == 'gpu_visibility':
+                    gpu_visibility[row['candidate_id']] = result
+                else:
+                    row[kind] = result
+        if panels and cohorts['panel'] and 'panel' in row:
+            panel_receipts.append(row['panel'])
     write(out/'batch.json', batch)
     return dict(config, _diagnostic_batch=batch, _gpu_visibility=gpu_visibility, panel_receipts=panel_receipts)
 

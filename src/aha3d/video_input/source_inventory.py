@@ -32,8 +32,11 @@ _PROMPT_SCOPE = {
 _PROMPT_TAIL = '''Explicit user detail requirements take priority. No object/view quantity limit applies.
 Match instances across views only with evidence; explicitly record uncertain identities,
 occlusions and unseen regions. Do not invent objects or infer absence from missing views.
-Use region and representative prepared source_slots to make observations easy to revisit.
-You may inspect source files with your native tools. Empty/uncertain observations are valid.
+Use a short region tag (1-3 words), 1-2 representative prepared source_slots, and a terse observation
+(3-8 words for small props; one short phrase for major furniture) so entries stay compact without omitting items.
+You may inspect source files with your native tools; when checking extra frames or close-up crops,
+tile 4-6 labeled images into one contact sheet per imageView call instead of viewing single crops one by one.
+Empty/uncertain observations are valid.
 This is a revisable starting list, not a frozen exhaustive specification. No mandatory boxes,
 segmentation or geometry fitting. The host provides geometry_agent_mode: separate means this
 preparation conversation hands its observations/shell to a new modeling conversation; shared means
@@ -89,20 +92,24 @@ def persist(state, out):
     write(folder/'inventory.json', value)
 
 
-def prepare(reviewer, state, out, payload, images, model, *, object_coverage=None):
+def prepare(reviewer, state, out, payload, images, model, *, object_coverage=None, effort=None):
     """One initial source-only decision on the existing author; errors are advisory."""
     if 'source_inventory' in state:
         return
     scope = payload.get('object_coverage', 'all') if object_coverage is None else object_coverage
+    transport = getattr(reviewer, 'state', {}).get('transport')
+    effective_effort = effort if effort is not None else ('medium' if transport == 'app-server' else None)
+    extra = dict(effort=effective_effort) if effective_effort is not None else {}
     try:
         answer = ask_payload(reviewer, state['decision_prefix']+'_source_inventory',
             prompt(scope)+'\nSOURCE: '+json.dumps(payload, separators=(',', ':')), SCHEMA,
-            images=images, corrections=0, model=model)
+            images=images, corrections=0, model=model, **extra)
         update(state, dict(upsert=answer['objects'], uncertainties=answer['uncertainties']))
         identity = getattr(reviewer, 'state', {}).get('thread')
         state['source_inventory']['conversation_id'] = identity if isinstance(identity, str) else None
         state['source_inventory']['source_views'] = payload.get('source_views', {})
-        state['source_inventory']['supplied_slots'] = [v['slot'] for v in payload.get('initial_views', [])]
+        state['source_inventory']['supplied_slots'] = sorted(
+            {v['slot'] for v in payload.get('initial_views', [])} | set(payload.get('previously_supplied_slots', [])))
     except (DecisionError, ValueError, KeyError, TypeError) as error:
         state['source_inventory'] = dict(status='unavailable', revision=0, objects={},
             uncertainties=[str(error)], instruction='Continue modeling; use update_inventory to add/correct observations when useful.')

@@ -28,6 +28,31 @@ from aha3d.procedural.materials_blender import inline_footprint_node
 
 _ID_PROPERTIES = {p.identifier for p in bpy.types.ID.bl_rna.properties}
 _STRUCT_SKIP = {'rna_type', 'id_data', 'node', 'links', 'internal_links', 'parent'}
+_SCALAR_TYPES = {str, int, float, bool}
+_ARRAY_SCALAR_TYPES = {'BOOLEAN', 'INT', 'FLOAT'}
+_STRUCT_PROPS = {}
+
+
+def _struct_props(owner):
+    rna = owner.bl_rna
+    rna_id = rna.identifier
+    props = _STRUCT_PROPS.get(rna_id)
+    if props is None:
+        items = []
+        for prop in rna.properties:
+            key = prop.identifier
+            if key in _STRUCT_SKIP or key.startswith('bl_'):
+                continue
+            # Readonly scalar UI/computed state is not a shader parameter.
+            if prop.is_readonly and prop.type not in {'POINTER', 'COLLECTION'}:
+                continue
+            flat_array = (getattr(prop, 'is_array', False)
+                          and prop.type in _ARRAY_SCALAR_TYPES
+                          and sum(d > 0 for d in getattr(prop, 'array_dimensions', ())) == 1)
+            items.append((key, prop.type, flat_array))
+        props = (rna_id, tuple(items))
+        _STRUCT_PROPS[rna_id] = props
+    return props
 
 
 def _array_hash(values):
@@ -35,12 +60,22 @@ def _array_hash(values):
 
 
 class Fingerprints:
-    """Content identity ignores ID renaming, but retains node/socket/UV names."""
-    def __init__(self):
+    """Content identity ignores ID renaming, but retains node/socket/UV names.
+
+    Nested RNA NodeTree pointers (e.g. ShaderNodeGroup.node_tree) are cached once per tree
+    pointer within an immutable snapshot and represented by {'node_tree_sha256': sha256},
+    with the full content-addressed tree stored in self.node_trees.
+    """
+    def __init__(self, *, sort_links=False):
+        self.sort_links = sort_links
         self.images = {}
         self.materials = {}
         self.material_hashes = {}
+        self.material_references = {}
+        self.trees = {}
+        self.node_trees = {}
         self.references = []
+        self._active_refs = self.references
 
     def image(self, image):
         key = image.as_pointer()
@@ -70,7 +105,7 @@ class Fingerprints:
         if isinstance(value, bpy.types.Image):
             return {'image': self.image(value)}
         if isinstance(value, bpy.types.Object):
-            self.references.append(dict(path=path, object=value.name))
+            self._active_refs.append(dict(path=path, object=value.name))
             return {'object': value.name}
         if isinstance(value, bpy.types.NodeTree):
             return self.tree(value, path)
@@ -104,18 +139,39 @@ class Fingerprints:
                 result[key] = self.value(value, path + [key])
         return result
 
+    def _nested_tree(self, tree, path):
+        key = tree.as_pointer()
+        cached = self.trees.get(key)
+        if cached is None:
+            rel_refs = []
+            prev_refs = self._active_refs
+            self._active_refs = rel_refs
+            try:
+                body = self.tree(tree, [], allow_footprint=False)
+            finally:
+                self._active_refs = prev_refs
+            sha256 = state_hash(body)
+            self.node_trees.setdefault(sha256, body)
+            cached = (body, sha256, tuple(rel_refs))
+            self.trees[key] = cached
+        _, sha256, rel_refs = cached
+        for ref in rel_refs:
+            self._active_refs.append(dict(path=path + ref['path'], object=ref['object']))
+        return {'node_tree_sha256': sha256}
+
     def struct(self, owner, path):
-        result = {'rna_type': owner.bl_rna.identifier}
-        for prop in owner.bl_rna.properties:
-            key = prop.identifier
-            if key in _STRUCT_SKIP or key.startswith('bl_'):
-                continue
-            # Readonly scalar UI/computed state is not a shader parameter.
-            if prop.is_readonly and prop.type not in {'POINTER', 'COLLECTION'}:
-                continue
+        rna_id, props = _struct_props(owner)
+        result = {'rna_type': rna_id}
+        for key, prop_type, flat_array in props:
             value = getattr(owner, key)
-            if prop.type == 'COLLECTION':
+            if value is None or type(value) in _SCALAR_TYPES:
+                result[key] = value
+            elif flat_array:
+                result[key] = list(value)
+            elif prop_type == 'COLLECTION':
                 result[key] = [self.value(item, path + [key, i]) for i, item in enumerate(value)]
+            elif prop_type == 'POINTER' and isinstance(value, bpy.types.NodeTree):
+                result[key] = self._nested_tree(value, path + [key])
             else:
                 result[key] = self.value(value, path + [key])
         return result
@@ -135,10 +191,12 @@ class Fingerprints:
             if node == footprint:
                 value['outputs'][0]['default_value'] = 'active render footprint'
             nodes.append(value)
-        return dict(nodes=nodes, links=[dict(from_node=l.from_node.name,
+        links = [dict(from_node=l.from_node.name,
             from_socket=l.from_socket.identifier, to_node=l.to_node.name,
-            to_socket=l.to_socket.identifier, muted=l.is_muted) for l in tree.links],
-            custom=self.custom(tree, path))
+            to_socket=l.to_socket.identifier, muted=l.is_muted) for l in tree.links]
+        if self.sort_links:
+            links.sort(key=lambda item: json.dumps(item, sort_keys=True))
+        return dict(nodes=nodes, links=links, custom=self.custom(tree, path))
 
     def material(self, material):
         if material is None:
@@ -148,9 +206,18 @@ class Fingerprints:
             if material.animation_data:
                 raise ValueError('Animated materials are unsupported: ' + material.name)
             tree = material.node_tree
-            self.materials[key] = dict(properties=scalar_properties(material, _ID_PROPERTIES),
-                custom=self.custom(material, []),
-                graph=self.tree(tree, ['node_tree'], allow_footprint=True) if tree else None)
+            mat_refs = []
+            prev_refs = self._active_refs
+            self._active_refs = mat_refs
+            try:
+                body = dict(properties=scalar_properties(material, _ID_PROPERTIES),
+                    custom=self.custom(material, []),
+                    graph=self.tree(tree, ['node_tree'], allow_footprint=True) if tree else None)
+            finally:
+                self._active_refs = prev_refs
+            self.materials[key] = body
+            self.material_references[key] = tuple(mat_refs)
+            prev_refs.extend(mat_refs)
         return self.materials[key]
 
     def material_sha256(self, material):
@@ -160,6 +227,13 @@ class Fingerprints:
         if key not in self.material_hashes:
             self.material_hashes[key] = state_hash(self.material(material))
         return self.material_hashes[key]
+
+    def material_source(self, material):
+        """Return cached fingerprint, its content sha256, and this material's object references."""
+        fingerprint = self.material(material)
+        key = material.as_pointer()
+        return dict(fingerprint=fingerprint, sha256=self.material_sha256(material),
+            object_references=list(self.material_references[key]))
 
 
 def membership(scene):
@@ -219,8 +293,12 @@ def raw_surface(obj):
             flags[name] = values
         layers.append(dict(name=layer.name, uv=uv, flags=flags,
             active_render=layer.active_render, active_clone=layer.active_clone))
+    polygons = obj.data.polygons
+    indices = np.empty(len(polygons), dtype='<i4')
+    if len(polygons):
+        polygons.foreach_get('material_index', indices)
     result.update(layers=layers, active_uv_index=obj.data.uv_layers.active_index,
-        indices=np.asarray([p.material_index for p in obj.data.polygons], dtype='<i4'))
+        indices=indices)
     return result
 
 
@@ -235,8 +313,9 @@ def curve_geometry_state(data):
             for spline in data.splines])
 
 
-def surface_fingerprint(obj, fingerprints):
-    raw = raw_surface(obj)
+def surface_fingerprint(obj, fingerprints, raw=None):
+    if raw is None:
+        raw = raw_surface(obj)
     result = dict(type=obj.type, active_material_index=raw['active_material_index'],
         data_materials=[fingerprints.material_sha256(m) if m else None for m in obj.data.materials],
         slots=[dict(link=s.link, material_sha256=fingerprints.material_sha256(s.material) if s.material else None)
@@ -246,7 +325,16 @@ def surface_fingerprint(obj, fingerprints):
         loops = np.empty(len(obj.data.loops), dtype='<i4')
         obj.data.vertices.foreach_get('co', vertices)
         obj.data.loops.foreach_get('vertex_index', loops)
-        topology = np.asarray([(p.loop_start, p.loop_total) for p in obj.data.polygons], dtype='<i4')
+        polygons = obj.data.polygons
+        n_polys = len(polygons)
+        if n_polys:
+            starts = np.empty(n_polys, dtype='<i4')
+            totals = np.empty(n_polys, dtype='<i4')
+            polygons.foreach_get('loop_start', starts)
+            polygons.foreach_get('loop_total', totals)
+            topology = np.stack((starts, totals), axis=-1).astype('<i4', copy=False)
+        else:
+            topology = np.empty((0, 2), dtype='<i4')
         result.update(active_uv_index=raw['active_uv_index'],
             raw_geometry_sha256=hashlib.sha256(vertices.tobytes() + loops.tobytes() + topology.tobytes()).hexdigest(),
             uv_layers=[dict(name=x['name'], uv_sha256=_array_hash(x['uv']), loops=len(x['uv']) // 2,
@@ -270,7 +358,7 @@ def _resolve(owner, path):
     return owner
 
 
-def _remap_material(material, source, baseline_objects):
+def _remap_material(material, source, baseline_objects, image_cache=None):
     for ref in source['object_references']:
         target = baseline_objects.get(ref['object'])
         if target is None:
@@ -281,7 +369,7 @@ def _remap_material(material, source, baseline_objects):
     # name string and must follow Blender's collision-renaming during append.
     if material.get('source_texture_image'):
         wanted = source['fingerprint']['custom']['source_texture_image']['image']
-        cache = Fingerprints()
+        cache = Fingerprints() if image_cache is None else image_cache
         found = []
         def visit(tree):
             if tree is None:
@@ -402,6 +490,7 @@ def run(spec, out):
     original_surfaces = expected.copy()
     selected = {}
     material_sources = {}
+    evidence_node_trees = {}
     candidate_proofs = {}
     for key in sorted(set(choices.values()) - {'original'}):
         candidate = candidates[key]
@@ -417,23 +506,23 @@ def run(spec, out):
         saved_materials = {}
         for name in names:
             obj = bpy.data.objects[name]
-            selected[name] = dict(candidate=key, surface=raw_surface(obj))
-            expected[name] = surface_fingerprint(obj, cache)
+            raw = raw_surface(obj)
+            selected[name] = dict(candidate=key, surface=raw)
+            expected[name] = surface_fingerprint(obj, cache, raw=raw)
             for mat in list(obj.data.materials) + [s.material for s in obj.material_slots]:
                 if mat and mat.name not in saved_materials:
-                    specific = Fingerprints()
-                    fingerprint = specific.material(mat)
-                    saved_materials[mat.name] = dict(fingerprint=fingerprint,
-                        object_references=specific.references)
+                    saved_materials[mat.name] = cache.material_source(mat)
+        evidence_node_trees.update(cache.node_trees)
         material_sources[key] = saved_materials
         candidate_proofs[key] = dict(scene=str(Path(candidate['scene']).resolve()),
             sha256=candidate['sha256'], immutable_sha256=state_hash(actual_immutable),
             membership_sha256=state_hash(members), objects=names,
-            materials={name: state_hash(value['fingerprint']) for name, value in saved_materials.items()})
+            materials={name: value['sha256'] for name, value in saved_materials.items()})
     bpy.ops.wm.open_mainfile(filepath=str(source))
     scene = bpy.context.scene
     assert_unchanged(before, immutable_state(scene))
     baseline_objects = {o.name: o for o in bpy.data.objects}
+    baseline_object_set = set(baseline_objects.values())
     # Recipe `reuse_source_images` (a parallel texture apply's merge): an appended image whose content equals an
     # image of the source scene is that image. A lane's material copy references the source's image, which
     # appending would duplicate; the sequential apply's copy shares it.
@@ -443,12 +532,12 @@ def run(spec, out):
     baseline_cache = Fingerprints()
     baseline_materials = {}
     for material in bpy.data.materials:
-        baseline_materials.setdefault(state_hash(baseline_cache.material(material)), material)
+        baseline_materials.setdefault(baseline_cache.material_sha256(material), material)
     for key, sources in material_sources.items():
         materials = {}
         append_names = []
         for name, value in sources.items():
-            existing = baseline_materials.get(state_hash(value['fingerprint']))
+            existing = baseline_materials.get(value['sha256'])
             if existing is not None:
                 materials[name] = existing
             else:
@@ -463,18 +552,22 @@ def run(spec, out):
             remember_loaded(appended)
             if source_images is not None:
                 reused += reuse_images(appended, source_images)
-            fingerprints = Fingerprints()
-            for name, material in zip(append_names, loaded.materials):
+            appended_pairs = list(zip(append_names, loaded.materials))
+            image_cache = Fingerprints()
+            for name, material in appended_pairs:
                 if material is None:
                     raise ValueError('Failed to append material: ' + name)
-                _remap_material(material, sources[name], baseline_objects)
+                _remap_material(material, sources[name], baseline_objects, image_cache=image_cache)
+            # Fingerprint after all remapping finishes so shared groups are cached over an immutable scene.
+            fingerprints = Fingerprints()
+            for name, material in appended_pairs:
                 if fingerprints.material(material) != sources[name]['fingerprint']:
                     raise ValueError('Appended material content mismatch: ' + name)
                 materials[name] = material
         # Append may bring object-pointer dependencies with it. All such shader
         # pointers were remapped before removal; no imported objects survive.
         for obj in list(bpy.data.objects):
-            if obj not in baseline_objects.values():
+            if obj not in baseline_object_set:
                 bpy.data.objects.remove(obj, do_unlink=True)
         for collection in list(bpy.data.collections):
             if collection not in baseline_collections:
@@ -534,7 +627,18 @@ def run(spec, out):
     write(out / 'geometry_camera_reopened.json', geometry_reopened)
     write(out / 'object_surface_expected.json', expected)
     write(out / 'object_surface_reopened.json', reopened_surfaces)
-    write(out / 'material_transfer_sources.json', material_sources)
+    evidence_materials = {}
+    evidence_fingerprints = {}
+    for key, sources in material_sources.items():
+        evidence_materials[key] = {}
+        for name, value in sources.items():
+            fp_sha = value['sha256']
+            evidence_fingerprints.setdefault(fp_sha, value['fingerprint'])
+            evidence_materials[key][name] = dict(fingerprint_sha256=fp_sha,
+                object_references=value['object_references'])
+    write(out / 'material_transfer_sources.json', dict(schema_version=2,
+        materials=evidence_materials, fingerprints=evidence_fingerprints,
+        node_trees=evidence_node_trees), compact=True)
     render(scene, out / 'render.png')
     assert_unchanged(before, immutable_state(scene))
     proofs = {}

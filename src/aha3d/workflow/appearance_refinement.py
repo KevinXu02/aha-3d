@@ -271,10 +271,11 @@ def backend_identity(config, state, name, operation, source, extra=()):
 
 def run_gpu_blender(root, config, command, log, receipt, timeout=3600):
     """Run a Cycles Blender COMMAND on a GPU of the runtime, with the GPU override of gpu_execution.prepare_command
-    (its receipt RECEIPT). With job places (default 3 per GPU) the process takes the GPU lock only while it renders.
+    (its receipt RECEIPT). Default-mode GPUs with multiple job places take the GPU lock while rendering.
+    Other GPU jobs hold it for the full process, including device setup.
     On a CPU-only runtime (runtime.cpu_only) it renders on the CPU as the scene is saved, in a CPU job place."""
     env={'PYTHONPATH':str(Path(root)/'src')}
-    from aha3d.runtime import gpu_choices,gpu_env,gpu_job_place,gpu_render_lock,gpu_slot
+    from aha3d.runtime import cuda_job_slot, gpu_choices, gpu_env, gpu_job_place
     gpus=gpu_choices(config['runtime'])
     if not gpus:
         with gpu_job_place(config.get('gpu_lock'),gpus,0) as gpu:
@@ -282,12 +283,9 @@ def run_gpu_blender(root, config, command, log, receipt, timeout=3600):
     from aha3d.blender.gpu_execution import prepare_command
     command=prepare_command(command,receipt)
     places=int(config.get('gpu_job_places',config['runtime'].get('gpu_job_places',3)))
-    if places>1:
-        # The job takes the GPU lock only while it renders; up to `places` jobs of a GPU prepare meanwhile.
-        with gpu_job_place(config['gpu_lock'],gpus,places) as gpu:
-            return shared.execute_process(command,log,cwd=root,timeout=timeout,
-                env=env|gpu_env(gpu)|{'AHA3D_RENDER_LOCK':gpu_render_lock(config['gpu_lock'],gpu)})
-    with gpu_slot(config['gpu_lock'],gpus) as gpu:
+    with cuda_job_slot(config.get('gpu_lock'), gpus, places,
+                       require_idle=bool(config.get('_cuda_require_idle'))) as (gpu, render_lock):
+        env['AHA3D_RENDER_LOCK'] = render_lock
         return shared.execute_process(command,log,cwd=root,timeout=timeout,env=env|gpu_env(gpu))
 
 

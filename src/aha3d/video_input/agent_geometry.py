@@ -1,10 +1,12 @@
 """Direct first authoring and an agent-selected sequence of atomic room tools."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 import json
 import os
 import uuid
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -12,7 +14,7 @@ import numpy as np
 
 from aha3d.oss_config import DEFAULT_COVERAGE_MODE, DEFAULT_REFINEMENT_ROUNDS
 from aha3d.engine.budget import BudgetStop
-from aha3d.engine.decision import DecisionError, PendingDecision, STRING, array, strict_object
+from aha3d.engine.decision import DecisionError, PendingDecision, STRING, Thread, array, strict_object
 from aha3d.engine.improved import CheckedThread
 from aha3d.io import file_record, lock, read, write, write_frozen
 from aha3d.video_input import agent_inbox, agent_policy, agent_tools, repair_depth, source_inventory, material_geometry_feedback as feedback
@@ -20,7 +22,7 @@ from aha3d.video_input import refinement_workflow as workflow
 from aha3d.video_input import refinement_session as session, refinement_runtime as runtime
 from aha3d.video_input.refinement_diagnostics import AUTO_IMAGE_LIMIT
 from aha3d.video_input import coverage_conversation, coverage_dispatch, coverage_queue, diagnostic_worker, refinement_context
-from aha3d.video_input.fixed_inputs import load_inputs
+from aha3d.video_input.fixed_inputs import diagnostic_scale, load_inputs
 from aha3d.video_input.fixed_selection import overview
 from aha3d.video_input.frames import spread
 
@@ -29,15 +31,19 @@ OPERATION_RULES_VERSION = 'atomic_tools_v24_role_context'
 OPERATIONS = (*agent_tools.OPERATIONS, *workflow.OPERATIONS, *session.OPERATIONS, 'update_inventory', 'update_coverage', 'dispatch_coverage', 'sync_workflow', 'stop_partial')
 
 
+class _RecoveredTerminalFailure(RuntimeError):
+    pass
+
+
 def operation_schema(parallel):
     role_ops = [op for op in OPERATIONS if parallel or op != 'dispatch_coverage']
     return strict_object(dict(operation=dict(type='string', enum=role_ops),
                               arguments_json=STRING, observations=array(STRING), findings=array(STRING)))
 
 
-RULES = '''DIRECT ROOM AUTHOR. Produce one editable static room using the attached original RGB views,
+RULES = '''DIRECT ROOM AUTHOR. Produce one editable static room using the attached RGB views,
 source overview and existing inferred Pi3X/camera information. The initial source-object inventory
-is prepared before modeling; the host supplies its handoff and original photos. Use its stable IDs when appropriate;
+is prepared before modeling; the host supplies its handoff and access to original photos. Use its stable IDs when appropriate;
 correct observations and root mappings whenever new evidence changes your interpretation.
 Inventory omissions/uncertainty are advisory, never permission gates. An unavailable inventory
 does not prevent modeling. Read source_inventory/inventory.json for full observations as needed.
@@ -99,11 +105,14 @@ ctx.scene,K,c2w,size,photo,frames,cameras are available. Use root() to retrieve 
 Scripts may import helpers, read/write files, render and save distinct outputs. Preserve source calibration
 and saved inputs. Use script_path for reusable build(ctx) files; the host snapshots the executed source.
 Operation arguments (encode an object as arguments_json; paths returned by host must be used exactly):
-dispatch_coverage (parallel coverage mode only): {candidate,groups?:integer}. During an
-active episode on the current verified candidate, dispatch the next groups concurrently (default up to 8, at most 8; smaller rooms automatically dispatch fewer groups, or set groups: 1..8).
+dispatch_coverage (parallel coverage mode only): {candidate,groups?:integer}. During an active episode,
+dispatch consecutive groups on the current verified candidate with up to 12 concurrent workers. Omit groups to
+dispatch all remaining consecutive groups in the current phase in a sliding window on the same parent, or set
+groups to a positive integer to limit the batch. Furniture batches merge before clutter.
 Inspect the merged revision, child dispositions, failures and cross-group seams. Open groups remain at the front.
 update_coverage: {candidate,dispositions?:[{id,status:"fixed"|"accepted"|"deferred",issue,reason}],close?:true,
- groups?:[[remaining assigned IDs],...]}. Work through coverage.assigned on the current verified revision.
+ finish?:true,reason?:string,groups?:[[remaining assigned IDs],...]}. Work through coverage.assigned on the current verified revision.
+Only coverage workers may opt into finish=true with close=true. The top-level reason requires finish=true.
 For accepted contacts identify the pair and source basis in issue/reason. The disposition only covers that issue.
 Explicit group closure requires a disposition per assigned ID. Finish reports untouched IDs and outstanding findings.
 Each episode must close at least one coverage group before end_refinement/finish unless the queue is exhausted.
@@ -126,6 +135,8 @@ Unchanged workflow is silent; pending/unreviewed roots never mean visually accep
 Inspect source/render views for missing parts even when a root exists. SAM/X-ray remain on demand.
 create_scene: {script?:Python,script_path?:absolute_path,objects:[{id,semantic_class,name}],slots?:[prepared slot]}.
 For create_scene, edit_scene and adopt_scene, objects_path may replace objects. Supply a JSON list in the current task output directory.
+On edit_scene and adopt_scene, omit objects to inherit parent declarations and drop edit_scope.remove roots automatically.
+Supply add_objects:[{id,semantic_class,name}] for edit_scope.add roots and update_objects:[{id,semantic_class,name}] for renamed or reclassified roots.
 edit_scene: {candidate,instructions,script?:Python,script_path?:absolute_path,objects?}. Choose concrete edit intent AND write the script yourself
 in this same conversation; submit inline source or its reusable file path. There is no separate code-author agent or model switch.
 The code defines build(ctx) applying changes to the saved scene.
@@ -140,7 +151,9 @@ render_views: {candidate,slots:[prepared slots],style?:"clay"|"material",engine?
 Default style=clay is the fixed Workbench geometry diagnostic, using authored base colors or optional gray;
 it does not evaluate shaders/lighting and Workbench AA is fixed. X-ray/depth/placement diagnostics remain Workbench.
 For authored textures and lighting choose style=material, engine=cycles (admitted GPU, default) or eevee (explicitly configured hardware GPU GL).
-Material previews preserve source cameras and authored color settings, and return original photos beside the render.
+Material previews preserve source cameras and authored color settings and include resized reference photos.
+For texture extraction and fine detail, crop native photos from source_views using native intrinsics.
+Show the relevant crop for inspection. Request a full native frame with read_source_view when needed.
 Do not supply diagnostic_mode for a material preview. Material preview receipts inform edits but cannot replace
 the neutral Workbench render receipts required by geometry finish. Both paths preserve the saved source scene.
 build_object_context: {objects:[{id,semantic_class,name,furniture,observation,photo_boxes:[{slot,bbox_xyxy}]}]}
@@ -230,6 +243,22 @@ def validate_action(value):
     return dict(value, arguments=args)
 
 
+def _load_objects_path(request, out, decision_name):
+    if 'objects' in request:
+        raise ValueError('Supply objects or objects_path once')
+    if 'add_objects' in request or 'update_objects' in request:
+        raise ValueError('Supply either objects_path or incremental add_objects/update_objects, not both')
+    snapshot = out / 'decisions' / (decision_name + '_request.json')
+    if snapshot.is_file():
+        return read(snapshot)
+    request = dict(request)
+    declaration_path = (out / request.pop('objects_path')).resolve()
+    declaration_path.relative_to(out.resolve())
+    request['objects'] = read(declaration_path)
+    write(snapshot, request)
+    return request
+
+
 def source_view_index(config, data, out):
     from aha3d.json_query import command as json_command
     view_index = out / 'source_views.json'
@@ -246,11 +275,15 @@ def initial_evidence(config, data, out, reviewer=None):
     slots = spread(data.manifest, int(config.get('agent_initial_views', 4)))
     overview_slots = spread(data.manifest, int(config.get('agent_overview_views', 24)))
     native = getattr(reviewer, 'state', {})
-    bound = {row['path'] for call in native.get('calls', []) for row in call['images']} if isinstance(native, dict) else set()
+    bound = {row['path'] for call in native.get('calls', []) for row in call.get('images', [])}
+    supplied = agent_policy.supplied_images(native)
     sheets = []
     for i in range(0, len(overview_slots), 16):
         path = out / ('overview_%02d.jpg' % i)
-        sheets.append(str(path) if str(path.resolve()) in bound else overview(data, overview_slots[i:i+16], path))
+        if str(path.resolve()) not in supplied:
+            sheets.append(str(path) if str(path.resolve()) in bound else overview(data, overview_slots[i:i+16], path))
+    previous = [s for s, frame in enumerate(data.frames) if str(Path(frame['path']).resolve()) in supplied]
+    new_slots = [s for s in slots if s not in previous]
     reference = dict(path=config.get('reference'), interpretation='Predicted approximate geometry, not GT')
     if config.get('reference'):
         with np.load(config['reference'], allow_pickle=False) as archive:
@@ -264,8 +297,10 @@ def initial_evidence(config, data, out, reviewer=None):
                    source_size_wh=list(data.size), reference=reference,
                    initial_views=[dict(slot=s, source_frame=data.frames[s]['source_frame'],
                                        K=data.K(s).tolist(), c2w=data.pose(s).tolist()) for s in slots],
-                   image_order=['overview'] * len(sheets) + ['native slot %s' % s for s in slots])
-    return payload, [*sheets, *[data.frames[s]['path'] for s in slots]]
+                   image_order=['overview'] * len(sheets) + ['native slot %s' % s for s in new_slots])
+    if previous:
+        payload['previously_supplied_slots'] = previous
+    return payload, [*sheets, *[data.frames[s]['path'] for s in new_slots]]
 
 
 def selection_findings(state, selected):
@@ -368,30 +403,127 @@ def finish(request, state, data):
                 source_fidelity='Model-reviewed on listed source views; formal acceptance pending')
 
 
+SHELL_DECISIONS = ('shell/decisions', 'shell/recovery_01/decisions', 'shell/recovery_02/decisions')
+
+
+def _record_preparation_usage(config, state, out, preparation=None):
+    """Recompute from each conversation once, including interrupted shell attempts."""
+    if state.get('preparation_mode') != 'independent':
+        state['preparation_usage'] = preparation.usage()
+        return
+    model = agent_policy.preparation_model(config)
+
+    def saved(directory, effort='high'):
+        # Opening existing metadata for usage() never starts a server or a turn.
+        return Thread(out / directory, model=model, effort=effort).usage()
+
+    if preparation is not None:
+        main = preparation.usage()
+    elif (out / 'preparation/decisions/thread.json').is_file():
+        main = saved('preparation/decisions', config.get('reasoning_effort', 'high'))
+    else:
+        previous = state.get('preparation_usage', {})
+        main = previous.get('main', previous)
+    shell_effort = config.get('reasoning_effort', 'high')
+    shell = {directory: saved(directory, shell_effort) for directory in SHELL_DECISIONS
+             if (out / directory / 'thread.json').is_file()}
+    state['preparation_usage'] = coverage_conversation.usage(main, shell)
+
+
+def _parallel_preparation(inventory, shell_config, data, out, root):
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        shell = pool.submit(agent_policy.prepare_shell, shell_config, data, out / 'shell', root, thread=None)
+        try:
+            inventory()
+        except BaseException as error:
+            other = shell.exception()
+            if other is not None:
+                # A pending decision requires explicit recovery even if the other side stopped.
+                if isinstance(error, Exception) and not isinstance(error, PendingDecision) and (
+                        isinstance(other, PendingDecision) or
+                        isinstance(other, BudgetStop) and not isinstance(error, BudgetStop)):
+                    raise other from error
+                error.add_note(f'Shell preparation also failed: {type(other).__name__}: {other}')
+            raise
+        return shell.result()
+
+
+def _cleanup(action, *args, **kwargs):
+    """ExitStack callback that keeps a preparation error primary."""
+    def finish(exc_type, error, traceback):
+        try:
+            action(*args, **kwargs)
+        except (Exception, KeyboardInterrupt) as secondary:
+            if error is None:
+                raise
+            error.add_note(f'Preparation cleanup: {type(secondary).__name__}: {secondary}')
+    return finish
+
+
 def prepare_geometry(config, data, state, out, root, modeling_thread):
     """Source inventory and shell preparation; both roles share the G budget."""
     from .reconstruction_scripts import configure_thread
     separate = config['geometry_agent_mode'] == 'separate'
     prep_model = agent_policy.preparation_model(config)
-    preparation = CheckedThread(out / 'preparation/decisions', model=prep_model,
-        effort=config.get('reasoning_effort', 'high'), transport='app-server',
-        budget=config.get('model_budget'), deadline_unix=config.get('geometry_deadline_unix')) if separate else modeling_thread
-    if separate:
-        configure_thread(preparation, config, root)
-    shell = None
-    try:
-        if 'source_inventory' not in state:
-            payload, images = initial_evidence(config, data, out, preparation)
-            payload = dict(payload, geometry_agent_mode=config['geometry_agent_mode'],
-                           object_coverage=agent_policy.object_coverage(config))
-            source_inventory.prepare(preparation, state, out, payload, images, prep_model)
-            write(out / 'agent_state.json', state, compact=True)
-        deadline = config.get('geometry_deadline_unix')
+    need_inventory = 'source_inventory' not in state
+    need_shell = not state['candidates']
+    options = agent_policy.shell_options(config) or {}
+    if ('preparation_mode' not in state and separate and need_inventory and need_shell
+            and options.get('enabled') and not options.get('record') and not options.get('repair_seed')
+            and not any(config.get(key) for key in ('structure_layout_seed', 'structure_seed', 'structure_mask_seed'))
+            and not (out / 'preparation/decisions/thread.json').exists()
+            and not (out / 'shell/binding.json').exists()):
+        # Freeze the absence of inventory hints before either branch can publish.
+        state['preparation_mode'] = 'independent'
+        write(out / 'agent_state.json', state, compact=True)
+    independent = state.get('preparation_mode') == 'independent'
+    deadline = config.get('geometry_deadline_unix')
+
+    def inventory():
+        payload, images = initial_evidence(config, data, out, preparation)
+        payload = dict(payload, geometry_agent_mode=config['geometry_agent_mode'],
+                       object_coverage=agent_policy.object_coverage(config))
+        inv_effort = config.get('source_inventory_reasoning_effort')
+        if inv_effort is None and config.get('reasoning_effort') == 'low':
+            inv_effort = 'low'
+        inv_kwargs = dict(effort=inv_effort) if inv_effort is not None else {}
+        source_inventory.prepare(preparation, state, out, payload, images, prep_model, **inv_kwargs)
+        write(out / 'agent_state.json', state, compact=True)
+
+    with ExitStack() as cleanup:
+        cleanup.push(_cleanup(write, out / 'agent_state.json', state, compact=True))
+        preparation = None if separate else modeling_thread
+        if separate and (need_inventory or not independent):
+            preparation = CheckedThread(out / 'preparation/decisions', model=prep_model,
+                effort=config.get('reasoning_effort', 'high'), transport='app-server',
+                budget=config.get('model_budget'), deadline_unix=deadline)
+            cleanup.push(_cleanup(preparation.close))
+        if separate:
+            cleanup.push(_cleanup(_record_preparation_usage, config, state, out, preparation))
+            if preparation is not None:
+                configure_thread(preparation, config, root)
+
+        shell = None
+        if independent and need_shell:
+            shell_config = dict(config)
+            shell_config.pop('_source_inventory_hints', None)
+            if need_inventory:
+                shell = _parallel_preparation(inventory, shell_config, data, out, root)
+            else:
+                shell = agent_policy.prepare_shell(shell_config, data, out / 'shell', root, thread=None)
+        elif need_inventory:
+            inventory()
         if deadline is not None and time.time() >= deadline:
             raise BudgetStop('Geometry deadline reached after source inventory')
-        hints = source_inventory.shell_hints(state, out)
-        shell_config = dict(config, _source_inventory_hints=hints) if hints else config
-        if not state['candidates']:
+        if need_shell and not independent:
+            bound = out / 'shell/binding.json'
+            if bound.exists():
+                hints = read(bound).get('source_inventory_hints')
+            elif (out / 'shell/shell_record.json').exists():
+                hints = None
+            else:
+                hints = source_inventory.shell_hints(state, out)
+            shell_config = dict(config, _source_inventory_hints=hints) if hints else config
             shell = agent_policy.prepare_shell(shell_config, data, out / 'shell', root, thread=preparation)
         handoff = dict(mode=config['geometry_agent_mode'],
             source_binding=str(out / 'binding.json'),
@@ -401,20 +533,14 @@ def prepare_geometry(config, data, state, out, root, modeling_thread):
         write(out / 'preparation/handoff.json', handoff)
         state['preparation_handoff'] = str(out / 'preparation/handoff.json')
         return shell
-    finally:
-        if separate:
-            state['preparation_usage'] = preparation.usage()
-            preparation.close()
-        write(out / 'agent_state.json', state, compact=True)
 
 
-def initial_modeling_evidence(config, data, state, out, reviewer, *, materialize=True):
+def initial_modeling_evidence(config, data, state, out, reviewer):
     """Only omit source attachments actually supplied to this conversation."""
     if state.get('coverage_assignment'):
         candidate = state['active_candidate']
         source_view_index(config, data, out)
-        return coverage_conversation.startup(state, data, config, out, candidate, read(candidate),
-                                             materialize=materialize)
+        return coverage_conversation.startup(state, data, config, out, candidate, read(candidate))
     payload, images = initial_evidence(config, data, out, reviewer)
     inventory = state.get('source_inventory', {})
     identity = getattr(reviewer, 'state', {}).get('thread')
@@ -426,11 +552,14 @@ def initial_modeling_evidence(config, data, state, out, reviewer, *, materialize
     return payload, images
 
 
-def conversation_effort(directory, config, out):
+def conversation_effort(directory, config):
     effort = config.get('reasoning_effort', 'high')
-    if directory.startswith('coverage_decisions/merge_') and effort in ('high', 'xhigh'):
-        thread_path = out / directory / 'thread.json'
-        return read(thread_path)['effort'] if thread_path.is_file() else 'medium'
+    if directory.startswith('coverage_decisions/merge_'):
+        merge_effort = config.get('merge_reasoning_effort')
+        if merge_effort is not None:
+            return merge_effort
+        if effort in ('high', 'xhigh'):
+            return 'medium'
     return effort
 
 
@@ -458,24 +587,36 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
         if set(runtime_overrides) - {'runtime', 'gpu_lock', 'blender_timeout'}:
             raise ValueError('Geometry resume may override runtime admission only')
         config = dict(config, **runtime_overrides)
-    # Choose a runtime default after freezing the input configuration.
     config = dict(config, _diagnostic_frames=config.get('_diagnostic_frames') or str(out / 'diagnostic_frames'))
     state_path = out / 'agent_state.json'
     execute = executor or agent_tools.run
     with ExitStack() as resources:
         resources.enter_context(lock(out / '.agent.lock'))
+        # Only the coordinator owns the cache. Close diagnostic workers before removing it.
+        cache = config.get('_preview_cache') or os.environ.get('AHA3D_PREVIEW_CACHE')
+        if not cache:
+            tmp = '/tmp' if Path('/tmp').is_dir() and os.access('/tmp', os.W_OK) else None
+            cache = resources.enter_context(tempfile.TemporaryDirectory(prefix='aha3d-preview-', dir=tmp))
+        config['_preview_cache'] = cache
         workers = resources.enter_context(diagnostic_worker.episode_scope(out / 'diagnostic_workers'))
         state = read(state_path) if state_path.exists() else dict(control_policy=session.POLICY,decision_prefix='action_'+uuid.uuid4().hex[:12],candidates=[], delivered_receipts={},
             receipts=[], next_turn=0, findings=[], pending_receipt=None, observation=None, repairs=0)
+        if state.get('coverage_assignment'):
+            config = dict(config, _workbench_parallel_worker=True)
         if state.get('control_policy') != session.POLICY:
             raise ValueError('Use a new output for the autonomous controller; initial_candidate can preserve saved geometry')
         workflow.initialize(state)
         workers.session = session.initialize(state)
-        for directory in dict.fromkeys(('decisions', 'preparation/decisions', state.get('coverage_conversation', 'decisions'))):
+        for directory in dict.fromkeys(('decisions', 'preparation/decisions', *SHELL_DECISIONS,
+                                        state.get('coverage_conversation', 'decisions'))):
             thread_path = out / directory / 'thread.json'
             if thread_path.is_file():
                 for call in read(thread_path).get('calls', []):
                     if call['status'] == 'running':
+                        if state.get('preparation_mode') == 'independent' and directory in (
+                                'preparation/decisions', *SHELL_DECISIONS):
+                            resources.push(_cleanup(write, state_path, state, compact=True))
+                            resources.push(_cleanup(_record_preparation_usage, config, state, out))
                         raise PendingDecision(call['name'], thread_path.parent)
         cached_result=out/'geometry_result.json' if (out/'geometry_result.json').is_file() else out/'geometry_partial.json'
         if material_feedback is None and state.get('material_returns'):
@@ -565,7 +706,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
 
         def open_conversation(directory, supplied=None):
             reviewer = supplied or CheckedThread(out / directory, model=model,
-                effort=conversation_effort(directory, config, out), transport='app-server',
+                effort=conversation_effort(directory, config), transport='app-server',
                 budget=config.get('model_budget'), deadline_unix=deadline)
             configure_thread(reviewer, dict(config, decision_deadline_unix=deadline), root)
             if hasattr(reviewer, 'deadline_unix'):
@@ -699,6 +840,99 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     state['next_turn'] += 1
                     checkpoint()
                     continue
+                # Continue already-authorized host finalization before replay or limits. No model call is needed.
+                if pf := state.get('pending_coverage_finish'):
+                    s = session.initialize(state)
+                    active_ep = s['active_episode']
+                    end_req = dict(candidate=pf['candidate'], reason=pf['reason'])
+                    if (active_ep is None or pf.get('committed') is not False
+                            or pf.get('terminal_outcome') in ('failed', 'stopped')):
+                        reason = pf.get('stop_reason')
+                        if pf.get('terminal_outcome') == 'failed':
+                            raise _RecoveredTerminalFailure(
+                                reason if isinstance(reason, str) else 'Post-closure coverage finish failed')
+                        if pf.get('terminal_outcome') == 'stopped':
+                            result = partial(reason if isinstance(reason, str) else 'Coverage finish stopped')
+                            if pf.get('resource_stop'):
+                                result['resource_stop'] = pf['resource_stop']
+                            break
+                        try:
+                            ep_idx = pf.get('episode')
+                            ep = s['episodes'][ep_idx] if type(ep_idx) is int and 0 <= ep_idx < len(s['episodes']) else None
+                            if (ep is None or ep.get('status') != 'selected' or ep.get('selected') != pf.get('candidate')
+                                    or pf.get('committed') is not True or pf.get('receipt_status') != 'selected'):
+                                raise _RecoveredTerminalFailure('Invalid or uncommitted coverage finish state during recovery')
+                            rpath = pf.get('receipt')
+                            if not (isinstance(rpath, str) and rpath in state['receipts'] and state['receipt_files'].get(rpath)):
+                                invalid = 'Committed coverage finish receipt missing or invalid during recovery'
+                                try:
+                                    rec = read(rpath) if isinstance(rpath, str) and Path(rpath).is_file() else None
+                                except (OSError, ValueError) as error:
+                                    raise _RecoveredTerminalFailure(invalid) from error
+                                if (not isinstance(rec, dict) or not isinstance(rec.get('result'), dict)
+                                        or rec['result'].get('status') != 'selected'):
+                                    raise _RecoveredTerminalFailure(invalid)
+                                runtime.register_receipt(state, rpath, rec, data)
+                                runtime.remember(state, rec, rpath)
+                            state['next_turn'] = max(state['next_turn'], pf['turn'] + 1)
+                            result = dict(agent_tools.candidate(pf['candidate'], data), candidate=pf['candidate'],
+                                          status='partial_G', accepted=False, review_complete=False,
+                                          coverage_group_closed=True)
+                        except _RecoveredTerminalFailure as error:
+                            pf.update(terminal_outcome='failed', stop_reason=str(error))
+                            raise
+                        except Exception as error:
+                            pf.update(terminal_outcome='failed', stop_reason=f'{type(error).__name__}: {error}')
+                            raise
+                        break
+                    if agent_inbox.pending(out, agent_inbox.messages(out)):
+                        del state['pending_coverage_finish']
+                        state['next_turn'] = max(state['next_turn'], pf['turn'] + 1)
+                        checkpoint()
+                        continue
+                    end_folder = out / 'operations' / ('%03d_end_refinement' % pf['turn'])
+                    try:
+                        end_folder = fresh_output(end_folder)
+                        workflow.validate(state, 'end_refinement', end_req, data)
+                        record = agent_tools.candidate(pf['candidate'], data)
+                        check_refinement_coverage(config, state, pf['candidate'], record, finishing=False)
+                        if workers.pending_baseline is not None:
+                            workers.prepare_baseline(None)
+                        exec_cfg = dict(config, _agent_shell=record['shell_layout']) if record.get('shell_layout') else config
+                        receipt = runtime.run('end_refinement', exec_cfg, data, state, end_req, end_folder, root,
+                                              checkpoint=checkpoint)
+                        path = str(end_folder / 'receipt.json')
+                        runtime.register_receipt(state, path, receipt, data)
+                        runtime.remember(state, receipt, path)
+                        if session.initialize(state)['active_episode'] is None:
+                            status = receipt['result'].get('status')
+                            result = dict(agent_tools.candidate(pf['candidate'], data), candidate=pf['candidate'],
+                                          status='partial_G', accepted=False, review_complete=False,
+                                          coverage_group_closed=status == 'selected')
+                            pf.update(committed=True, receipt=path, receipt_status=status)
+                            state['next_turn'] = max(state['next_turn'], pf['turn'] + 1)
+                            break
+                    except PendingDecision:
+                        raise
+                    except (BudgetStop, DecisionError) as error:
+                        pf.update(terminal_outcome='stopped', stop_reason=str(error),
+                                  resource_stop='model_budget' if isinstance(error, BudgetStop) else None)
+                        raise
+                    except Exception as error:
+                        if session.initialize(state)['active_episode'] is None:
+                            pf.update(terminal_outcome='failed', stop_reason=f'{type(error).__name__}: {error}')
+                            raise
+                        if isinstance(error, (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError)):
+                            operation_failed('end_refinement', end_req, end_folder, None, error)
+                            del state['pending_coverage_finish']
+                            state['next_turn'] = max(state['next_turn'], pf['turn'] + 1)
+                            checkpoint()
+                            continue
+                        raise
+                    del state['pending_coverage_finish']
+                    state['next_turn'] = max(state['next_turn'], pf['turn'] + 1)
+                    checkpoint()
+                    continue
                 number = state['next_turn']
                 turn_name = '%s_%05d' % (state['decision_prefix'],number)
                 if material_return:
@@ -733,8 +967,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     break
                 receipt_images = []
                 if number == 0:
-                    payload, attached = initial_modeling_evidence(config, data, state, out, reviewer,
-                                                                  materialize=False)
+                    payload, attached = initial_modeling_evidence(config, data, state, out, reviewer)
                     label = 'ASSIGNED COVERAGE STARTUP' if state.get('coverage_assignment') else 'INITIAL SOURCE'
                     prompt = RULES + '\n' + label + ': ' + json.dumps(payload, separators=(',', ':'))
                 else:
@@ -790,81 +1023,69 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                         session.initialize(state)['active_episode'] is None):
                     allowed.remove('dispatch_coverage')
                 if assignment := state.get('coverage_assignment'):
-                    prompt += ('\nCoverage worker: edit only nonstructural assigned roots. Disposition every '
-                               'assigned ID. Close with update_coverage to select the current candidate, then '
-                               'end_refinement or finish. Use select_candidate only to switch revisions or roll back. '
+                    prompt += ('\nCoverage worker: edit only nonstructural assigned roots. '
+                               f'{coverage_conversation.WORKER_FINISH} '
+                               'Use select_candidate only to switch revisions or roll back. '
                                'Put inventory corrections in the returned disposition reason for host reconciliation. '
                                'Local update_inventory changes stay in this worker. '
-                               'Use stop_partial with a reason for incomplete work. Assigned IDs: ' + json.dumps(assignment))
+                               'Assigned IDs: ' + json.dumps(assignment))
                 prompt += '\nAllowed operations now: ' + ', '.join(allowed)
                 updates = agent_inbox.messages(out)
                 unseen = agent_inbox.pending(out, updates)
                 decision_name = interrupted['name'] if interrupted else turn_name
                 if unseen and not interrupted:
                     decision_name += '_update_' + unseen[-1]['id']
+                # A legacy cached answer did not receive a newly prepared packet.
                 cached = next((c for c in calls if c['name'] == decision_name and c['status'] == 'validated'), None)
-                # An authorized retry sends the saved prompt and attachment list. Updates
-                # queued since that attempt must still reach a fresh decision before execution.
-                if replay := interrupted or cached:
-                    attached = [row['path'] for row in replay['images']]
-                elif number == 0 and assignment and not material_remaining and payload['image_order']:
-                    attached = coverage_conversation.source_previews(data, config['_diagnostic_frames'], payload['image_order'])
+                replay = interrupted or cached
                 findings = workflow.quality_findings(state, current)
                 summary = workflow.summary(config, data, state, findings)
-                source_by_attachment = {}
-                delivered_sources = []
-                if state.get('coverage_assignment'):
+                sources = []
+                if assignment:
                     summary, findings = coverage_conversation.child_context(
                         state, out, selected_record, summary, findings)
+                    preview_size, _ = diagnostic_scale(data.size)
+                    if number == 0:
+                        sources = [] if material_remaining else attached
+                        if preview_size != tuple(data.size):
+                            prompt += (f'\nCoverage RGB attachments are {preview_size} previews. '
+                                       f'Use source_views for {data.size} originals, detail crops and native camera intrinsics.')
+                    else:
+                        _, slots = coverage_conversation.assignment_source_slots(state, data, selected_record)
+                        sources = coverage_conversation.assignment_photos(data, config, slots)
                 elif parallel:
                     findings = workflow.finding_summary(findings)
                     summary['full_state'] = str(state_path)
                 elif group_conversation and current:
                     q = state['coverage_queues'][current]
-                    summary, findings, representative_slots = coverage_conversation.context(
+                    summary, findings, sources = coverage_conversation.context(
                         state, data, config, out, q, selected_record, summary, findings)
-                    sources = {slot: str(Path(data.frames[slot]['path']).resolve()) for slot in representative_slots}
-                    source_by_attachment = {native: (slot, native) for slot, native in reversed(sources.items())}
-                    if attached:
-                        source_by_attachment.update(coverage_conversation.preview_sources(
-                            data, config['_diagnostic_frames'], sources))
+                if sources:
+                    resolution = 'diagnostic' if assignment and preview_size != tuple(data.size) else 'native'
                     delivery = state.get('coverage_source_delivery', {}).get(directory, {})
-                    if delivery.get('conversation') == conversation:
-                        delivered_sources = [str(Path(p).resolve()) for p in delivery.get('images', [])]
-                    if not replay:
-                        already_shown = set(delivered_sources)
-                        for path in attached:
-                            existing = str(Path(path).resolve())
-                            source = source_by_attachment.get(existing)
-                            already_shown.add(source[1] if source else existing)
-                        selected_slots = []
-                        for slot, native in sources.items():
-                            if native not in already_shown:
-                                selected_slots.append(slot)
-                                already_shown.add(native)
-                        selected_slots = selected_slots[:max(0, AUTO_IMAGE_LIMIT - len(attached))]
-                        if selected_slots:
-                            previews = coverage_conversation.source_previews(
-                                data, config['_diagnostic_frames'], selected_slots)
-                            previews = [str(Path(path).resolve()) for path in previews]
-                            attached = attached + previews
-                            source_by_attachment.update((path, (slot, sources[slot]))
-                                                        for slot, path in zip(selected_slots, previews))
-                        entries = []
-                        for path in attached:
-                            attachment = str(Path(path).resolve())
-                            if (source := source_by_attachment.get(attachment)) is not None:
-                                slot, native = source
-                                entries.append(dict(slot=slot, attachment=attachment, native_path=native))
-                        if entries:
-                            prompt += ('\nCoverage source attachments in order (720p previews, short edge at most 720 pixels). '
-                                       'For tools that require native pixels or camera intrinsics, use native_path, source_paths, '
-                                       'or source_views.\n' + json.dumps(entries))
+                    delivered = (delivery.get('images', []) if delivery.get('conversation') == conversation
+                                 and delivery.get('resolution') == resolution else [])
+                    if not replay and (number > 0 or not assignment):
+                        seen_sources = {str(Path(path).resolve()) for path in (*delivered, *attached)}
+                        source_images = []
+                        for path in sources:
+                            resolved = str(Path(path).resolve())
+                            if resolved not in seen_sources:
+                                seen_sources.add(resolved)
+                                source_images.append(path)
+                        source_images = source_images[:max(0, AUTO_IMAGE_LIMIT - len(attached))]
+                        if source_images:
+                            attached = attached + source_images
+                            prompt += '\nCoverage source attachments (in order): ' + json.dumps(source_images)
                 context_text, context_checkpoint = ('', None) if cached else refinement_context.prepare(
                     state, out, decision_name, summary, findings, conversation=conversation,
                     reset=context_resync_required, python=config.get('runtime',{}).get('python'))
                 prompt += context_text
                 prompt += agent_inbox.prompt(updates)
+                # An authorized retry sends the saved prompt and attachment list. Updates
+                # queued since that attempt must still reach a fresh decision before execution.
+                if replay:
+                    attached = [row['path'] for row in replay['images']]
                 if interrupted:
                     prompt = (Path(interrupted['directory'])/'prompt_base_01.md').read_bytes().decode()
                     unseen = [r for r in unseen if f"[{r['id']}] {r['text']}" in prompt]
@@ -894,14 +1115,14 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                 delivered_conversation = getattr(reviewer, 'thread_id', conversation)
                 if not isinstance(delivered_conversation, str):
                     delivered_conversation = conversation
-                shown_paths = dict.fromkeys(str(Path(p).resolve()) for p in attached)
+                shown_paths = {str(Path(p).resolve()) for p in attached}
                 if material_remaining:
                     shown = [p for p in material_remaining if str(Path(p).resolve()) in shown_paths]
                     if shown:
                         pages = material_return.setdefault('deliveries', {}).setdefault(delivered_conversation, {})
                         pages[decision_name] = shown
                         material_remaining = [p for p in material_remaining if p not in shown]
-                source_images = [source_by_attachment[p][1] for p in shown_paths if p in source_by_attachment]
+                source_images = [p for p in sources if str(Path(p).resolve()) in shown_paths]
                 refinement_context.delivered(state, context_checkpoint, conversation=conversation)
                 if context_checkpoint is not None:
                     state['workflow_context_delivered']['conversation'] = delivered_conversation
@@ -910,10 +1131,10 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     checkpoint()
                 if source_images:
                     if delivered_conversation != conversation:
-                        delivered_sources = []
+                        delivered = []
                     state.setdefault('coverage_source_delivery', {})[directory] = dict(
-                        conversation=delivered_conversation, images=list(dict.fromkeys([*delivered_sources, *source_images])),
-                        decision=decision_name)
+                        conversation=delivered_conversation, resolution=resolution,
+                        images=list(dict.fromkeys([*delivered, *source_images])), decision=decision_name)
                 source_inventory.delivered(state, inventory_snapshot)
                 agent_inbox.delivered(out, unseen, decision_name)
                 # A message arriving during a long model turn must precede its next
@@ -941,17 +1162,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     if operation not in allowed:
                         raise ValueError('Operation disabled by the shell/refinement policy; render, review or stop_partial')
                     if operation in ('create_scene', 'edit_scene', 'adopt_scene') and 'objects_path' in request:
-                        if 'objects' in request:
-                            raise ValueError('Supply objects or objects_path once')
-                        snapshot = out/'decisions'/(decision_name + '_request.json')
-                        if snapshot.is_file():
-                            request = read(snapshot)
-                        else:
-                            request = dict(request)
-                            declaration_path = (out / request.pop('objects_path')).resolve()
-                            declaration_path.relative_to(out.resolve())
-                            request['objects'] = read(declaration_path)
-                            write(snapshot, request)
+                        request = _load_objects_path(request, out, decision_name)
                     from . import diagnostic_choice
                     choice = diagnostic_choice.validate(request.get('diagnostic_decision'), slot_count=len(data.frames))
                     baseline = diagnostic_choice.validate(request.get('baseline_diagnostics'), slot_count=len(data.frames))
@@ -992,6 +1203,19 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                         operation = 'adopt_scene'
                         folder = fresh_output(folder/'merge')
                     if operation == 'update_coverage':
+                        if 'finish' in request:
+                            if type(request['finish']) is not bool:
+                                raise ValueError('finish must be a boolean')
+                            if request['finish'] is True:
+                                if not state.get('coverage_assignment'):
+                                    raise ValueError('update_coverage finish=true is only allowed for coverage workers')
+                                if request.get('close') is not True:
+                                    raise ValueError('update_coverage finish=true requires close=true')
+                        if 'reason' in request:
+                            if request.get('finish') is not True:
+                                raise ValueError('update_coverage reason requires finish=true')
+                            if not isinstance(request['reason'], str) or not request['reason'].strip():
+                                raise ValueError('update_coverage reason must be a nonempty string')
                         if state.get('coverage_assignment') and 'groups' in request:
                             raise ValueError('Keep the one assigned worker group together')
                         candidate = request['candidate']
@@ -1000,7 +1224,20 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                         session.require_valid(state, candidate)
                         q = state['coverage_queues'][candidate]
                         cursor = q['cursor']
-                        state['observation'] = coverage_queue.update(state, q, request, parallel=parallel)
+                        queue_request = {k: v for k, v in request.items() if k not in ('finish', 'reason')}
+                        obs = coverage_queue.update(state, q, queue_request, parallel=parallel)
+                        state['observation'] = obs
+                        if (request.get('finish') is True and obs.get('status') == 'coverage_updated'
+                                and q['cursor'] == 1 and not coverage_queue.current(q)
+                                and all(q['dispositions'].get(i) for i in state['coverage_assignment'])):
+                            ep_index = session.initialize(state)['active_episode']
+                            state['pending_receipt'] = None
+                            state['pending_coverage_finish'] = dict(
+                                turn=number, candidate=candidate,
+                                reason=request['reason'].strip() if 'reason' in request else 'Assigned coverage group closed',
+                                episode=ep_index, committed=False)
+                            checkpoint()
+                            continue
                         if q['cursor'] != cursor and not parallel and not state.get('coverage_assignment') and material_feedback is None:
                             if coverage_queue.current(q):
                                 coverage_conversation.rotate(state, reviewer, number, 'group')
@@ -1151,7 +1388,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
             with recovery_step('Prepare exception partial'):
                 state = deepcopy(state)
                 selected = session.selected(state)
-                reason = f'{type(error).__name__}: {error}'
+                reason = str(error) if isinstance(error, _RecoveredTerminalFailure) else f'{type(error).__name__}: {error}'
                 result = dict(status='partial_G' if selected else 'no_candidate', candidate=selected,
                               accepted=False, review_complete=False, stop_reason=reason)
                 if selected:
@@ -1166,8 +1403,10 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     result['pending_user_instructions'] = [r['id'] for r in pending_instructions]
                     if result['pending_user_instructions']:
                         result.update(status='partial_G' if result.get('candidate') else 'no_candidate',
-                                      review_complete=False, accepted=False,
-                                      stop_reason='Stage stopped with undelivered user instructions')
+                                      review_complete=False, accepted=False)
+                        outcome = state.get('pending_coverage_finish', {}).get('terminal_outcome')
+                        if failure is None and outcome not in ('failed', 'stopped'):
+                            result['stop_reason'] = 'Stage stopped with undelivered user instructions'
             if result is not None:
                 candidate = result.get('candidate')
                 with recovery_step('Record selection'):

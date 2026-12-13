@@ -4,9 +4,12 @@ Independent producers persist partial results. Missing depth/X-ray is a diagnost
 never an edit gate. RGB metrics use plain renders, never the overlays.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from contextvars import copy_context
 from math import floor, ceil
 from pathlib import Path
+import threading
 import numpy as np
 from aha3d.io import read, write, file_record
 from aha3d.engine.budget import BudgetStop
@@ -139,52 +142,65 @@ def _produce(config, data, candidate, targets, out, root, *, before, slots, conc
     shared_config = diagnostic_batch.prepare(config, data, candidate, before, union_slots,
         out/'shared', root, panels=bool(xray_rows), xray_targets=xray_targets,
         per_target_slots={r['id']:r['slots'] for r in xray_rows},producer_slots=producer_slots) if union_slots else config
-    for index, row in enumerate(rows):
-        identity, members, chosen, frozen = row['id'], row['object_ids'], row['slots'], row.pop('frozen_rois')
-        frozen_present = row.pop('frozen_present')
-        work = out/str(index)
-        modes = row['requested_modalities']
-        if not chosen:
-            row['producers'].update(xray=dict(status='unavailable', reason='No selected visible source views'),
-                signed_depth=[],rgb=dict(after=dict(status='unavailable',reason='No selected visible source views')))
-            if 'xray' not in modes: row['producers']['xray'] = dict(status='not_requested')
-            if 'rgb' not in modes: row['producers']['rgb'] = dict(after=dict(status='not_requested'))
-            row.update(metrics={},metric_rois=[])
-            write(work/'result.json',row);row['details']=str(work/'result.json')
-            continue
+
+    def _can_parallel_tail():
+        if len(rows) <= 1 or not union_slots:
+            return False
+        batch = shared_config.get('_diagnostic_batch')
+        if not batch or batch.get('unavailable_candidates'):
+            return False
+        records = batch.get('records', [])
+        expected_records = 2 if before else 1
+        if len(records) != expected_records:
+            return False
+        need_depth = any('signed_depth' in r['requested_modalities'] and r['slots'] for r in rows)
+        need_rgb = any('rgb' in r['requested_modalities'] and r['slots'] for r in rows)
+        for rec in records:
+            failures = rec.get('failures', {})
+            if need_depth and ('depth' not in rec or 'depth' in failures):
+                return False
+            if need_rgb and ('rgb' not in rec or 'rgb' in failures):
+                return False
+        return True
+
+    def _finish_row(row, work, members, chosen, frozen, frozen_present, modes, raw_packet, xray_error, stop_event, tail_config, strict_batch):
+        if stop_event is not None and stop_event.is_set():
+            return
+        identity = row['id']
         packet = None
-        if set(members)<=known and 'xray' in modes:
-            try:
-                union=dict(targets=[dict(id=identity,root_ids=members)]) if len(members)>1 else {}
-                if 'rgb' not in modes: union['include_rgb_errors'] = False
-                packet = panels.objects(shared_config, data, candidate, members, chosen, work/'cards', root,
-                                        before=before, contexts=['neighbor'],**union)
-                packet = refinement_feedback.prepare(dict(packet, signed_depth=[], image_errors={}), data,
-                    dict(candidate=candidate, object_ids=members, view_mode=view_mode,
-                        **(dict(diagnostic_group_id=identity) if len(members)>1 else {})), work/'display')
-                if view_mode=='zoom' and context_scale!=1.5:
-                    from .evidence_display import zoom
-                    replacements=[]
-                    for recipe in packet.get('zoom_recipes',[]):
-                        replacements+=zoom(recipe,context_scale,work/('zoom_'+str(recipe['slot'])))
-                    replaced = {v['id'] for v in replacements}
-                    packet['evidence_catalog'] = replacements + [v for v in packet['evidence_catalog'] if v['id'] not in replaced]
-                    packet['images']=[r['path'] for r in replacements if r['kind']=='comparison']
-                available_slots = {v['slot'] for v in packet['evidence_catalog'] if v['kind']=='comparison'}
-                status = ('unavailable' if not available_slots or packet.get('status') in ('unavailable','metadata_only') else 'partial'
-                    if set(chosen)-available_slots or packet.get('status')=='partial' else 'available')
-                if status == 'unavailable': available_slots = set()
-                row['producers']['xray'] = dict(status=status, catalog=packet['evidence_catalog'],
-                    available_slots=sorted(available_slots), unavailable_slots=sorted(set(chosen)-available_slots),
-                    reason=packet.get('unavailable') or ('No usable object X-ray cards' if not available_slots else None))
-                # Default visual evidence is actually attached, not hidden behind a path.
-                if status != 'unavailable':
-                    row['images'] += packet.get('images', [])[:1]
-                row['evidence_catalog'] = packet['evidence_catalog']
-                row['zoom_recipes']=packet.get('zoom_recipes',[])
-            except Exception as error:
-                if isinstance(error,BudgetStop):raise
-                row['producers']['xray'] = dict(status='unavailable', reason=str(error))
+        if set(members) <= known and 'xray' in modes:
+            if xray_error is not None:
+                row['producers']['xray'] = dict(status='unavailable', reason=str(xray_error))
+            else:
+                try:
+                    packet = refinement_feedback.prepare(dict(raw_packet, signed_depth=[], image_errors={}), data,
+                        dict(candidate=candidate, object_ids=members, view_mode=view_mode,
+                            **(dict(diagnostic_group_id=identity) if len(members)>1 else {})), work/'display')
+                    if view_mode=='zoom' and context_scale!=1.5:
+                        from .evidence_display import zoom
+                        replacements=[]
+                        for recipe in packet.get('zoom_recipes',[]):
+                            replacements+=zoom(recipe,context_scale,work/('zoom_'+str(recipe['slot'])))
+                        replaced = {v['id'] for v in replacements}
+                        packet['evidence_catalog'] = replacements + [v for v in packet['evidence_catalog'] if v['id'] not in replaced]
+                        packet['images']=[r['path'] for r in replacements if r['kind']=='comparison']
+                    available_slots = {v['slot'] for v in packet['evidence_catalog'] if v['kind']=='comparison'}
+                    status = ('unavailable' if not available_slots or packet.get('status') in ('unavailable','metadata_only') else 'partial'
+                        if set(chosen)-available_slots or packet.get('status')=='partial' else 'available')
+                    if status == 'unavailable': available_slots = set()
+                    row['producers']['xray'] = dict(status=status, catalog=packet['evidence_catalog'],
+                        available_slots=sorted(available_slots), unavailable_slots=sorted(set(chosen)-available_slots),
+                        reason=packet.get('unavailable') or ('No usable object X-ray cards' if not available_slots else None))
+                    # Default visual evidence is actually attached, not hidden behind a path.
+                    if status != 'unavailable':
+                        row['images'] += packet.get('images', [])[:1]
+                    row['evidence_catalog'] = packet['evidence_catalog']
+                    row['zoom_recipes']=packet.get('zoom_recipes',[])
+                except Exception as error:
+                    if isinstance(error,BudgetStop):
+                        if stop_event is not None: stop_event.set()
+                        raise
+                    row['producers']['xray'] = dict(status='unavailable', reason=str(error))
         else:
             row['producers']['xray'] = dict(status='not_applicable', reason='Missing root') if 'xray' in modes else dict(status='not_requested')
         boxes = {r['slot']:r['bbox_xyxy'] for r in (packet or {}).get('pages', [])
@@ -212,27 +228,45 @@ def _produce(config, data, candidate, targets, out, root, *, before, slots, conc
         row.update(slots=chosen, metric_rois=rois, source_metric_rois=source_rois, metric_roi_scopes=regions,
                    roi_kind='frozen_baseline' if len(frozen_by_slot)==len(chosen) else
                             'mixed_frozen_and_selected' if frozen_present else 'object_or_group_or_full_frame')
+        def _has_batch_entry(path, slot_list, kind):
+            rec = agent_tools._legacy(agent_tools.candidate(path, data))
+            entry = diagnostic_batch._entry(tail_config, data, rec, slot_list)
+            return entry is not None and kind in entry
         depths=[]
         for roi in rois if 'signed_depth' in modes else []:
+            if stop_event is not None and stop_event.is_set():
+                return
             try:
+                if strict_batch:
+                    sides = [candidate] + ([before] if before else [])
+                    if not all(_has_batch_entry(p, [roi['slot']], 'depth') for p in sides):
+                        raise ValueError('Shared depth batch entry missing for parallel tail')
                 args=dict(candidate=candidate, slots=[roi['slot']], roi_xyxy=roi['bbox_xyxy'], ranked=False)
                 if before: args['before']=before
-                receipt=agent_tools.run('compare_depth', shared_config, data, args, work/('depth_%s'%roi['slot']), root)
+                receipt=agent_tools.run('compare_depth', tail_config, data, args, work/('depth_%s'%roi['slot']), root)
                 depths.append(dict(status='unavailable' if receipt['result'].get('status')=='unavailable' else 'available',
                                    receipt=str(work/('depth_%s'%roi['slot'])/'receipt.json'), result=receipt['result']))
                 for item in receipt['result'].get('roi_images',[]):
                     path=item['path'] if isinstance(item,dict) else item
                     row.setdefault('evidence_catalog',[]).append(dict(id='depth:'+str(roi['slot']),kind='depth',view_mode='zoom',slot=roi['slot'],path=path))
             except Exception as error:
-                if isinstance(error,BudgetStop):raise
+                if isinstance(error,BudgetStop):
+                    if stop_event is not None: stop_event.set()
+                    raise
                 depths.append(dict(status='unavailable', slot=roi['slot'], reason=str(error)))
         row['producers']['signed_depth']=depths
         rgb = {}
         rgb_sides = [('after',candidate), *([('before',before)] if before else [])] if 'rgb' in modes else []
         for label, path in rgb_sides:
+            if stop_event is not None and stop_event.is_set():
+                return
             try:
-                rgb[label]=image_errors.render(shared_config,data,agent_tools._legacy(agent_tools.candidate(path,data)),chosen,work/('rgb_'+label),rois)
-            except BudgetStop:raise
+                if strict_batch and not _has_batch_entry(path, chosen, 'rgb'):
+                    raise ValueError('Shared RGB batch entry missing for parallel tail')
+                rgb[label]=image_errors.render(tail_config,data,agent_tools._legacy(agent_tools.candidate(path,data)),chosen,work/('rgb_'+label),rois)
+            except BudgetStop:
+                if stop_event is not None: stop_event.set()
+                raise
             except Exception as error: rgb[label]=dict(status='unavailable',reason=str(error))
         if before and rgb_sides and all(rgb[k].get('status') != 'unavailable' for k in ('before','after')):
             try: rgb['delta']=image_errors.difference(rgb['before'],rgb['after'])
@@ -273,9 +307,68 @@ def _produce(config, data, candidate, targets, out, root, *, before, slots, conc
             if 'xray' in modes:
                 row['images'] += [v['path'] for v in row.get('evidence_catalog',[]) if v['kind']=='comparison' and v['view_mode']==view_mode]
             row['images'] = list(dict.fromkeys(row['images']))
-        images += row['images']
         write(work/'result.json',row)
         row['details']=str(work/'result.json')
+
+    parallel_tail = _can_parallel_tail()
+    stop_event = threading.Event() if parallel_tail else None
+    tail_config = dict(shared_config, _diagnostic_worker=None) if parallel_tail else shared_config
+    futures = []
+    caller_error = None
+    pool_ctx = ThreadPoolExecutor(max_workers=min(len(rows), 4)) if parallel_tail else nullcontext()
+    with pool_ctx as executor:
+        try:
+            for index, row in enumerate(rows):
+                if stop_event is not None and stop_event.is_set():
+                    break
+                identity, members, chosen, frozen = row['id'], row['object_ids'], row['slots'], row.pop('frozen_rois')
+                frozen_present = row.pop('frozen_present')
+                work = out/str(index)
+                modes = row['requested_modalities']
+                if not chosen:
+                    row['producers'].update(xray=dict(status='unavailable', reason='No selected visible source views'),
+                        signed_depth=[],rgb=dict(after=dict(status='unavailable',reason='No selected visible source views')))
+                    if 'xray' not in modes: row['producers']['xray'] = dict(status='not_requested')
+                    if 'rgb' not in modes: row['producers']['rgb'] = dict(after=dict(status='not_requested'))
+                    row.update(metrics={},metric_rois=[])
+                    write(work/'result.json',row);row['details']=str(work/'result.json')
+                    continue
+                # Keep panels.objects() (and any GPU worker RPCs) on the caller thread so worker
+                # borrowing and retirement stay single-threaded, then overlap CPU post-processing.
+                raw_packet = None
+                xray_error = None
+                if set(members) <= known and 'xray' in modes:
+                    try:
+                        union = dict(targets=[dict(id=identity,root_ids=members)]) if len(members)>1 else {}
+                        if 'rgb' not in modes: union['include_rgb_errors'] = False
+                        raw_packet = panels.objects(shared_config, data, candidate, members, chosen, work/'cards', root,
+                                                    before=before, contexts=['neighbor'],**union)
+                    except BudgetStop:
+                        if stop_event is not None: stop_event.set()
+                        raise
+                    except Exception as error:
+                        xray_error = error
+                if executor is not None:
+                    futures.append(executor.submit(copy_context().run, _finish_row, row, work, members, chosen,
+                                                   frozen, frozen_present, modes, raw_packet, xray_error,
+                                                   stop_event, tail_config, True))
+                else:
+                    _finish_row(row, work, members, chosen, frozen, frozen_present, modes, raw_packet, xray_error,
+                                None, tail_config, False)
+        except Exception as error:
+            caller_error = error
+            if isinstance(error, BudgetStop) and stop_event is not None:
+                stop_event.set()
+        errors = [caller_error] if caller_error is not None else []
+        for future in futures:
+            try:
+                future.result()
+            except Exception as error:
+                errors.append(error)
+        if errors:
+            budget_error = next((e for e in errors if isinstance(e, BudgetStop)), None)
+            raise (budget_error if budget_error is not None else errors[0])
+    images = [path for row in rows for path in row['images']]
     result=dict(candidate=candidate,before=before,concern=concern,objects=rows,images=list(dict.fromkeys(images)) if modalities is not None or per_object else images[:4],
                 batch=str(out/'shared/batch.json') if union_slots else None,
                 interpretation='Workbench RGB and predicted depth diagnostics; not official-light scores or acceptance')

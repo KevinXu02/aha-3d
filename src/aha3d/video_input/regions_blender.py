@@ -23,6 +23,7 @@ import bpy
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from aha3d.appearance.appearance_blender import render  # noqa: E402
 from aha3d.io import write  # noqa: E402
+from aha3d.procedural.materials_blender import FrozenInlineFootprints  # noqa: E402
 from aha3d.video_input import camera as video_camera  # noqa: E402
 
 
@@ -43,6 +44,7 @@ def main():
     cam.animation_data_clear()
     cam.rotation_mode = 'QUATERNION'
     report = dict(master=bpy.data.filepath, size=[width, height], views={})
+    footprints = FrozenInlineFootprints(scene)
     settings.use_persistent_data = True
     try:
         for view in spec['views']:
@@ -56,8 +58,10 @@ def main():
             if view.get('small'):
                 settings.use_border = False
                 settings.resolution_percentage = view['small']['percentage']
+                footprints.update(scene)
                 render(scene, Path(view['small']['out']))
                 settings.resolution_percentage = percentage
+            footprints.update(scene)
             settings.use_border = settings.use_crop_to_border = True
             for (x0, y0, x1, y1), out in zip(view['regions'], view['out']):
                 # Blender truncates border * size to whole pixels; the half pixel keeps exactly [x0, x1) x [y0, y1).

@@ -20,6 +20,10 @@ from aha3d.appearance.source_texture_blender import scalar_properties
 from aha3d.procedural.materials_blender import INLINE_TONE_GAIN
 
 
+def _sort_links(links):
+    return sorted(links, key=lambda item: json.dumps(item, sort_keys=True))
+
+
 def _canonical(value):
     """Link iteration order is not shader content; preserve socket/node order."""
     if isinstance(value, list):
@@ -27,16 +31,32 @@ def _canonical(value):
     if isinstance(value, dict):
         result = {key: _canonical(item) for key, item in value.items()}
         if 'nodes' in result and 'links' in result:
-            result['links'] = sorted(result['links'], key=lambda item: json.dumps(item, sort_keys=True))
+            result['links'] = _sort_links(result['links'])
         return result
     return value
 
 
-def _node(graph, name):
-    matches = [node for node in graph['nodes'] if node['name'] == name]
+def _node_index(graph, name):
+    matches = [index for index, node in enumerate(graph['nodes']) if node['name'] == name]
     if len(matches) != 1:
         raise ValueError('Missing or ambiguous joint shader node: ' + name)
     return matches[0]
+
+
+def _node(graph, name):
+    return graph['nodes'][_node_index(graph, name)]
+
+
+def _copy_top_level(value, *, copy_custom=False):
+    copied = value.copy()
+    if copied['graph'] is not None:
+        graph = copied['graph'].copy()
+        graph['nodes'] = graph['nodes'].copy()
+        graph['links'] = graph['links'].copy()
+        copied['graph'] = graph
+    if copy_custom:
+        copied['custom'] = copied['custom'].copy()
+    return copied
 
 
 def _emission_lock(value, material, groups):
@@ -52,7 +72,9 @@ def _emission_lock(value, material, groups):
             socket = node.inputs[socket_name]
             if socket.is_linked:
                 raise ValueError('Linked emission power cannot be edited')
-            saved_node = _node(value['graph'], node.name)
+            node_idx = _node_index(value['graph'], node.name)
+            saved_node = copy.deepcopy(value['graph']['nodes'][node_idx])
+            value['graph']['nodes'][node_idx] = saved_node
             index = list(node.inputs).index(socket)
             saved_node['inputs'][index]['default_value'] = 'allowed emission power'
             saved_node['custom'].pop('appearance_on_strength', None)
@@ -69,13 +91,14 @@ def _unwrap_response(value, binding):
             raise ValueError('Joint response node changed outside the declared scalar: ' + expected['name'])
     added_links = [link for link in graph['links']
                    if link['from_node'] in names or link['to_node'] in names]
-    if _canonical({'nodes': [], 'links': added_links})['links'] != binding['response_links']:
+    if added_links != binding['response_links']:
         raise ValueError('Joint response wiring changed')
     graph['nodes'] = [node for node in graph['nodes'] if node['name'] not in names]
-    graph['links'] = [link for link in graph['links']
+    restored_links = [link for link in graph['links']
                       if link['from_node'] not in names and link['to_node'] not in names]
-    graph['links'].extend(copy.deepcopy(binding['original_links']))
-    return _canonical(value)
+    restored_links.extend(copy.deepcopy(binding['original_links']))
+    graph['links'] = _sort_links(restored_links)
+    return value
 
 
 def joint_lock_state(scene, groups, bindings=()):
@@ -93,20 +116,31 @@ def joint_lock_state(scene, groups, bindings=()):
             if binding and (binding['object'], binding['slot']) != (obj.name, index):
                 raise ValueError('Joint response leaked into an undeclared object slot')
 
+    emission_materials = {item['material'] for group in groups for item in group.get('emissions', [])}
+
     class JointFingerprints(Fingerprints):
+        def __init__(self):
+            super().__init__(sort_links=True)
+
         def material(self, material):
             value = super().material(material)
             if value is None:
                 return None
-            value = copy.deepcopy(value)
             binding = by_material.get(material.name)
+            source_name = binding['source_material'] if binding is not None else material.name
+            is_emission = source_name in emission_materials
+            if binding is None and not is_emission:
+                return value
+            value = _copy_top_level(value, copy_custom=is_emission)
             source = material
-            if binding:
+            if binding is not None:
                 value = _unwrap_response(value, binding)
                 source = bpy.data.materials.get(binding['source_material'])
                 if source is None:
                     raise ValueError('Missing original joint material')
-            return _canonical(_emission_lock(value, source, groups))
+            if is_emission:
+                value = _emission_lock(value, source, groups)
+            return value
 
     fingerprints = JointFingerprints()
     objects = {obj.name: surface_fingerprint(obj, fingerprints)
@@ -145,7 +179,7 @@ def joint_lock_state(scene, groups, bindings=()):
             saved['custom'].pop('appearance_on_strength', None)
             saved['custom'].pop('appearance_light_group', None)
     images = {image.name: fingerprints.image(image) for image in scene_images()}
-    return _canonical(dict(surfaces=objects, assignments=assignments, world=world, images=images))
+    return dict(surfaces=objects, assignments=assignments, world=world, images=images)
 
 
 def apply_responses(scene, operations, skipped=None):
@@ -197,10 +231,10 @@ def apply_responses(scene, operations, skipped=None):
             seen.add(key)
             targets.append((op, slots[key], key[1], material, bsdf.name))
     result = []
-    fingerprints = Fingerprints()
+    fingerprints = Fingerprints(sort_links=True)
     for op, obj, index, original, shader_name in targets:
         color_gain = op.get('color_gain')
-        before = _canonical(fingerprints.material(original))
+        before = fingerprints.material(original)
         # An object-linked original may lose its only user; keep it for the reopened lock proof.
         original.use_fake_user = True
         material = original.copy()
@@ -249,7 +283,7 @@ def apply_responses(scene, operations, skipped=None):
                 tree.links.new(source_socket, node.inputs[0])
             tree.links.new(node.outputs[0], socket)
             added.append(node.name)
-        value = _canonical(fingerprints.material(material))
+        value = fingerprints.material(material)
         graph = value['graph']
         binding = dict(root=op['root'], source_material=original.name, object=obj.name, slot=index,
             material=material.name, original_slot_link=obj.material_slots[index].link, operation=copy.deepcopy(op),
@@ -257,7 +291,7 @@ def apply_responses(scene, operations, skipped=None):
             response_links=[link for link in graph['links'] if link['from_node'] in added or link['to_node'] in added],
             original_links=original_links)
         # Independent full-graph proof precedes material assignment.
-        restored = _unwrap_response(value, binding)
+        restored = _unwrap_response(_copy_top_level(value), binding)
         if restored != before:
             raise ValueError('Joint response changed unlisted shader content')
         slot = obj.material_slots[index]

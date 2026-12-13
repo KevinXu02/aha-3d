@@ -35,26 +35,54 @@ def ancestry(obj):
 
 def geometry_parts(vertices, faces):
     """Split connected mesh islands; preserves table-leg and shelf cavities."""
-    parents = list(range(len(vertices)))
-    def find(x):
-        while parents[x] != x:
-            parents[x] = parents[parents[x]]; x = parents[x]
-        return x
-    for f in faces:
+    n_verts = len(vertices)
+    if len(faces) == 0:
+        return []
+    faces_list = faces.tolist()
+    parents = list(range(n_verts))
+    for f in faces_list:
+        r0 = f[0]
+        while parents[r0] != r0:
+            parents[r0] = parents[parents[r0]]
+            r0 = parents[r0]
         for v in f[1:]:
-            parents[find(int(v))] = find(int(f[0]))
+            rv = v
+            while parents[rv] != rv:
+                parents[rv] = parents[parents[rv]]
+                rv = parents[rv]
+            if rv != r0:
+                parents[rv] = r0
     groups = {}
-    for f in faces:
-        groups.setdefault(find(int(f[0])), []).append(f)
+    for f in faces_list:
+        r = f[0]
+        while parents[r] != r:
+            parents[r] = parents[parents[r]]
+            r = parents[r]
+        groups.setdefault(r, []).append(f)
     result = []
+    single_group = len(groups) == 1
     for fs in groups.values():
-        ids = sorted({int(i) for f in fs for i in f}); mapping = {i:j for j,i in enumerate(ids)}
-        vv = vertices[ids]; ff = np.array([[mapping[int(i)] for i in f] for f in fs], dtype=int)
-        edges = np.concatenate((ff[:, [0, 1]], ff[:, [1, 2]], ff[:, [2, 0]]))
-        edges.sort(axis=1)
-        _, counts = np.unique(edges, axis=0, return_counts=True)
-        closed = bool(counts.size and np.all(counts == 2))
-        result.append(dict(v=vv, f=ff, tree=BVHTree.FromPolygons(vv.tolist(),ff.tolist(),all_triangles=True),
+        ids_set = {i for f in fs for i in f}
+        if single_group and len(ids_set) == n_verts:
+            vv = vertices
+            ff = np.asarray(faces, dtype=int)
+            ff_list = faces_list
+        else:
+            ids = sorted(ids_set)
+            mapping = {i: j for j, i in enumerate(ids)}
+            vv = vertices[ids]
+            ff_list = [[mapping[i] for i in f] for f in fs]
+            ff = np.array(ff_list, dtype=int)
+        a = ff[:, (0, 1, 2)]
+        b = ff[:, (1, 2, 0)]
+        e0 = np.minimum(a, b).ravel()
+        e1 = np.maximum(a, b).ravel()
+        keys = e0.astype(np.int64) * len(vv) + e1
+        keys.sort()
+        closed = bool(len(keys) > 0 and len(keys) % 2 == 0
+                      and np.all(keys[0::2] == keys[1::2])
+                      and np.all(keys[1:-1:2] != keys[2::2]))
+        result.append(dict(v=vv, f=ff, tree=BVHTree.FromPolygons(vv.tolist(), ff_list, all_triangles=True),
                            lo=vv.min(0), hi=vv.max(0), closed=closed))
     return result
 
@@ -120,11 +148,16 @@ def discover(scene, config, issues):
         try:
             if not mesh or not mesh.vertices: continue
             mesh.calc_loop_triangles()
-            v = np.array([p.co[:] for p in mesh.vertices],float)
+            n_tris = len(mesh.loop_triangles)
+            if not n_tris: continue
+            v_raw = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+            mesh.vertices.foreach_get('co', v_raw)
+            v = v_raw.reshape(-1, 3).astype(np.float64, copy=False)
             m = np.asarray(inst.matrix_world)
             v = (v@m[:3,:3].T+m[:3,3])*scale
-            f = np.array([t.vertices[:] for t in mesh.loop_triangles],int)
-            if not len(f): continue
+            f_raw = np.empty(n_tris * 3, dtype=np.uint32)
+            mesh.loop_triangles.foreach_get('vertices', f_raw)
+            f = f_raw.reshape(-1, 3)
             if not np.isfinite(v).all(): raise ValueError('Nonfinite geometry: '+obj.name)
             groups[oid]['parts'].extend(geometry_parts(v,f))
             groups[oid]['meshes'].append(original.name)
@@ -191,20 +224,28 @@ def collision_checks(objects, config, issues):
                 for pb in b['parts']:
                     if np.min(np.minimum(pa['hi'],pb['hi'])-np.maximum(pa['lo'],pb['lo'])) <= tol: continue
                     pairs=pa['tree'].overlap(pb['tree']); crossing |= bool(pairs)
-                    for src,dst in ((pa,pb),(pb,pa)):
+                    for src, dst, src_id, dst_id in ((pa, pb, a['id'], b['id']), (pb, pa, b['id'], a['id'])):
                         pts=samples(src,config['max_samples'])
                         pts=pts[np.all((pts>dst['lo'])&(pts<dst['hi']),axis=1)]
                         for p in pts:
                             nearest=dst['tree'].find_nearest(Vector(p))
                             if nearest[0] is not None and nearest[3]>tol and inside(dst,p):
-                                if nearest[3]>depth: depth=float(nearest[3]); witness=p.tolist()
+                                if nearest[3] > depth:
+                                    depth = float(nearest[3])
+                                    witness = p.tolist()
+                                    nearest_surface = [float(nearest[0][i]) for i in range(3)]
+                                    src_root = src_id
+                                    dst_root = dst_id
             if depth>tol:
                 overlapping+=1
+                escape_vector_m = [round(float(nearest_surface[i]) - float(witness[i]), 4) for i in range(3)]
+                nearest_surface_m = [round(float(nearest_surface[i]), 4) for i in range(3)]
                 cover=next((o for o in (a,b) if o['role']=='cover' and o['hi'][2]-o['lo'][2]<=.08),None)
                 soft_contact=cover is not None and depth<=config['soft_contact_m']
                 issue(issues,'warning' if soft_contact else 'error','soft_cover_contact' if soft_contact else 'penetration',[a['id'],b['id']],f'Interior geometry sample is {depth:.4f} m inside the other object.'+(' Thin floor-cover contact may represent compression; review it.' if soft_contact else ''),
                       'Inspect this pair in the report and source views; correct the offending complete root or geometry and rerun.',
-                      sampled_interior_depth_m=depth,witness_m=witness)
+                      sampled_interior_depth_m=depth,witness_m=witness,source_id=src_root,target_id=dst_root,
+                      nearest_surface_m=nearest_surface_m,escape_vector_m=escape_vector_m)
             elif crossing:
                 issue(issues,'warning','surface_overlap',[a['id'],b['id']],'Triangle surfaces intersect; sampling did not establish penetration beyond tolerance.',
                       'Review whether this is intended contact, an open mesh, or a thin crossing; do not resolve from bounds alone.')
@@ -214,6 +255,8 @@ def collision_checks(objects, config, issues):
 
 def support_checks(objects, config, issues, subjects=None):
     lookup={o['id']:o for o in objects}; names={o['name']:o for o in objects}
+    down = Vector((0, 0, -1))
+    band = config['support_sample_band_m']
     for o in objects:
         if subjects is not None and o['id'] not in subjects:
             continue
@@ -234,29 +277,43 @@ def support_checks(objects, config, issues, subjects=None):
                   'Review mounting distance and source view; collision checks still apply.')
             o['support']=dict(status='attachment_unverified',target=target['id']); continue
         points=np.concatenate([p['v'] for p in o['parts']]); low=o['lo'][2]
-        bottom=points[points[:,2]<=low+config['support_sample_band_m']]
+        bottom=points[points[:,2]<=low+band]
         if len(bottom)>96: bottom=bottom[np.linspace(0,len(bottom)-1,96,dtype=int)]
-        candidates=[target] if target else [v for v in objects if v is not o and v['role'] not in ('person','wall','ceiling') and v['lo'][2]<low+config['support_sample_band_m']]
+        candidates=[target] if target else [v for v in objects if v is not o and v['role'] not in ('person','wall','ceiling') and v['lo'][2]<low+band]
         candidates = [v for v in candidates if np.all(o['hi'][:2] >= v['lo'][:2]-1e-5)
                       and np.all(o['lo'][:2] <= v['hi'][:2]+1e-5)]
+        o_lo0, o_lo1 = float(o['lo'][0]), float(o['lo'][1])
+        o_hi0, o_hi1 = float(o['hi'][0]), float(o['hi'][1])
+        candidate_parts = []
+        for other in candidates:
+            tolerance = config['soft_contact_m'] if 'cover' in (o['role'], other['role']) else config['hard_contact_m']
+            other_id = other['id']
+            for part in other['parts']:
+                xlo = float(part['lo'][0] - 1e-5)
+                xhi = float(part['hi'][0] + 1e-5)
+                ylo = float(part['lo'][1] - 1e-5)
+                yhi = float(part['hi'][1] + 1e-5)
+                if xhi < o_lo0 or xlo > o_hi0 or yhi < o_lo1 or ylo > o_hi1:
+                    continue
+                candidate_parts.append((other_id, tolerance, xlo, xhi, ylo, yhi, part['tree']))
         hits=[]
         near=[]
         # Cast from above each low surface sample. Penetration is handled separately.
         for p in bottom:
+            px, py, pz = float(p[0]), float(p[1]), float(p[2])
+            origin = Vector((px, py, pz + band))
             best=None
             contact=None
-            for other in candidates:
-                tolerance = config['soft_contact_m'] if 'cover' in (o['role'], other['role']) else config['hard_contact_m']
-                for part in other['parts']:
-                    if np.any(p[:2]<part['lo'][:2]-1e-5) or np.any(p[:2]>part['hi'][:2]+1e-5): continue
-                    origin=Vector((p[0],p[1],p[2]+config['support_sample_band_m']))
-                    loc,normal,index,dist=part['tree'].ray_cast(origin,Vector((0,0,-1)))
-                    if loc is not None and abs(normal.z)>.3:
-                        gap=float(p[2]-loc.z)
-                        if abs(gap) <= tolerance and (contact is None or abs(gap) < abs(contact[0])):
-                            contact = (gap, other['id'])
-                        if gap >= -config['support_sample_band_m'] and (best is None or gap < best[0]):
-                            best = (gap, other['id'])
+            for other_id, tolerance, xlo, xhi, ylo, yhi, tree in candidate_parts:
+                if px < xlo or px > xhi or py < ylo or py > yhi:
+                    continue
+                loc,normal,index,dist=tree.ray_cast(origin,down)
+                if loc is not None and abs(normal.z)>.3:
+                    gap=float(pz-loc.z)
+                    if abs(gap) <= tolerance and (contact is None or abs(gap) < abs(contact[0])):
+                        contact = (gap, other_id)
+                    if gap >= -band and (best is None or gap < best[0]):
+                        best = (gap, other_id)
             if contact is not None:
                 near.append(contact)
             if best is not None:
@@ -273,9 +330,11 @@ def support_checks(objects, config, issues, subjects=None):
             if gap < 0:
                 o['support']=dict(status='overlap',target=support,declared=declared,gap_m=gap)
                 continue
-            o['support']=dict(status='gap',target=support,declared=declared,gap_m=gap)
+            o['support']=dict(status='gap',target=support,declared=declared,gap_m=gap,
+                              suggested_delta_z_m=round(-float(gap), 4))
             issue(issues,'error' if declared else 'warning','support_gap',[o['id'],support],f'Nearest sampled support is {gap:.4f} m below the object.',
-                  'Check the intended support in source views; adjust the complete root or declare its actual mounting relationship.')
+                  'Check the intended support in source views; adjust the complete root or declare its actual mounting relationship.',
+                  suggested_delta_z_m=round(-float(gap), 4))
         else:
             o['support']=dict(status='unknown',declared=declared)
             issue(issues,'unverified','support_unknown',[o['id']], 'No support surface was found below sampled bottom geometry.',

@@ -15,13 +15,18 @@
     "enabled": true,
     "model": "gpt-6.2-astra",
     "reasoning_effort": "high",
+    "source_inventory_reasoning_effort": "medium",
+    "small_object_reasoning_effort": "medium",
+    "merge_reasoning_effort": "medium",
     "coverage_mode": "parallel",
     "object_coverage": "all",
     "max_refinement_rounds": 1,
     "shell_stage": {
       "enabled": true,
       "record": null,
-      "model": "gpt-6.2-sol"
+      "model": "gpt-6.2-sol",
+      "reasoning_effort": "high",
+      "review_reasoning_effort": "medium"
     }
   },
   "appearance": {

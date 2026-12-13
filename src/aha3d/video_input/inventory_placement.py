@@ -1,7 +1,15 @@
 """Project one inventory pass onto revision-local audit rows and compact findings."""
 from collections import defaultdict
+import math
 
-from aha3d.video_input.geometry_support import audit
+HINT_NOTE = ('escape_m is a single-witness world-space hint and suggested_delta_z_m is a sampled world-Z hint; '
+             'move only authorized movable roots, verify source views and contacts, and never auto-apply.')
+
+
+def _contact_core(items):
+    if items is None:
+        return None
+    return [{k: v for k, v in contact.items() if k != 'escape_m'} for contact in items]
 
 
 def _short(entry):
@@ -12,30 +20,39 @@ def _short(entry):
     return name, None if size is None else f'{100 * size:.1f}cm'
 
 
-def attach(state, candidate, record, report_path, report, changed, reason=None, parent=None):
-    ledger = audit.ensure(state, candidate, record, [])
+def project_report(object_ids, report, *, reason=None) -> tuple[dict[str, dict], dict[str, list]]:
+    """Project inventory witnesses and coverage without mutating the audit ledger."""
     contacts = defaultdict(list)
     categories = defaultdict(list)
-    pair_depths = {}
+    pair_evidence = {}
     for issue in report.get('issues', []):
-        key = (issue['code'], tuple(sorted(issue['objects'])))
-        depth = issue['evidence'].get('sampled_interior_depth_m')
-        if key not in pair_depths or abs(depth or 0) > abs(pair_depths[key] or 0):
-            pair_depths[key] = depth
-    for (code, (a, b)), depth in pair_depths.items():
+        objs = issue.get('objects', [])
+        if len(objs) != 2:
+            continue
+        key = (issue['code'], tuple(sorted(objs)))
+        evidence = issue['evidence']
+        depth = evidence.get('sampled_interior_depth_m')
+        if key not in pair_evidence or abs(depth or 0) > abs(pair_evidence[key].get('sampled_interior_depth_m') or 0):
+            pair_evidence[key] = evidence
+    for (code, (a, b)), evidence in pair_evidence.items():
+        depth = evidence.get('sampled_interior_depth_m')
         categories[code].append(dict(objects=[a, b], depth_m=depth))
+        vec = evidence.get('escape_vector_m')
+        source_id, target_id = evidence.get('source_id'), evidence.get('target_id')
+        valid_hint = (source_id != target_id and (source_id, target_id) in ((a, b), (b, a))
+                      and isinstance(vec, (list, tuple)) and len(vec) == 3
+                      and all(type(v) in (int, float) and math.isfinite(v) for v in vec))
         for root, partner in ((a, b), (b, a)):
-            contacts[root].append(dict(partner=partner, code=code, depth_m=depth))
+            entry = dict(partner=partner, code=code, depth_m=depth)
+            if valid_hint:
+                entry['escape_m'] = [round(float(v) if root == source_id else -float(v), 4) for v in vec]
+            contacts[root].append(entry)
 
     excluded = set(report.get('excluded_people', []))
     open_meshes = {root for issue in report.get('discovery_issues', []) if issue['code'] == 'open_geometry'
                    for root in issue['objects']}
-    refreshed = set(report.get('refreshed_support', []))
-    changed = set(changed)
-    for obj in record['objects']:
-        root = obj['id']
-        row = ledger['objects'].setdefault(root, dict(status='pending'))
-        old = row.get('placement', {})
+    placements = {}
+    for root in object_ids:
         support = report.get('support', {}).get(root)
         availability = ('unavailable' if not support or root in excluded else
                         'partial' if root in open_meshes else 'available')
@@ -53,10 +70,25 @@ def attach(state, candidate, record, report_path, report, changed, reason=None, 
         if support and support['status'] not in ('contact_observed', 'not_applicable'):
             categories['support_' + support['status']].append(dict(id=root, target=support.get('target'),
                                                                    gap_m=support.get('gap_m')))
-        partners = {c['partner'] for c in old.get('contacts', []) + contacts[root]}
+        placements[root] = measured
+    return placements, dict(categories)
+
+
+def attach(state, candidate, record, report_path, report, changed, reason=None, parent=None):
+    from aha3d.video_input.geometry_support import audit
+
+    ledger = audit.ensure(state, candidate, record, [])
+    placements, categories = project_report([obj['id'] for obj in record['objects']], report, reason=reason)
+    refreshed = set(report.get('refreshed_support', []))
+    changed = set(changed)
+    for root, measured in placements.items():
+        row = ledger['objects'].setdefault(root, dict(status='pending'))
+        old = row.get('placement', {})
+        contacts = measured['contacts']
+        partners = {c['partner'] for c in old.get('contacts', []) + contacts}
         affected = root in changed or root in refreshed or bool(partners & changed)
         if affected or any(old.get(k) != v for k, v in measured.items()):
-            if row.get('inherited_from') and (affected or old.get('contacts') != contacts[root]):
+            if row.get('inherited_from') and (affected or _contact_core(old.get('contacts')) != _contact_core(contacts)):
                 row = ledger['objects'][root] = dict(status='pending')
             row['placement'] = dict(measured, candidate=candidate, report=report_path)
 

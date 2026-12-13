@@ -139,6 +139,7 @@ class Operations:
 def main(spec):
     import gpu
     from aha3d.video_input.gpu_visibility_blender import renderer
+    # Initialize the Vulkan context before querying this PID's physical GPU.
     gpu.init()
     graphics = renderer()
     actual = str(graphics.get('graphics_vendor', '')) + ' ' + str(graphics.get('graphics_renderer', ''))

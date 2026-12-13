@@ -34,6 +34,14 @@ def preparation_model(config):
     return selected
 
 
+def supplied_images(state):
+    """Only completed turns in this conversation establish prior image delivery."""
+    if not state.get('thread'):
+        return set()
+    return {row['path'] for call in state['calls'] if call['status'] in ('validated', 'rejected')
+            for row in call['images']}
+
+
 def shell_options(config):
     options = config.get('shell_stage')
     if options is None:
@@ -70,6 +78,10 @@ def prepare_shell(config, data, out, root, thread=None):
             binding_file=file_record(path.parent / 'binding.json'),
             source=data.binding, reference=expected, prepared_model=binding.get('model'),
             prepared_effort=binding.get('effort'), requested_model=preparation_model(config),
+            requested_effort=structure.effort(config, 'd0_shell_review_00' if binding.get('mode') == 'prepared_shell_repair'
+                                              else 'd0_shell_layout'),
+            prepared_review_effort=binding.get('review_effort', binding.get('effort')),
+            requested_review_effort=structure.effort(config, 'd0_shell_review_00'),
             policy='Explicit reviewed cache reuse; no new shell model call'))
         return record
     base = dict(config, shell_model=preparation_model(config))
@@ -129,6 +141,19 @@ def prompt(config,state, *, material_return=False):
         'furniture, large appliances and prominent fixtures; skip incidental tiny clutter and minor '
         'tabletop/floor accessories. '
     )
+    if (config.get('coverage_mode') == 'parallel' and config.get('object_coverage') == 'all'
+            and not state.get('coverage_assignment')):
+        coverage_rule += (
+            'After coverage waves merge, review matched source and render views room-wide for omissions and seams '
+            'before cleanup edits. Check distant backgrounds, floor corners, under furniture and furniture tops, '
+            'requesting close-up crops as needed. Register all currently evidenced omissions together in one '
+            'update_inventory call. For new observations, omit model_root_ids when the intended authored root '
+            'has the same ID (default identity mapping). Supply explicit mappings only when IDs differ. '
+            'Batch compatible additions and repairs into one edit_scene with a complete executable script and '
+            'corresponding add_objects. Dispatch independent eligible groups through dispatch_coverage when available. '
+            'After editing, call update_inventory again only if mappings, observations or uncertainties changed. '
+            'Verify the resulting candidate and address any newly evidenced omissions or regressions before ending refinement. '
+        )
     rounds = ('Use remaining episodes for material feedback if needed. ' if material_return else
               '' if state.get('coverage_assignment') or not config.get('max_refinement_rounds') else
               'Complete all configured rounds. After end_refinement, begin the next round on the retained candidate. '

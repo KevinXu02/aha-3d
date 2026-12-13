@@ -5,7 +5,7 @@ applies the decision. Tool transport exchanges successive requests in a single
 app-server turn. The other transports start or resume a turn per decision.
 Validated decisions are recorded by name for resuming an interrupted stage.
 """
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime
 from fnmatch import fnmatch
 import atexit
@@ -156,11 +156,15 @@ def _select_rollout(paths, checkpoint):
         return source, length
 
 
-def _copy_rollout(source, target, *, length):
+def _copy_rollout(source, target, *, length=None):
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=target.parent, prefix='.rollout-')
     try:
         with os.fdopen(fd, 'wb') as stream, source.open('rb') as rollout:
+            if length is None:
+                length = _complete_rollout_size(rollout)
+            if not length:
+                raise OSError(f'Codex rollout has no complete records: {source}')
             rollout.seek(0)
             while length:
                 block = rollout.read(min(length, 1 << 20))
@@ -258,6 +262,15 @@ class AppServer:
         self.closing = False
         self.selector = None
         self.stderr = open(str(transcript) + '.stderr', 'ab')
+        self.transport_monitor = None
+        with suppress(Exception):
+            from aha3d.engine.transport_monitor import TransportMonitor
+            st = os.fstat(self.stderr.fileno())
+            self.transport_monitor = TransportMonitor(
+                str(transcript) + '.stderr',
+                bound_dev_ino=(st.st_dev, st.st_ino),
+                initial_offset=st.st_size,
+            )
         try:
             self.process = subprocess.Popen(list(map(str, command)), cwd=cwd, env=dict(os.environ, **env), stdin=subprocess.PIPE,
                                             stdout=subprocess.PIPE, stderr=self.stderr, start_new_session=True)
@@ -811,7 +824,10 @@ class Thread:
             if self.state['transport'] == 'tool':
                 answer = self._tool_turn(call, record, text, images)
             elif self.state['transport'] == 'app-server':
-                answer = self._app_turn(call, record, text, images)
+                with self.budget.turn_lock if self.budget else nullcontext():
+                    if self.budget and self.deadline_unix is not None and time.time() >= self.deadline_unix:
+                        raise BudgetStop('Model deadline reached while waiting for budget turn')
+                    answer = self._app_turn(call, record, text, images)
             else:
                 answer = self._exec_turn(call, record, text, images)
             payload['status'] = 'completed'
@@ -821,7 +837,9 @@ class Thread:
             raise
         finally:
             payload.update(finished_at=now(), wall_seconds=time.monotonic() - started)
-            self._save()
+            failed_app_turn = payload['status'] == 'failed' and self.state['transport'] == 'app-server'
+            with suppress(Exception) if failed_app_turn else nullcontext():
+                self._save()
 
     def _await_call(self, server, found, deadline):
         """Messages until the model's next submit_decision call; None when the turn ended instead."""
@@ -937,52 +955,97 @@ class Thread:
                 controls['service_tier'] = self.budget.policy.get('service_tier')
                 cap = self.budget.policy['max_answer_chars']
                 controls['max_answer_chars'] = min(cap,controls['max_answer_chars']) if controls['max_answer_chars'] is not None else cap
-            from aha3d.engine.request_progress import Progress
+            from aha3d.engine.request_progress import Progress, _clone_timing
+            monitor = getattr(server, 'transport_monitor', None)
+            if monitor is not None:
+                with suppress(Exception):
+                    monitor.begin_attempt()
             progress = Progress(progress_path, self.thread_id, timeout)
+            turn_ended = None
+            turn_ended_unix = None
             try:
-                found = server.turn(self.thread_id, text, images, read(call / 'schema.json'), self.state['effort'],
-                                    timeout, model=selected_model, progress=progress,
-                                    **dict(controls, **({'idle_timeout':idle_timeout} if idle_timeout else {})))
+                try:
+                    found = server.turn(self.thread_id, text, images, read(call / 'schema.json'),
+                                        record.get('effort', self.state['effort']),
+                                        timeout, model=selected_model, progress=progress,
+                                        **dict(controls, **({'idle_timeout':idle_timeout} if idle_timeout else {})))
+                finally:
+                    # Stop the clock before logging, parsing or accounting, even on interruption.
+                    with suppress(Exception):
+                        turn_ended = time.monotonic()
+                    with suppress(Exception):
+                        turn_ended_unix = time.time()
+                    with suppress(Exception):
+                        timing = progress.freeze_timing(turn_ended, ended_unix=turn_ended_unix)
+                        if timing is not None:
+                            attempt['timing'] = timing
+                    if monitor is not None:
+                        with suppress(Exception):
+                            health = monitor.finish_attempt()
+                            if isinstance(health, dict):
+                                attempt['transport_health'] = dict(health)
             except Exception as error:
-                progress.finish('output_guard_interrupt_requested' if isinstance(error,OutputGuardError) else 'interrupted_or_failed')
-                attempt.update(usage=progress.value['usage'],
-                    observed_transport_usage=progress.value.get('observed_transport_usage'), usage_status=progress.value.get('usage_status'),
-                    model=selected_model, turn_id=progress.value['turn_id'])
-                self._save()
+                with suppress(Exception):
+                    status = 'output_guard_interrupt_requested' if isinstance(error, OutputGuardError) else 'interrupted_or_failed'
+                    progress.finish(status, ended_mono=turn_ended, ended_unix=turn_ended_unix)
+                    if 'timing' not in attempt and isinstance(progress.value.get('timing'), dict):
+                        attempt['timing'] = _clone_timing(progress.value['timing'])
+                with suppress(Exception):
+                    attempt.update(usage=progress.value['usage'],
+                        observed_transport_usage=progress.value.get('observed_transport_usage'), usage_status=progress.value.get('usage_status'),
+                        model=selected_model, turn_id=progress.value['turn_id'])
+                with suppress(Exception):
+                    self._save()
                 if self.budget:
-                    self.budget.retain(ticket, progress.value['turn_id'], str(error))
+                    try:
+                        self.budget.retain(ticket, progress.value['turn_id'], str(error))
+                    except Exception as retain_error:
+                        with suppress(Exception):
+                            attempt['budget_retain_error'] = f'{type(retain_error).__name__}: {str(retain_error)[:200]}'
+                        with suppress(Exception):
+                            self._save()
                 raise  # Never resubmit an unfinished request automatically.
-            # thread.started first, as in `codex exec --json`, so token tools find the thread.
-            log.write_text('\n'.join(json.dumps(m, separators=(',', ':')) for m in [dict(type='thread.started', thread_id=self.thread_id), *found]) + '\n')
-            answer, usage, status, error, tools = app_turn(found)
-            progress.value['usage'] = usage
-            progress.value['turn_id'] = next((m['params']['turn']['id'] for m in reversed(found) if m.get('method') == 'turn/completed'),progress.value['turn_id'])
-            progress.finish(status, complete=status == 'completed' and all(type(usage.get(k)) is int for k in ('input_tokens','cached_input_tokens','output_tokens')))
-            observed_usage = usage
-            usage = progress.value['usage']
-            attempt.update(log=str(log), exit=0 if status == 'completed' else 1, usage=usage, tool_items=tools,
-                           observed_transport_usage=observed_usage, usage_incomplete=status != 'completed',
-                           usage_status=progress.value.get('usage_status'), turn_id=progress.value['turn_id'],
-                           model=record.get('model', self.state['model']),
-                           images=len(images), completed=status == 'completed', transport='app-server', at=now())
-            if self.state.get('tool_instructions_policy'):
-                self._note_compactions(record, attempt, found)
-            if self.budget:
-                completed = next((m['params']['turn']['id'] for m in reversed(found)
-                                  if m.get('method') == 'turn/completed'), None)
-                totals = next((m['params']['tokenUsage']['last'] for m in reversed(found)
-                               if m.get('method') == 'thread/tokenUsage/updated'), None)
-                if status == 'completed':
-                    self.budget.settle(ticket, completed, totals)
-                else:
-                    self.budget.retain(ticket, completed, 'Model turn ended as '+str(status)+'; final coverage unknown')
-            self._sync_rollouts(checkpoint=(TURN_END, 'turn_id', progress.value['turn_id']))
-            if status == 'completed' and answer:
-                return answer
-            if any('max_output_tokens' in json.dumps(m).lower() for m in found if m.get('method') in ('error','turn/completed')):
-                raise OutputGuardError('Model output limit exceeded; incomplete decision retained without automatic retry')
-            if wait is None or not any(word in (error or '').lower() for word in CAPACITY):
-                raise DecisionError('Model turn %s: %s; see %s' % (status, (error or 'no answer')[:500], log))
+            try:
+                # thread.started first, as in `codex exec --json`, so token tools find the thread.
+                log.write_text('\n'.join(json.dumps(m, separators=(',', ':')) for m in [dict(type='thread.started', thread_id=self.thread_id), *found]) + '\n')
+                answer, usage, status, error, tools = app_turn(found)
+                progress.value['usage'] = usage
+                progress.value['turn_id'] = next((m['params']['turn']['id'] for m in reversed(found) if m.get('method') == 'turn/completed'),progress.value['turn_id'])
+                progress.finish(status, ended_mono=turn_ended, ended_unix=turn_ended_unix,
+                                complete=status == 'completed' and all(type(usage.get(k)) is int for k in ('input_tokens','cached_input_tokens','output_tokens')))
+                with suppress(Exception):
+                    if 'timing' not in attempt and isinstance(progress.value.get('timing'), dict):
+                        attempt['timing'] = _clone_timing(progress.value['timing'])
+                observed_usage = usage
+                usage = progress.value['usage']
+                attempt.update(log=str(log), exit=0 if status == 'completed' else 1, usage=usage, tool_items=tools,
+                               observed_transport_usage=observed_usage, usage_incomplete=status != 'completed',
+                               usage_status=progress.value.get('usage_status'), turn_id=progress.value['turn_id'],
+                               model=record.get('model', self.state['model']),
+                               images=len(images), completed=status == 'completed', transport='app-server', at=now())
+                if self.state.get('tool_instructions_policy'):
+                    self._note_compactions(record, attempt, found)
+                if self.budget:
+                    completed = next((m['params']['turn']['id'] for m in reversed(found)
+                                      if m.get('method') == 'turn/completed'), None)
+                    totals = next((m['params']['tokenUsage']['last'] for m in reversed(found)
+                                   if m.get('method') == 'thread/tokenUsage/updated'), None)
+                    if status == 'completed':
+                        self.budget.settle(ticket, completed, totals)
+                    else:
+                        self.budget.retain(ticket, completed, 'Model turn ended as '+str(status)+'; final coverage unknown')
+                self._sync_rollouts(checkpoint=(TURN_END, 'turn_id', progress.value['turn_id']))
+                if status == 'completed' and answer:
+                    return answer
+                if any('max_output_tokens' in json.dumps(m).lower() for m in found if m.get('method') in ('error','turn/completed')):
+                    raise OutputGuardError('Model output limit exceeded; incomplete decision retained without automatic retry')
+                if wait is None or not any(word in (error or '').lower() for word in CAPACITY):
+                    raise DecisionError('Model turn %s: %s; see %s' % (status, (error or 'no answer')[:500], log))
+                self._save()
+            except Exception:
+                with suppress(Exception):
+                    self._save()
+                raise
             time.sleep(wait)
 
     def _exec_turn(self, call, record, text, images):
@@ -1060,15 +1123,15 @@ class Thread:
             record.update(status='retry_authorized', retry_authorized_at=now())
             self._save()
 
-    def ask(self, name, prompt, schema, *, images=(), validate=None, corrections=1, model=None, resync=False,
+    def ask(self, name, prompt, schema, *, images=(), validate=None, corrections=1, model=None, effort=None, resync=False,
             response_instructions='', payload_schema=None):
         """Return the validated answer of decision NAME; a validated answer is never paid for again."""
         with self._producer():
             return self._ask(name, prompt, schema, images, validate, corrections, model, resync,
-                             response_instructions, payload_schema)
+                             response_instructions, payload_schema, effort=effort)
 
     def _ask(self, name, prompt, schema, images, validate, corrections, model, resync,
-             response_instructions, payload_schema):
+             response_instructions, payload_schema, effort=None):
         managed = self.state.get('host_managed_reconstruction')
         instructions = self.state.get('tool_instructions') if self.state.get('local_tools') else None
         # Opt-in (enable_local_tools resend=...): instructions only when due, per attempt below.
@@ -1078,12 +1141,19 @@ class Thread:
             delivered = 'instructions_delivered_to' in self.state and self.state['instructions_delivered_to'] == self.thread_id
             if not once and (not managed or resync or not delivered) and not prompt.startswith(instructions + '\n'):
                 prompt = instructions + '\n' + prompt
+        effective_effort = self.state['effort'] if effort is None else effort
+        if not isinstance(effective_effort, str) or not effective_effort.strip():
+            raise DecisionError('Decision effort must be a nonempty string')
+        if effective_effort != self.state['effort'] and self.state['transport'] != 'app-server':
+            raise DecisionError('Per-decision effort selection requires app-server transport')
         effective_model = self.state['model'] if model is None else model
         if not isinstance(effective_model, str) or not effective_model.strip():
             raise DecisionError('Decision model must be a nonempty string')
         if effective_model != self.state['model'] and self.state['transport'] != 'app-server':
             raise DecisionError('Per-decision model selection requires app-server transport')
         record = next((c for c in self.state['calls'] if c['name'] == name), None)
+        if record and record.get('effort', self.state['effort']) != effective_effort:
+            raise DecisionError('Cached decision effort changed; use a new output')
         if record and record.get('model', self.state['model']) != effective_model:
             raise DecisionError('Cached decision model changed; use a new output')
         if record and record['status'] == 'validated':
@@ -1112,7 +1182,7 @@ class Thread:
                 if file_record(row['path']) != row['file']:
                     raise DecisionError('Resumed decision evidence changed: '+row['path'])
             images = [row['path'] for row in record['images']]
-            record.update(status='running', resumed_at=now())
+            record.update(status='running', resumed_at=now(), effort=effective_effort)
         else:
             images = [str(Path(p).resolve()) for p in images]
             call = self.directory / ('%02d_%s' % (len(self.state['calls']) + 1, name))
@@ -1122,7 +1192,8 @@ class Thread:
                 write(call / 'payload_schema.json', payload_schema)
             if managed:
                 (call/'prompt_base_01.md').write_bytes(prompt.encode())
-            record = dict(name=name, directory=str(call), status='running', started_at=now(), attempts=[], model=effective_model,
+            record = dict(name=name, directory=str(call), status='running', started_at=now(), attempts=[],
+                          model=effective_model, effort=effective_effort,
                           images=[dict(path=p, file=file_record(p)) for p in images])
             self.state['calls'].append(record)
         if self.state.get('call_work_dir'):
@@ -1141,7 +1212,8 @@ class Thread:
                 if once:
                     # What the model kept of a failed turn is unknown: send the instructions again.
                     self.state['tool_instructions_due'] = 'after_failed_turn'
-                self._save()
+                with suppress(Exception) if self.state['transport'] == 'app-server' else nullcontext():
+                    self._save()
                 raise
             try:
                 value = json.loads(answer)

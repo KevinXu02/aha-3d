@@ -1,6 +1,7 @@
 """Generic root/subobject X-ray evidence; RGB cameras only, no scene writes."""
 from pathlib import Path
 import os, sys, math, colorsys
+from uuid import UUID
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from aha3d.io import read, write, file_record
@@ -80,18 +81,16 @@ def _raster_worker(config, record, out, spec):
     command=[str(runtime['blender']),'-b',record['scene']['path'],'-t',str(runtime.get('threads',4)),
         '--disable-autoexec','--python-exit-code','1','-P',str(HERE/'group_xray_blender.py'),
         '--',str(out/'request.json'),str(out)]
-    session=config.get('_diagnostic_worker')
-    scope = diagnostic_worker.active_episode()
-    if session is None and scope is not None:
-        session = scope.get(dict(config, workbench_device='gpu'))
-    if session is not None:
-        result=session.request('group_xray',dict(scene=record['scene']['path'],spec=str(out/'request.json'),out=str(out)))
-        binding=session.binding
-        write(out/'gpu_execution.json',binding)
-    else:
-        binding=workbench_runtime.run(dict(config,workbench_device='gpu'),command,out/'blender.log',
-            env=dict(os.environ,PYTHONPATH=str(HERE.parents[1])))
-        result=read(out/'worker.json')
+    config = dict(config, workbench_device='gpu')
+    with diagnostic_worker.episode_worker(config) as session:
+        if session is not None:
+            result=session.request('group_xray',dict(scene=record['scene']['path'],spec=str(out/'request.json'),out=str(out)))
+            binding=session.binding
+            write(out/'gpu_execution.json',binding)
+        else:
+            binding=workbench_runtime.run(config,command,out/'blender.log',
+                env=dict(os.environ,PYTHONPATH=str(HERE.parents[1])))
+            result=read(out/'worker.json')
     workbench_runtime.verify(result,binding)
     if result.get('policy')!=spec['policy'] or not result.get('source_unchanged') or not result.get('GPU_used'):
         raise ValueError('GPU X-ray worker binding/source preservation differs')
@@ -149,9 +148,23 @@ def _base(config, data, record, request, out, policy, slots, options):
     out, binding, cached = atomic._diagnostic_start(policy, data, record, slots, out, options)
     if cached is not None:
         from aha3d import workbench_runtime
-        renderer=cached.get('renderer')
-        if renderer is None:raise ValueError('Cached X-ray lacks GPU renderer evidence')
-        workbench_runtime.verify(dict(renderer=renderer),dict(nvml_uuid=renderer['graphics_device_uuid']))
+        worker_path = out / 'visibility' / 'worker.json'
+        shared_manifest = cached.get('shared_visibility')
+        base_dir = Path(shared_manifest).parent if shared_manifest else worker_path.parent
+        try:
+            gpu_binding = read(base_dir / 'gpu_execution.json')
+            nvml_uuid = gpu_binding.get('nvml_uuid') if isinstance(gpu_binding, dict) else None
+            if (not isinstance(nvml_uuid, str) or not nvml_uuid.casefold().startswith('gpu-')
+                    or type(gpu_binding.get('multi_gpu')) is not bool):
+                raise ValueError('Invalid GPU execution binding')
+            UUID(nvml_uuid[4:])
+            worker = read(worker_path)
+            for report in (worker, cached):
+                if not isinstance(report, dict) or not isinstance(report.get('renderer'), dict):
+                    raise ValueError('Missing GPU renderer evidence')
+                workbench_runtime.verify(report, gpu_binding)
+        except (OSError, ValueError) as error:
+            raise ValueError(f'Cached X-ray GPU verification failed. Use a distinct output: {error}') from error
     return out, binding, cached
 
 

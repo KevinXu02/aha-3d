@@ -1,14 +1,23 @@
 """Bound source-photo crop feedback, independent of official full-image scoring."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import partial
 import json
+import os
 from pathlib import Path
-from aha3d.appearance import scoring
+import select
+import signal
+import subprocess
+import sys
+import time
+
+from aha3d import owned_process
 from aha3d.io import read, signature, write
+from aha3d.runtime import gpu_lease_fds
 
 POLICY = 'rgb_native_crop_no_mask'
+INTEGRITY_ERRORS = ('Crop input changed', 'Crop raster mismatch')
 
 def metrics_runtime(config):
     runtime = config.get('runtime', {})
@@ -38,23 +47,27 @@ def image_binding(path):
                                          inode=stat.st_ino, device=stat.st_dev))
 
 
+class _PacketError(ValueError):
+    """A validation failure specific to one crop packet."""
+
+
 def validate_packet(packet):
     from PIL import Image
     if packet.get('preprocessing',{}).get('policy') != POLICY:
-        raise ValueError('Unsupported crop preprocessing')
-    if packet['incumbent'] not in packet['candidates']:raise ValueError('Missing current best')
-    if set(packet.get('incumbents',{}).values())-set(packet['candidates']):raise ValueError('Unknown per-root incumbent')
+        raise _PacketError('Unsupported crop preprocessing')
+    if packet['incumbent'] not in packet['candidates']:raise _PacketError('Missing current best')
+    if set(packet.get('incumbents',{}).values())-set(packet['candidates']):raise _PacketError('Unknown per-root incumbent')
     size=None
     for binding in [packet['source'],*packet['candidates'].values()]:
-        if image_binding(binding['path']) != binding: raise ValueError('Crop input changed')
+        if image_binding(binding['path']) != binding: raise _PacketError('Crop input changed')
         with Image.open(binding['path']) as im:
             if size is None:size=im.size
-            if im.size!=size:raise ValueError('Crop raster mismatch')
+            if im.size!=size:raise _PacketError('Crop raster mismatch')
     for root,box in packet['regions'].items():
         if box is None:continue
         if (len(box)!=4 or any(type(v)!=int for v in box) or not
                 (0<=box[0]<box[2]<=size[0] and 0<=box[1]<box[3]<=size[1])):
-            raise ValueError('Invalid source-linked bounds: '+root)
+            raise _PacketError('Invalid source-linked bounds: '+root)
     return size
 
 def metric_deltas(value, incumbent):
@@ -78,12 +91,14 @@ def candidate_score_cache(out, packet, binding, runtime):
     """Per-candidate rows of one view, keyed by everything they depend on: the source and candidate image
     paths and file metadata, the regions, the crop policy and the scorer. A candidate scored in an earlier comparison of the same
     view (the incumbent, or an option compared again) reuses its exact rows instead of being scored again."""
+    from aha3d.appearance import scoring
     key=signature(dict(policy=POLICY,scorer=scoring.SCORER,runtime=runtime,source=packet['source'],
                        candidate=binding,regions=packet['regions']))
     return Path(out).parent.parent.parent/'by_candidate'/(key+'.json')
 
 def region_score_cache(out, packet, binding, runtime):
     """Rows shared by all region selections for one source and candidate pair."""
+    from aha3d.appearance import scoring
     key = signature(dict(policy=POLICY, scorer=scoring.SCORER, runtime=runtime,
                          source=packet['source'], candidate=binding))
     return Path(out).parent.parent.parent / 'by_candidate' / ('regions_' + key + '.json')
@@ -106,11 +121,13 @@ def _merge_region_scores(path, new_rows):
 
 
 def _source_clip_input(source, box):
+    from aha3d.appearance import scoring
     with source.crop(box) as crop:
         return scoring.clip_image_input(crop)
 
 
 def _candidate_inputs(source, candidate, box):
+    from aha3d.appearance import scoring
     with candidate.crop(box) as crop:
         clip_input = scoring.clip_image_input(crop)
         if min(crop.size) < 32:
@@ -122,6 +139,7 @@ def _candidate_inputs(source, candidate, box):
 def _score_candidate(source, path, missing, source_embeddings):
     from PIL import Image
     import torch
+    from aha3d.appearance import scoring
 
     rows = {}
     batch_size = scoring.CLIP_BATCH_SIZE
@@ -142,12 +160,14 @@ def _score_candidate(source, path, missing, source_embeddings):
     return rows
 
 
-def evaluate_crop_packet(packet, out, runtime):
+def evaluate_crop_packet(packet, out, runtime, *, load_models=None):
     """Evaluate one evidence packet, reusing scores and batching CLIP for the remaining regions."""
-    import os
     from PIL import Image
+    from aha3d.appearance import scoring
 
-    os.environ.update(cache_environment(runtime))
+    if load_models is None:
+        os.environ.update(cache_environment(runtime))
+        load_models = scoring.load
     validate_packet(packet)
     identities=dict(policy=POLICY, scorer=scoring.SCORER)
     regions = packet['regions']
@@ -178,7 +198,7 @@ def evaluate_crop_packet(packet, out, runtime):
 
     with ExitStack() as stack:
         if source_boxes:
-            scoring.load()
+            load_models()
             opened = stack.enter_context(Image.open(packet['source']['path']))
             source = stack.enter_context(opened.convert('RGB'))
             with ThreadPoolExecutor(PREPARE_THREADS) as pool:
@@ -206,12 +226,175 @@ def evaluate_crop_packet(packet, out, runtime):
         status='Appearance feedback only; scores do not establish source fidelity')
     write(out,result);return result
 
+
+def _skippable_packet_error(exc):
+    # JSON decoding, model loading and scoring can also raise ValueError.
+    return isinstance(exc, _PacketError) and str(exc) not in INTEGRITY_ERRORS
+
+
+def _serve(protocol, skip_failed_packets):
+    from aha3d.appearance import scoring
+
+    pinned = None
+
+    def evaluate(request):
+        out = Path(request['out'])
+        cached = out.exists()
+        if not cached or pinned is not None:
+            runtime = read(request['runtime'])
+            environment = cache_environment(runtime)
+            key = runtime | environment
+            if pinned is not None and pinned != key:
+                raise RuntimeError('Metrics worker scoring runtime changed')
+        if cached:
+            return dict(ok=True, cached=True)
+        packet = read(request['packet'])
+
+        def load_models():
+            nonlocal pinned
+            if pinned is None:
+                os.environ.update(environment)
+                scoring.load()
+                pinned = key
+
+        try:
+            evaluate_crop_packet(packet, out, runtime, load_models=load_models)
+        except ValueError as exc:
+            if not skip_failed_packets or not _skippable_packet_error(exc):
+                raise
+            print('Metric packet %s failed: %s' % (request['packet'], exc), file=sys.stderr, flush=True)
+            return dict(ok=False, fatal=False, skipped=True, error=str(exc))
+        return dict(ok=True)
+
+    for line in sys.stdin:
+        request = None
+        try:
+            request = json.loads(line)
+            response = evaluate(request)
+        except Exception as exc:
+            response = dict(ok=False, fatal=True, error=str(exc))
+        if isinstance(request, dict) and 'id' in request:
+            response['id'] = request['id']
+        print(json.dumps(response), file=protocol, flush=True)
+        if response.get('fatal'):
+            return 1
+    return 0
+
+
+class MetricsWorker:
+    """One synchronous scoring process for sequential packets under a GPU lease."""
+
+    def __init__(self, python, log, *, cwd=None, env=None, skip_failed_packets=False):
+        self.skip_failed_packets = skip_failed_packets
+        self._fatal = False
+        self._sequence = 0
+        command = [python, '-m', 'aha3d.workflow.appearance_metrics', '--worker']
+        if skip_failed_packets:
+            command.append('--skip-failed-packets')
+        command = owned_process.parent_bound_command(command, signal.SIGKILL)
+        self.log = Path(log)
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        with self.log.open('a') as stream:
+            self.process = subprocess.Popen(command, cwd=cwd, env={**os.environ, **(env or {})},
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stream,
+                start_new_session=True, pass_fds=gpu_lease_fds())
+
+    def _exchange(self, request, timeout, cancel):
+        child = self.process
+        if cancel is None:
+            cancel = owned_process.cancel_event.get()
+        deadline = time.monotonic() + owned_process.capped(timeout)
+        data = memoryview((json.dumps(request) + '\n').encode())
+        line = bytearray()
+        # Readiness only promises some bytes. Bound partial writes and partial replies too.
+        while not line.endswith(b'\n'):
+            if cancel is not None and cancel.is_set():
+                raise CancelledError()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError('Metrics worker timed out')
+            wait = min(remaining, .1) if cancel is not None else remaining
+            if data:
+                if select.select([], [child.stdin], [], wait)[1]:
+                    sent = os.write(child.stdin.fileno(), data[:select.PIPE_BUF])
+                    data = data[sent:]
+            elif select.select([child.stdout], [], [], wait)[0]:
+                chunk = os.read(child.stdout.fileno(), 65536)
+                if not chunk:
+                    raise RuntimeError('Metrics worker closed the protocol stream')
+                line.extend(chunk)
+        response = json.loads(line)
+        if not isinstance(response, dict) or response.get('id') != request['id']:
+            raise RuntimeError('Invalid metrics worker response ID')
+        return response
+
+    def evaluate(self, packet_path, runtime_path, out_path, *, timeout=3600, cancel=None):
+        self._sequence += 1
+        request = dict(id=self._sequence, packet=str(packet_path), runtime=str(runtime_path), out=str(out_path))
+        try:
+            response = self._exchange(request, timeout, cancel)
+        except BaseException as exc:
+            self.close(abort=True)
+            if isinstance(exc, (OSError, ValueError)):
+                raise RuntimeError(f'Metrics worker protocol error: {exc}') from exc
+            raise
+        match response:
+            case {'ok': True}:
+                return 'ok'
+            case {'ok': False, 'fatal': False, 'skipped': True, 'error': str()} if self.skip_failed_packets:
+                return 'skipped'
+            case {'ok': False, 'fatal': True, 'error': str(error)}:
+                self._fatal = True
+                self.close()
+                if error in INTEGRITY_ERRORS:
+                    raise ValueError(error)
+                raise RuntimeError(error)
+            case _:
+                self.close(abort=True)
+                raise RuntimeError('Invalid metrics worker response')
+
+    @owned_process.interruptible_signals(defer=True)
+    def close(self, abort=False):
+        child = self.process
+        if child.stdout.closed:
+            return
+        try:
+            with child.stdout, ExitStack() as cleanup:
+                # Descendants can still hold the GPU lease after the leader exits.
+                cleanup.callback(owned_process._stop, child, grace=1)
+                child.stdin.close()
+                if not abort:
+                    code = child.wait(timeout=10)
+                    if code != 0 and not self._fatal:
+                        raise RuntimeError(f'Metrics worker exited with code {code}; see {self.log}')
+        except subprocess.TimeoutExpired as exc:
+            if not abort and not self._fatal:
+                raise RuntimeError(f'Metrics worker timed out on shutdown; see {self.log}') from exc
+        except OSError:
+            if not abort and not self._fatal:
+                raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close(abort=exc_type is not None)
+
+
 if __name__=='__main__':
     p=argparse.ArgumentParser()
-    p.add_argument('--jobs',type=Path)
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--jobs', type=Path)
+    mode.add_argument('--worker', action='store_true')
     p.add_argument('--skip-failed-packets', action='store_true')
     p.add_argument('--packet');p.add_argument('--runtime');p.add_argument('--out')
     a=p.parse_args()
+    if a.worker:
+        # Reserve the original pipe for replies before importing any scorer code.
+        with os.fdopen(os.dup(1), 'w', buffering=1) as protocol:
+            os.dup2(2, 1)
+            sys.stdout = sys.stderr
+            sys.exit(_serve(protocol, a.skip_failed_packets))
     if a.jobs:
         for job in read(a.jobs):
             if Path(job['out']).exists():
@@ -219,11 +402,11 @@ if __name__=='__main__':
             packet, runtime = read(job['packet']), read(job['runtime'])
             try:
                 evaluate_crop_packet(packet, Path(job['out']), runtime)
-            except (ValueError, RuntimeError) as exc:
-                if not a.skip_failed_packets or str(exc) in ('Crop input changed', 'Crop raster mismatch'):
+            except ValueError as exc:
+                if not a.skip_failed_packets or not _skippable_packet_error(exc):
                     raise
                 print('Metric packet %s failed: %s' % (job['packet'], exc), flush=True)
     else:
         if not (a.packet and a.runtime and a.out):
-            p.error('--packet, --runtime, and --out are required unless --jobs is set')
+            p.error('--packet, --runtime, and --out are required unless --jobs or --worker is set')
         evaluate_crop_packet(read(a.packet),Path(a.out),read(a.runtime))

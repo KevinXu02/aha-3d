@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from aha3d.appearance.appearance_blender import controls, resolve_material_targets
 from aha3d.appearance.source_texture import MATERIAL_SURFACE_TYPES
 from aha3d.io import read, write
+from aha3d.procedural.materials_blender import FrozenInlineFootprints
 
 
 def group_key(name):
@@ -171,6 +172,7 @@ def configure(scene, spec):
 
 
 def run_lights(scene, out, *, fit_emissions=True):
+    FrozenInlineFootprints(scene)
     elements = light_elements(scene, fit_emissions=fit_emissions)
     records = []
     fixed = shape = None

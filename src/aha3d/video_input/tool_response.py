@@ -14,7 +14,7 @@ FIELDS = ('status', 'reason', 'instruction', 'candidate', 'before', 'parent',
     'untracked', 'issue_count', 'counts', 'top_issues', 'detail_status',
     'selected_issue_count', 'selected_object_count', 'selected_ids', 'physics_proposals',
     'baseline', 'reason_closed', 'active_episode', 'root_ids', 'changes', 'impact_scope', 'diagnostic_decision',
-    'requested_bundle', 'requested_checks', 'check_scope', 'evidence_receipt', 'selected_evidence', 'changed_objects', 'diagnostic_issue')
+    'requested_bundle', 'requested_checks', 'check_scope', 'evidence_receipt', 'selected_evidence', 'changed_objects', 'diagnostic_issue', 'edit_feedback')
 
 
 def _metrics(metrics):
@@ -72,8 +72,8 @@ def _result(value):
             if 'impact_scope' in value and isinstance(nested, dict):
                 # Forward the child summary once. The wrapper already carries the scope and indexed cards.
                 summary = _result(nested.get('result', nested))
-                for field in ('diagnostic_summary', 'diagnostic_issue', 'diagnostic_schedule', 'icp'):
-                    if field in summary:
+                for field in ('diagnostic_summary', 'diagnostic_issue', 'diagnostic_schedule', 'icp', 'edit_feedback'):
+                    if field in summary and (field != 'edit_feedback' or field not in out):
                         out[field] = summary[field]
             else:
                 out[key] = observation(nested) if isinstance(nested, dict) and 'receipt' in nested else _result(nested)

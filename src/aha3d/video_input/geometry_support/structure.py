@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from aha3d import json_query
-from aha3d.video_input import shell_review_context
+from aha3d.video_input import agent_policy, shell_review_context, wall_geometry
 
 from aha3d.engine.decision import DecisionError, STRING, INTEGER, array, ask_payload, strict_object
 from aha3d.engine.geometry import compile_script
@@ -55,6 +55,23 @@ MODEL = 'gpt-6.1-sol'
 HERE = Path(__file__).resolve().parent
 
 
+def effort(config, name):
+    shell = config.get('shell_stage') or {}
+    if name.startswith(('structure_patch_review', 'd0_shell_review_')):
+        review = shell.get('review_reasoning_effort')
+        if review is not None:
+            return review
+        override = shell.get('reasoning_effort')
+        if override is not None:
+            return 'low' if override == 'low' else 'medium'
+        base = config.get('reasoning_effort', 'high')
+        return 'low' if base == 'low' else 'medium'
+    override = shell.get('reasoning_effort')
+    if override is not None:
+        return override
+    return config.get('reasoning_effort', 'high')
+
+
 class Stage:
     def __init__(self, config, data, out, root, thread):
         self.config, self.data = config, data
@@ -89,7 +106,8 @@ class Stage:
                 '. Correct only the reported input issue; continue using the same source evidence.') if errors else ''
             try:
                 return ask_payload(self.thread, call, prompt + correction, schema,
-                    images=images, validate=validate, model=self.config.get('shell_model', MODEL))
+                    images=images, validate=validate, model=self.config.get('shell_model', MODEL),
+                    effort=effort(self.config, name))
             except DecisionError:
                 failed = next((c for c in self.thread.state.get('calls', []) if c['name'] == call), None)
                 if not failed or failed.get('status') != 'rejected': raise
@@ -145,22 +163,39 @@ def correction_slots(config, data):
 
 def check_corrections(layout,config):
     parts={p['id']:p for p in layout['parts']}
+    def measured(identity):
+        part = parts.get(identity)
+        return (part and part['kind'] == 'wall' and not wall_geometry.is_polyline(part)
+                and part['plane_source'] in ('multiview_depth', 'perpendicular_depth'))
+
+    for identity in config.get('preserve_measured_plane_ids', []):
+        if not measured(identity) or parts[identity]['plane_source'] != 'multiview_depth':
+            raise ValueError('Preserving a measured plane requires a fitted straight wall: ' + identity)
     for correction in config.get('structure_corrections',[]):
         if not isinstance(correction,dict): continue
         for identity in correction.get('required_part_ids',[]):
             if identity not in parts:
                 raise ValueError('User correction requires structural part '+identity)
         for identity in correction.get('required_fitted_part_ids',[]):
-            if parts.get(identity,{}).get('plane_source') not in ('multiview_depth','perpendicular_depth'):
+            if not measured(identity):
                 raise ValueError('User correction requires a confirmed measured plane: '+identity)
         for key in ('distinct_wall_pairs','nonorthogonal_wall_pairs'):
             for a,b in correction.get(key,[]):
                 if a not in parts or b not in parts or parts[a]['kind']!='wall' or parts[b]['kind']!='wall':
                     raise ValueError('User correction needs both distinct wall IDs '+a+', '+b)
                 for identity in (a,b):
-                    if np.linalg.norm(np.subtract(*parts[identity]['xy']))<1e-4:
+                    if wall_geometry.total_length(parts[identity]['xy'])<1e-4:
                         raise ValueError('User-corrected wall collapsed: '+identity)
-                cosine=abs(float(np.dot(parts[a]['normal'],parts[b]['normal'])))
+                left, right = parts[a], parts[b]
+                if wall_geometry.is_polyline(left) or wall_geometry.is_polyline(right):
+                    joins = [(i,j) for i in (0,-1) for j in (0,-1) if left['xy'][i] == right['xy'][j]]
+                    if len(joins) != 1:
+                        raise ValueError(f'Need one unambiguous shared endpoint for {a} and {b}')
+                    normals = [wall_geometry.inward_normals(p['xy'], p.get('normal'))[i]
+                               for p,i in zip((left,right), joins[0])]
+                else:
+                    normals = [left['normal'], right['normal']]
+                cosine = abs(float(np.dot(*normals)))
                 if key=='distinct_wall_pairs' and cosine>=.99995:
                     raise ValueError('User-corrected angled wall was flattened into its neighbor: '+a+', '+b)
                 if key=='nonorthogonal_wall_pairs' and cosine<=.01:
@@ -170,6 +205,7 @@ def check_corrections(layout,config):
 def review_patches(stage, index, out):
     from aha3d.json_query import command as json_command
     patches = {f"{o['id']}:{v['slot']}":v for o in index['objects'] for v in o['views']}
+    contributing = {key:v for key,v in patches.items() if v['mask_status'] == 'accepted' and v.get('points')}
     schema = strict_object(dict(reviewed_patches=array(STRING), rejected_patches=array(
         strict_object(dict(id=STRING,slot=INTEGER,reason=STRING))), findings=array(STRING),limitations=array(STRING)))
     def validate(answer):
@@ -179,20 +215,27 @@ def review_patches(stage, index, out):
         if len(keys)!=len(set(keys)) or set(keys)-patches.keys():
             raise ValueError('Reject only distinct supplied structural patch IDs/slots')
         return answer
-    answer=stage.ask('structure_patch_review',
-        'Inspect the original source beside every patch/inlier overlay. A flat foreground cabinet, door, '
-        'whiteboard, frame or furniture is not an architectural plane merely because SAM3 and Pi3X agree. '
-        'Green points are retained predictions; orange are rejected points; yellow is the declared source patch. '
-        'Reject any patch whose accepted points actually lie on foreground or a different plane. '
-        'Unknown/hidden portions remain unknown. This review checks semantic identity, not independent GT. '
-        'Numerical support will be recomputed after your exclusions. Do not approve a wrong patch just to meet '
-        'numerical thresholds. List the card keys actually inspected in reviewed_patches. Available keys: '+json.dumps(list(patches)) +
-        '\nFor exact patch data query selected IDs/keys, not the full index: ' +
-        json_command(Path(out)/'index.json', '/objects', ['id', 'name', 'semantic_class'],
-                     python=stage.config['runtime']['python']) +
-        '; add --ids ID, use /objects/INDEX/views for view data, or --all for complete matching rows. Native files and object inspection remain available.',
-        schema, images=[v['patch_card'] for v in patches.values()], validate=validate)
-    validate(answer)
+    if contributing:
+        answer=stage.ask('structure_patch_review',
+            'Inspect the original source beside every patch/inlier overlay. A flat foreground cabinet, door, '
+            'whiteboard, frame or furniture is not an architectural plane merely because SAM3 and Pi3X agree. '
+            'Green points are retained predictions; orange are rejected points; yellow is the declared source patch. '
+            'Reject any patch whose accepted points actually lie on foreground or a different plane. '
+            'Unknown/hidden portions remain unknown. This review checks semantic identity, not independent GT. '
+            'Numerical support will be recomputed after your exclusions. Do not approve a wrong patch just to meet '
+            'numerical thresholds. List the card keys actually inspected in reviewed_patches. Available keys: '+json.dumps(list(contributing)) +
+            '\nFor exact patch data query selected IDs/keys, not the full index: ' +
+            json_command(Path(out)/'index.json', '/objects', ['id', 'name', 'semantic_class'],
+                         python=stage.config['runtime']['python']) +
+            '; add --ids ID, use /objects/INDEX/views for view data, or --all for complete matching rows. Native files and object inspection remain available.',
+            schema, images=[v['patch_card'] for v in contributing.values()], validate=validate)
+        validate(answer)
+        missing = sorted(contributing.keys() - set(answer['reviewed_patches']))
+        if missing:
+            answer['limitations'].append('Contributing patches omitted from review: ' + ', '.join(missing))
+    else:
+        answer = dict(reviewed_patches=[], rejected_patches=[], findings=[],
+                      limitations=['No accepted patches with points for source review.'])
     for rejection in answer['rejected_patches']:
         view=patches[f"{rejection['id']}:{rejection['slot']}"]
         view['mask_status']='rejected by source review: '+rejection['reason']
@@ -210,7 +253,7 @@ def prepare(config, data, out, root, thread=None):
     root, out = Path(root).resolve(), Path(out).resolve()
     model = config.get('shell_model', MODEL)
     config = dict(config, project_root=str(root), model=model, author_model=model,
-                  reasoning_effort='high', evidence_limits='log_only')
+                  evidence_limits='log_only')
     if not config.get('reference'):
         raise ValueError('Structural fitting needs a saved camera-aligned reference')
     object_context.validate_reference(data, config['reference'])
@@ -222,7 +265,9 @@ def prepare(config, data, out, root, thread=None):
     binding = dict(source=data.binding, reference=dict(path=config['reference'], file=file_record(config['reference'])),
                    structure_recovery_findings=config.get('structure_recovery_findings', []),
                    capture_camera_positions=config.get('capture_camera_positions', []),
-                   model=model, effort='high', model_budget=config.get('model_budget'),
+                   model=model, effort=effort(config, 'structure_inventory'), review_effort=effort(config, 'structure_patch_review'),
+                   save_raw_candidates=(config.get('shell_stage') or {}).get('save_raw_candidates', False),
+                   model_budget=config.get('model_budget'),
                    geometry_review_mode=config.get('geometry_review_mode','advisory'), structure_views=config.get('structure_views', 8),
                    structure_corrections=config.get('structure_corrections',[]),
                    preserve_measured_plane_ids=config.get('preserve_measured_plane_ids',[]),
@@ -232,7 +277,7 @@ def prepare(config, data, out, root, thread=None):
                    structure_seed=dict(path=seed['source'],files=seed['files']) if seed else None,
                    source_inventory_hints=hints,
                    producer={p.name: file_record(p) for p in (Path(__file__),Path(structure_patches.__file__),
-                             HERE/'structure_repair.py',Path(shell_fit.__file__),
+                             HERE/'structure_repair.py',Path(shell_fit.__file__),Path(wall_geometry.__file__),
                              Path(shell_review_context.__file__),Path(json_query.__file__))})
     bound = out / 'binding.json'
     write_frozen(bound, binding)
@@ -250,7 +295,7 @@ def prepare(config, data, out, root, thread=None):
             record = read(saved)
             accepted_layout(record)
             return record
-        reviewer = thread or CheckedThread(out / 'decisions', model=model, effort='high', transport='app-server',
+        reviewer = thread or CheckedThread(out / 'decisions', model=model, effort=config.get('reasoning_effort', 'high'), transport='app-server',
             budget=config.get('model_budget'), deadline_unix=config.get('geometry_deadline_unix'))
         from aha3d.video_input.reconstruction_scripts import configure_thread
         configure_thread(reviewer, config, root)
@@ -274,16 +319,18 @@ def prepare(config, data, out, root, thread=None):
                 sheets = [overview(data, small[i:i+12], out / ('overview_%02d.jpg' % i))
                           for i in range(0, len(small), 12)]
                 prompt = (
-                    'Prepare the architectural surface evidence needed for fitting: walls (one stable ID per physical plane/segment), '
-                    'floor, ceiling, and structural columns. Inspect furniture, doors/windows, appliances or fixtures '
-                    'whenever useful for occlusion and scale; the fitting objects table contains architectural surfaces. Do not combine perpendicular walls into a single shell ID. '
-                    'Use furniture=false and semantic_class wall/floor/ceiling/column. Give source-pixel '
-                    'photo_boxes for clear visible patches, ideally in two spatially separated cameras. '
-                    'Separate occluding furniture from visible surface patches. A wall split into separate '
-                    'image patches may share an identity across views when coplanarity is supported; disjoint '
-                    'patches in the same slot need separate inventory IDs to keep their masks distinct. '
-                    'Do not invent hidden structure; record uncertainty. Request more source slots whenever '
-                    'you need to resolve corners or identify another architectural plane. Overview thumbnails '
+                    'Focus on primary architectural surfaces: main walls, floor, ceiling and structural columns. '
+                    'Use furniture=false and semantic_class wall/floor/ceiling/column. Use one ID per physical '
+                    'wall. Keep distinct structural folds, substantial returns, protruding corner pilasters and '
+                    'boxed wall jogs (~8+ cm deep), deep recessed openings that shape the room, and '
+                    'user-required corrections. Do not split window headers, sills, narrow mullions '
+                    'or shallow door/window trim and reveals into separate walls. Openings are cut later with '
+                    'shell_opening using start/end arc lengths from the first interior vertex. '
+                    'Straight walls have two endpoints. A curved wall has 3+ ordered vertices and one ID. '
+                    'Give one clear visible source-pixel patch per slot, excluding foreground objects. Prefer '
+                    '2–3 well-separated cameras per surface from the initial selection (default 8), spanning '
+                    'the arc for curved walls. Request extra slots only if a primary wall or corner is absent '
+                    'or cannot be resolved there. Record uncertainty without inventing structure. Overview thumbnails '
                     'are for navigation: inspect native views with the provided tools or request additional views. '
                     'Pi3X points are predicted geometric evidence, not independent ground truth. '
                     'Native size: %s. Native slots: %s. Cameras: %s' % (
@@ -301,8 +348,6 @@ def prepare(config, data, out, root, thread=None):
                     prompt += ("\nReuse this same conversation's source overview and supplied native views when sufficient. "
                         'Only newly selected slots are attached now. Request any slot, including a supplied slot, or use native image tools '
                         'whenever reinspection is useful; there is no view/ack prerequisite.')
-                    plan['source_preloaded'] = True
-                    write(plan_path, plan)
 
                 def validate(value):
                     object_context.validate_objects(value['objects'], data)
@@ -332,10 +377,16 @@ def prepare(config, data, out, root, thread=None):
                 masks = structure_patches.run_masks(config, data, inventory['objects'], out / 'masks')
                 index = structure_patches.build_context(config, data, inventory['objects'], masks, context)
             # Report weak predicted support without preventing RGB-based authoring.
-            structure_patches.record_support(index,out/'pre_review_support')
+            reviewed = context/'reviewed_index.json'
+            patch_review = None
+            if reviewed.exists():
+                index = read(reviewed)
+                patch_review = read(context/'patch_review.json')
+            clouds, evidence = structure_patches.evidence_state(index)
+            if patch_review is None:
+                structure_patches.record_support(index, out/'pre_review_support', clouds, evidence)
             required_slots=correction_slots(config,data)
             plan['selected']=list(dict.fromkeys([*plan['selected'],*required_slots]))
-            write(plan_path,plan)
             if seed:
                 # The new thread must see full native room context BEFORE judging
                 # whether a cropped planar patch is wall or a foreground object.
@@ -344,17 +395,20 @@ def prepare(config, data, out, root, thread=None):
                     'the source patches. No previous scene/layout is supplied. Inventory: '+
                     json.dumps(inventory)+'\nCameras: '+json.dumps(source_cameras(data,plan['selected'])),
                     strict_object(dict(observation=STRING)),images=[data.frames[s]['path'] for s in plan['selected']])
-            reviewed=context/'reviewed_index.json'
-            if reviewed.exists():
-                index=read(reviewed); patch_review=read(context/'patch_review.json')
-            else:
-                index,patch_review=review_patches(stage,index,context)
-            support=structure_patches.record_support(index,out)
+            attached = agent_policy.supplied_images(reviewer.state)
+            plan['source_preloaded'] = all(
+                str(Path(data.frames[s]['path']).resolve()) in attached for s in plan['selected'])
+            write(plan_path, plan)
+            if patch_review is None:
+                index, patch_review = review_patches(stage, index, context)
+                if patch_review['rejected_patches']:
+                    clouds, evidence = structure_patches.evidence_state(index)
+            support = structure_patches.record_support(index, out, clouds, evidence)
             # Existing implementation resolves measured planes, reviews native camera
             # previews, requests extra source views, and reports predicted-plane conflicts.
             from .structure_repair import fit_policy
             with fit_policy(config,data,support['evidence']):
-                record = shell_fit.prepare(stage, index, plan, stage.measurements())
+                record = shell_fit.prepare(stage, plan, stage.measurements(), clouds, evidence)
             layout=shell_fit.load(record)
             check_corrections(layout,config)
             path=Path(record['path'])
@@ -376,16 +430,25 @@ def prepare(config, data, out, root, thread=None):
 
 def merged_objects(objects, layout):
     """Install exact structural declarations without requiring furniture inventory."""
+    if not isinstance(objects, list):
+        raise ValueError('objects must be a list of objects')
     parts = {p['id']: p for p in layout['parts']}
     result = {p['id']: dict(id=p['id'], semantic_class=p['kind'], name=p['id'].replace('_', ' '))
               for p in layout['parts']}
     seen = set()
     for obj in objects:
-        identity = obj['id']
+        if not isinstance(obj, dict):
+            raise ValueError('Each root declaration must be an object')
+        identity = obj.get('id')
+        if not isinstance(identity, str):
+            raise ValueError('Use distinct stable lower_snake_case root IDs')
         if identity in seen:
             raise ValueError('Duplicate declared root: ' + identity)
         seen.add(identity)
-        kind = shell_fit.kind(obj['semantic_class'])
+        semantic_class = obj.get('semantic_class')
+        if not isinstance(semantic_class, str):
+            raise ValueError('Each root needs semantic_class and name')
+        kind = shell_fit.kind(semantic_class)
         if identity in parts and kind != parts[identity]['kind']:
             raise ValueError('Cannot relabel a locked structural root: ' + identity)
         if kind and identity not in parts:
@@ -416,7 +479,17 @@ def build(config, data, request, out, root, previous=None, *, shell):
                 raise ValueError('Parent ' + key + ' changed')
         if previous['source'] != data.binding:
             raise ValueError('Parent source binding differs')
-    objects = merged_objects(request.get('objects', previous['objects'] if previous else []), layout)
+    if 'objects' in request:
+        if 'add_objects' in request or 'update_objects' in request:
+            raise ValueError('Supply either objects or incremental add_objects/update_objects, not both')
+        declarations = request['objects']
+    elif previous:
+        declarations = agent_tools.resolve_edit_objects(previous, request)
+    else:
+        if 'add_objects' in request or 'update_objects' in request:
+            raise ValueError('add_objects and update_objects require an existing parent candidate')
+        declarations = []
+    objects = merged_objects(declarations, layout)
     from aha3d.video_input.reconstruction_scripts import build_source
     script = compile_script(build_source(request))
     out.mkdir(parents=True, exist_ok=True)

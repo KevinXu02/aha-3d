@@ -64,5 +64,7 @@ def run(spec, out):
                 limitations='One evaluated frame. Collision depth is the deepest sampled interior witness. '
                             'Open components have no containment test. A surface crossing can lack a depth '
                             'and witness. People and structure-structure collision pairs are excluded. '
-                            'Support samples cast along world -Z regardless of structural working-up. '
+                            'escape_vector_m is a single-witness nearest-surface world hint. '
+                            'suggested_delta_z_m is a sampled world-Z hint from downward rays, '
+                            'independent of structural working-up. Neither guarantees a collision-free pose. '
                             'The checker does not retain support hit coordinates.')

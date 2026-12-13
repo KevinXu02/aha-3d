@@ -79,6 +79,9 @@ Return the requested JSON operation after using tools; native tool calls need no
     if isinstance(getattr(thread,'directory',None),(str,Path)):
         context_file=Path(thread.directory)/'reconstruction_context.json'
         write(context_file,config)
+    instructions += ('\nInside build(ctx), use `from aha3d.blender.soft_furnishings import pillow_craft, cloth_drape`. '
+                     'Build the supports first, then call pillow_craft(ctx, item) for pillows, cushions and bolsters '
+                     'or cloth_drape(ctx, item) for throws, curtains and other draped fabrics.')
     instructions += ('\nBuilt-in helper specs (? marks optional JSON keys). Use the commands and spec keys below. '
                      'Read source when extending a helper. Completed runs write result.json in NEW_OUTPUT.')
     for helper in ('preview_compare', 'contact_report', 'pillow_craft', 'cloth_drape', 'scene_query'):
@@ -91,9 +94,6 @@ Return the requested JSON operation after using tools; native tool calls need no
             instructions += '\n' + helper_command + ' ' + shlex.join([
                 'run', '--' + runtime_name, str(executable), *extra, '--script', str(script), '--spec', 'SPEC.json', '--out', 'NEW_OUTPUT'])
             instructions += '\n' + helper + ': ' + builtin['quick_reference']
-    instructions += ('\nFor pillows/cushions/bolsters prefer pillow_craft (broad seat+backrest contact patches, no single-edge sofa tipping); '
-                     'for curtains/sheers/duvets/bedspreads/throws/tablecloths/runners prefer cloth_drape '
-                     '(callable in build(ctx) directly or via tools/reconstruction_scripts/{pillow_craft,cloth_drape}.py + adopt_scene).')
     instructions += ('\nRun preview_compare, contact_report and Blender commands in the foreground.'
                      '\nJOB WAITING: start each exec cell with // @exec: {"yield_time_ms": 60000}. '
                      'Set yield_time_ms: 30000 in every tools.exec_command and tools.write_stdin call. '

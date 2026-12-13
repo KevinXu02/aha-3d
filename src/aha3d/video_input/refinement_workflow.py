@@ -4,7 +4,7 @@ from pathlib import Path
 import copy
 from aha3d.io import read,write,file_record
 from . import agent_tools,refinement_session as session,refinement_diagnostics as diagnostics
-from . import coverage_queue,refinement_views,repair_priorities,refinement_basis,shell_fit
+from . import coverage_queue,inventory_placement,refinement_views,repair_priorities,refinement_basis,shell_fit
 from aha3d.video_input.geometry_support import audit
 from aha3d.video_input.geometry_support import feedback
 
@@ -45,6 +45,8 @@ def summary(config, data, state, findings=None):
     placement = audit.get('placement')
     if parallel and placement:
         placement = {k: placement[k] for k in ('status', 'counts', 'report', 'since_parent') if k in placement}
+    elif placement:
+        placement = dict(placement, hint_note=inventory_placement.HINT_NOTE)
     if findings is None:
         findings = quality_findings(state, current)
     base['configured_rounds'] = config.get('max_refinement_rounds')

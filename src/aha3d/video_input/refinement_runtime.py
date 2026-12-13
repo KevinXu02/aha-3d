@@ -1,6 +1,6 @@
 """Host integration for autonomous revisions and recoverable diagnostic hooks."""
 from collections import Counter, defaultdict
-from . import change_feedback, diagnostic_choice
+from . import change_feedback, diagnostic_choice, edit_feedback
 from .bounds_projection import project
 from pathlib import Path
 from aha3d.io import read, write, file_record
@@ -96,7 +96,7 @@ def remember(state,receipt,path):
     outer = receipt['result']
     metadata = outer.get('feedback') or (outer.get('diagnostics') or {}).get('result') or outer
     result = dict(result)
-    for key in ('impact_scope', 'diagnostic_decision', 'requested_bundle', 'requested_checks', 'check_scope', 'selected_evidence', 'changed_objects', 'evidence_receipt'):
+    for key in ('impact_scope', 'diagnostic_decision', 'requested_bundle', 'requested_checks', 'check_scope', 'selected_evidence', 'changed_objects', 'evidence_receipt', 'edit_feedback'):
         if key in metadata: result[key] = metadata[key]
         elif key in outer: result[key] = outer[key]
     child = metadata.get('diagnostics', {}).get('result', {})
@@ -121,7 +121,7 @@ def diagnose(config,data,state,request,out,root, *, changed=None):
     return receipt
 
 
-def selected_diagnostics(config, data, state, candidate, parent, request, out, root, *, phase, field='diagnostic_decision'):
+def selected_diagnostics(config, data, state, candidate, parent, request, out, root, *, phase, field='diagnostic_decision', persist=True):
     """Offer a cheap scope and execute only an explicit local selection."""
     out = Path(out)
     choice = diagnostic_choice.validate(request.get(field), slot_count=len(data.frames) if data is not None else None)
@@ -163,7 +163,8 @@ def selected_diagnostics(config, data, state, candidate, parent, request, out, r
             if key in state['observation']['result']: result[key] = state['observation']['result'][key]
     receipt = dict(operation='diagnostic_choice', request=dict(candidate=candidate, before=parent, phase=phase),
                    candidate_id=read(candidate)['candidate_id'], result=result, artifacts=artifacts)
-    remember(state, receipt, out/'receipt.json')
+    if persist:
+        remember(state, receipt, out/'receipt.json')
     return receipt
 
 
@@ -229,12 +230,29 @@ def comparison_rois(state,parent,candidate,data):
     return baseline
 
 
-def after_edit(config,data,state,parent,candidate,request,out,root):
+def after_edit(config, data, state, parent, candidate, request, out, root):
+    out = Path(out)
     choice = request.get('diagnostic_decision') or {}
     baseline = comparison_rois(state, parent, candidate, data) if choice.get('decision') == 'trigger' else {}
     receipt = selected_diagnostics(config, data, state, candidate, parent,
-        dict(request, baseline_rois=baseline), out, root, phase='after_edit')
+        dict(request, baseline_rois=baseline), out, root, phase='after_edit', persist=False)
     freeze_rois(state, candidate)
+    revision = session.initialize(state)['revisions'].get(candidate, {})
+    change_report = revision.get('change_report') or {}
+    affected_ids = revision.get('affected_ids') or []
+    fb_path = out / 'edit_feedback.json'
+    try:
+        fb = edit_feedback.build_feedback(state, parent, candidate, request, change_report, receipt,
+                                          affected_ids=affected_ids)
+        write(fb_path, fb)
+        receipt['artifacts'][str(fb_path)] = file_record(fb_path)
+        receipt['result']['edit_feedback'] = edit_feedback.compact_feedback(fb, report_path=str(fb_path))
+    except BudgetStop:
+        raise
+    except Exception as error:
+        receipt['artifacts'].pop(str(fb_path), None)
+        receipt['result']['edit_feedback'] = dict(status='unavailable', reason=edit_feedback._short_error(error))
+    remember(state, receipt, out / 'receipt.json')
     return receipt
 
 

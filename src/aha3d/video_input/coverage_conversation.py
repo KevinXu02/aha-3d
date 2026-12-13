@@ -1,21 +1,31 @@
 """Native conversation handoff at a completed coverage group boundary."""
-from . import coverage_queue, source_inventory
-from .fixed_inputs import diagnostic_frame_directory, diagnostic_frame_path, diagnostic_inputs, diagnostic_scale
+from pathlib import Path
+
+from . import coverage_queue, inventory_placement, source_inventory
+from .fixed_inputs import diagnostic_inputs
 from .reconstruction_scripts import native_render_entry
 from .refinement_diagnostics import AUTO_IMAGE_LIMIT
 
 # The last native response's input includes its context, unlike cumulative billing.
 ROTATE_AT_INPUT_TOKENS = 180_000
+EPISODE_ROTATE_AT_INPUT_TOKENS = 100_000
+
+WORKER_FINISH = (
+    'After completing all required visual and diagnostic review, disposition every assigned ID. '
+    'If the current verified candidate is ready for final selection and no further inspection is needed, '
+    'close and finish in one call with update_coverage(..., close=true, finish=true, reason=...). '
+    'Otherwise call update_coverage(close=true) separately and continue reviewing, use end_refinement/finish '
+    'later, or use stop_partial for unresolved work.')
 
 
-def large_history(thread):
+def large_history(thread, limit=ROTATE_AT_INPUT_TOKENS):
     native = getattr(thread, 'state', None)
     calls = native.get('calls', []) if isinstance(native, dict) else []
     if not calls or not calls[-1].get('attempts'):
         return False
     attempt = calls[-1]['attempts'][-1]
     usage = attempt.get('observed_transport_usage') or attempt.get('usage') or {}
-    return (usage.get('input_tokens') or 0) >= ROTATE_AT_INPUT_TOKENS
+    return (usage.get('input_tokens') or 0) >= limit
 
 
 def switch(state, directory, reviewer=None):
@@ -36,7 +46,8 @@ def switch(state, directory, reviewer=None):
 
 def rotate(state, reviewer, number, boundary):
     """A new controller owns its next receipt and snapshot, never earlier deliveries."""
-    if state.get('coverage_assignment') or not large_history(reviewer):
+    limit = EPISODE_ROTATE_AT_INPUT_TOKENS if boundary == 'episode' else ROTATE_AT_INPUT_TOKENS
+    if state.get('coverage_assignment') or not large_history(reviewer, limit):
         return
     directory = f'coverage_decisions/{boundary}_{number:05d}'
     if boundary != 'group':
@@ -76,8 +87,10 @@ def _authoring_frame(record, candidate):
         return frame
     # A structural edit can carry the frame in its candidate without a shell_layout binding.
     summary = {key: value for key, value in frame.items() if key != 'parts'}
-    summary.update(path=candidate, json_pointer='/authoring_frame', parts_omitted=True, parts_count=len(frame['parts']),
+    summary.update(path=candidate, json_pointer='/authoring_frame', parts_omitted=True,
                    note='Full shell part polygons omitted; read path#/authoring_frame before shell-polygon-dependent edits.')
+    if 'parts' in frame:
+        summary['parts_count'] = len(frame['parts'])
     return summary
 
 
@@ -86,24 +99,7 @@ def _sources(state, record, scope):
     return [r for r in coverage['objects'] if scope.intersection(r['model_root_ids'])]
 
 
-def source_previews(data, directory, slots):
-    # Keep tiny attachments at native size despite Blender's four-pixel minimum.
-    if min(data.size) >= 4:
-        data = diagnostic_inputs(data, directory)
-    return [data.frames[s]['path'] for s in slots]
-
-
-def preview_sources(data, directory, sources):
-    """Resolve cached preview names to slots and native paths without opening the images."""
-    size, _ = diagnostic_scale(data.size)
-    if size == data.size or min(data.size) < 4:
-        return {}
-    folder = diagnostic_frame_directory(directory, size)
-    return {str(diagnostic_frame_path(data.frames[slot], folder).resolve()): (slot, native)
-            for slot, native in sources.items()}
-
-
-def startup(state, data, config, out, candidate, record, *, materialize=True):
+def assignment_source_slots(state, data, record):
     assigned = set(state['coverage_assignment'])
     source_slots = {i: [] for i in sorted(assigned)}
     for row in _sources(state, record, assigned):
@@ -112,9 +108,23 @@ def startup(state, data, config, out, candidate, record, *, materialize=True):
     for i, slots in source_slots.items():
         slots.extend(state['parent_diagnostics'].get(i, {}).get('slots', []))
         source_slots[i] = list(dict.fromkeys(s for s in slots if type(s) is int and 0 <= s < len(data.frames)))
-    # One primary view per root before filling the preview from the remaining slots.
-    slots = list(dict.fromkeys([v[0] for v in source_slots.values() if v] +
-                               [s for v in source_slots.values() for s in v]))[:AUTO_IMAGE_LIMIT]
+    # One primary view per root before filling the attachment list from the remaining slots.
+    candidates = [v[0] for v in source_slots.values() if v] + [s for v in source_slots.values() for s in v]
+    slots_by_path = {}
+    for slot in dict.fromkeys(candidates):
+        path = str(Path(data.frames[slot]['path']).resolve())
+        slots_by_path.setdefault(path, slot)
+    return source_slots, list(slots_by_path.values())[:AUTO_IMAGE_LIMIT]
+
+
+def assignment_photos(data, config, slots):
+    """Keep native slot selection and camera bindings, resize only the attached RGB."""
+    photos = diagnostic_inputs(data, config['_diagnostic_frames'])
+    return [photos.frames[s]['path'] for s in slots]
+
+
+def startup(state, data, config, out, candidate, record):
+    source_slots, slots = assignment_source_slots(state, data, record)
     packet = dict(candidate=candidate, scene=record['scene'], scripts_latest_first=state['assignment_scripts'],
                   script_note='Open scene for the merged or adopted geometry. Base and edit scripts describe recorded contributions.',
                   adopted_from=record.get('native_submission', {}).get('path'),
@@ -122,18 +132,17 @@ def startup(state, data, config, out, candidate, record, *, materialize=True):
                   authoring_contract=str(out/'preparation/authoring_contract.json'),
                   native_render_entry=native_render_entry(config, config.get('project_root', out)),
                   source_slots=source_slots, image_order=slots, source_views=str(out/'source_views.json'),
-                  source_image_note=('Initial attachments are 720p previews (short edge at most 720 pixels). '
-                                     'Full-resolution native photos are indexed in source_views.'),
                   parent_instructions=state['parent_instructions'], parent_diagnostics=state['parent_diagnostics'], parent_findings=state['parent_findings'],
                   reference_policy='Parent diagnostics are read-only references. No inherited receipt authority or visual review. Run diagnose for your own receipt.',
+                  completion=WORKER_FINISH,
                   calls=dict(edit_scene={'candidate':candidate, 'instructions':'describe edit', 'script_path':'absolute build(ctx) file',
                                          'edit_scope':{'targets':['assigned ID']}},
                              adopt_scene={'candidate':candidate, 'scene':'new saved .blend', 'edit_scope':{'targets':['assigned ID']}},
                              update_coverage={'candidate':candidate, 'dispositions':[{'id':'assigned ID','status':'accepted',
-                                              'issue':'specific issue','reason':'source basis'}], 'close':True},
+                                              'issue':'specific issue','reason':'source basis'}], 'close':True,
+                                              'finish':True, 'reason':'review complete, ready for selection'},
                              end_refinement={'candidate':candidate,'reason':'assigned group closed'}))
-    directory = config.get('_diagnostic_frames') or out / 'diagnostic_frames'
-    return packet, source_previews(data, directory, slots) if materialize and slots else []
+    return packet, assignment_photos(data, config, slots)
 
 
 def child_context(state, out, record, workflow, findings):
@@ -173,7 +182,7 @@ def child_context(state, out, record, workflow, findings):
                  for i in sorted(scope) if rows.get(i, {}).get('status') == 'supported')
 
     current_report = state['object_audit'][candidate].get('placement', {}).get('report')
-    provenance = dict(candidate=candidate, report=current_report, exceptions={})
+    provenance = dict(candidate=candidate, report=current_report, exceptions={}, hint_note=inventory_placement.HINT_NOTE)
     placement = {}
     for i in sorted(scope):
         if measured := rows.get(i, {}).get('placement'):
@@ -213,10 +222,11 @@ def context(state, data, config, out, q, record, workflow, findings):
     slots = sorted(s for s in slots if 0 <= s < len(data.frames))
     audit = state.get('object_audit', {}).get(candidate, {})
     objects = audit.get('objects', {})
-    provenance = dict(candidate=candidate, report=audit.get('placement', {}).get('report'), exceptions={})
+    provenance = dict(candidate=candidate, report=audit.get('placement', {}).get('report'), exceptions={},
+                      hint_note=inventory_placement.HINT_NOTE)
     assigned = {i: dict(item, placement=_placement_entry(i, item['placement'], provenance))
                 for i, item in coverage['assigned'].items()}
-    placements = {i: _placement_entry(i, objects.get(i, {}).get('placement'), provenance)
+    placements = {i: _placement_entry(i, objects.get(i, {}).get('placement'), provenance, contact_scope=None)
                   for i in sorted(neighbors - ids)}
     packet = dict(candidate=candidate, selected=workflow['session']['selected'], coverage=dict(coverage, assigned=assigned),
                   roots=[r for r in record['objects'] if r['id'] in scope],
@@ -242,8 +252,7 @@ def context(state, data, config, out, q, record, workflow, findings):
         valid_slots = [roi['slot'] for roi in crops[i] if roi['slot'] in slots]
         if valid_slots:
             representative.setdefault(i, valid_slots[0])
-    representative_slots = sorted(set(representative.values()))
-    return packet, scoped, representative_slots
+    return packet, scoped, [data.frames[s]['path'] for s in sorted(set(representative.values()))]
 
 
 def usage(main, workers):
@@ -258,7 +267,8 @@ def usage(main, workers):
     result['accounting_status'] = 'measured' if measured else 'reported' if result['accounting_available'] else 'partial'
     result['known_usage'] = {}
     for k in keys:
-        known = [u.get(k, u.get('known_usage', {}).get(k)) for u in all_usage]
+        known = [u.get(k, u.get('known_usage', {}).get(k, u.get('known_calls') if k == 'calls' else None))
+                 for u in all_usage]
         if all(isinstance(v, int) for v in known) and result['accounting_available']:
             result[k] = sum(known)
         if any(isinstance(v, int) for v in known):

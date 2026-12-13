@@ -17,8 +17,10 @@ program-fitted intensities (lighting_fit_0, lighting_N_fit).
 
 """
 import asyncio
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from collections import Counter, deque
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
 from functools import lru_cache
 import copy
 import json
@@ -26,8 +28,11 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import tempfile
+import threading
+from uuid import uuid4
 
-from aha3d import jobs
+from aha3d import jobs, owned_process
 from aha3d.oss_config import DEFAULT_APPEARANCE_MODEL
 from aha3d.io import file_record, now, read, signature, write
 from aha3d.core import process as shared
@@ -444,23 +449,87 @@ def _parallel_views(config, function, items):
 VIEW_INVENTORY = ('source_texture_blender', ['--inventory', '--render-baseline'])
 
 
-def prerender(root, config, state, slots, names, *, prepare_missing=True):
+def _split_prerender_slots(pending, *, candidate_count, gpu_count, max_batch=BATCH_VIEWS):
+    """Split one candidate's pending slots into contiguous multi-view jobs."""
+    n = len(pending)
+    if n < 2 or max_batch < 2:
+        return []
+    if gpu_count > 1:
+        per_candidate_gpus = max(1, (gpu_count + candidate_count - 1) // candidate_count)
+        k = max(min(per_candidate_gpus, n // 2), (n + max_batch - 1) // max_batch)
+        size, extra = divmod(n, k)
+        if size >= 2 and (n + k - 1) // k <= max_batch:
+            chunks = []
+            start = 0
+            for i in range(k):
+                end = start + size + (i < extra)
+                chunks.append(pending[start:end])
+                start = end
+            return chunks
+    # Leave a trailing singleton for ensure().
+    return [pending[i:i + max_batch] for i in range(0, n - 1, max_batch)]
+
+
+_producer_failure = ContextVar('aha3d_producer_failure', default=None)
+
+
+def _producer_step(function, *args):
+    """Signal failure before jobs.each waits for sibling renders or GPU admissions."""
+    try:
+        return function(*args)
+    except BaseException as exc:
+        fail = _producer_failure.get()
+        if fail is not None:
+            fail(exc)
+        raise
+
+
+def _render_chunks(config, slots, names, chunks, render, on_slot_done):
+    """Publish skipped artifacts immediately and dispatched ones only after all chunk receipts."""
+    if on_slot_done:
+        dispatched = {(slot, name) for name, chunk in chunks for slot in chunk}
+        for slot in slots:
+            for name in names:
+                if (slot, name) not in dispatched:
+                    on_slot_done(slot, name)
+
+    def run(job):
+        name, chunk = job
+        try:
+            _producer_step(render, name, chunk)
+        finally:
+            if on_slot_done:
+                for slot in chunk:
+                    on_slot_done(slot, name)
+
+    if chunks:
+        _parallel_views(config, run, chunks)
+
+
+def prerender(root, config, state, slots, names, *, prepare_missing=True, on_slot_done=None):
     """Make and render, up to `batch_views` per Blender process, the keyframe views of master candidates NAMES
     that no step has started at SLOTS (batch_views_blender: the same view scenes, receipts, inventories and
     renders as one make_view and one inventory job per view). They are recorded where make_view and the
     inventory job keep their outputs, so ensure() finds them; a view a batch did not finish is left to ensure().
-    Batches run in slot order first, then candidate order, so all candidates of the first slots finish first.
+    Batches are submitted in chunk order first, then candidate order.
     A batch registers its views in their keyframes' view states, so the missing view states of SLOTS are made
     first, as the callers' ensure() would make them."""
     import itertools
-    size = BATCH_VIEWS
-    if prepare_missing and size >= 2 and any(name != 'original' and name in state['candidates'] for name in names):
+    from aha3d.runtime import gpu_choices
+
+    def render(name, chunk):
+        _batch_views(root, config, state, name, chunk)
+
+    names = list(dict.fromkeys(names))
+    if BATCH_VIEWS < 2:
+        return _render_chunks(config, slots, names, [], render, on_slot_done)
+    if prepare_missing and any(name != 'original' and name in state['candidates'] for name in names):
         missing = [slot for slot in dict.fromkeys(slots)
                    if not (_work(config) / 'views' / ('s%02d' % slot) / 'state.json').exists()]
         if missing:
-            _parallel_views(config, lambda slot: view_state(root, config, state, slot, False), missing)
-    chunks = []
-    for name in dict.fromkeys(names) if size >= 2 else ():
+            _parallel_views(config, lambda slot: _producer_step(view_state, root, config, state, slot, False), missing)
+    pending_by_candidate = {}
+    for name in names:
         candidate = state['candidates'].get(name)
         if name == 'original' or candidate is None:
             continue
@@ -475,10 +544,20 @@ def prerender(root, config, state, slots, names, *, prepare_missing=True):
                     any(p.exists() for p in (scene, Path(str(scene) + '.json'), work / 'backend' / ('candidate_' + name))):
                 continue
             pending.append(slot)
-        chunks.append([(name, pending[i:i + size]) for i in range(0, len(pending), size) if len(pending[i:i + size]) > 1])
+        if len(pending) >= 2:
+            pending_by_candidate[name] = pending
+    active_candidates = len(pending_by_candidate)
+    lock = config.get('gpu_lock')
+    gpu_count = 1
+    if active_candidates and (not lock or '{gpu}' in str(lock)):
+        gpu_count = max(1, len(gpu_choices(config['runtime'])))
+    chunks = [
+        [(name, chunk) for chunk in _split_prerender_slots(
+            pending, candidate_count=active_candidates, gpu_count=gpu_count, max_batch=BATCH_VIEWS)]
+        for name, pending in pending_by_candidate.items()
+    ]
     jobs = [job for row in itertools.zip_longest(*chunks) for job in row if job is not None]
-    if jobs:
-        _parallel_views(config, lambda job: _batch_views(root, config, state, *job), jobs)
+    _render_chunks(config, slots, names, jobs, render, on_slot_done)
 
 
 def _batch_views(root, config, state, name, slots):
@@ -695,7 +774,7 @@ def comparison_render(config, state, st, slot, name, roots=None):
     return receipt['small_render']
 
 
-def render_regions(root, config, state, slots, names, roots=None):
+def render_regions(root, config, state, slots, names, roots=None, *, on_slot_done=None):
     """Render what the plans of keyframe SLOTS need of master candidates NAMES (_region_need) and no current receipt
     holds: per candidate one Blender process per GPU of the runtime (on a CPU-only runtime per CPU job place;
     regions_blender), run with _parallel. A view a process did not finish is left to ensure()."""
@@ -703,8 +782,9 @@ def render_regions(root, config, state, slots, names, roots=None):
     from aha3d.video_input import prefetch
     gpus = len(gpu_choices(config['runtime'])) if '{gpu}' in str(config.get('gpu_lock') or '') else 1
     gpus = gpus or cpu_job_places()
-    jobs = []
-    for name in dict.fromkeys(names):
+    jobs, needs = [], {}
+    names = list(dict.fromkeys(names))
+    for name in names:
         pending = []
         for slot in slots:
             st = read(_work(config) / 'views' / ('s%02d' % slot) / 'state.json')
@@ -714,15 +794,18 @@ def render_regions(root, config, state, slots, names, roots=None):
                 receipt = _covered_receipt(path, state['candidates'][name]['scene_file'], need)
                 prefetch.note_region_use(path, slot, name, bool(receipt))
                 if receipt is None:
-                    pending.append((slot, need))
+                    needs[slot, name] = need
+                    pending.append(slot)
         parts = min(gpus, len(pending))
         jobs += [(name, pending[k::parts]) for k in range(parts)]
-    if jobs:
-        _parallel_views(config, lambda job: _region_job(root, config, state, *job), jobs)
+
+    def render(name, chunk):
+        _region_job(root, config, state, name, [(slot, needs[slot, name]) for slot in chunk])
+
+    _render_chunks(config, slots, names, jobs, render, on_slot_done)
 
 
 def _region_job(root, config, state, name, pending, raise_on_failure=False):
-    import shutil
     from PIL import Image
     master = state['candidates'][name]
     frames = _frames(config)['frames']
@@ -730,52 +813,78 @@ def _region_job(root, config, state, name, pending, raise_on_failure=False):
     folder.mkdir(parents=True, exist_ok=True)
     attempt = folder / ('attempt_%02d' % (len(list(folder.glob('attempt_*'))) + 1))
     attempt.mkdir()
-    views = []
-    for slot, need in pending:
-        with Image.open(frames[slot]['path']) as photo:
-            size = photo.size
-        views.append(dict(slot=slot, frame=frames[slot]['timeline_frame'], size=list(size), regions=need['regions'],
-                          out=[str(attempt / ('s%02d_r%d.png' % (slot, k))) for k in range(len(need['regions']))],
-                          small=dict(percentage=need['small'], out=str(attempt / ('s%02d_small.png' % slot))) if need['small'] else None))
-    write(attempt / 'spec.json', dict(report=str(attempt / 'report.json'), views=views))
-    command = [config['runtime']['blender'], '-b', master['scene'], '-t', '8', '--python-exit-code', '1', '--python',
-               str(Path(root) / 'src/aha3d/video_input/regions_blender.py'), '--', str(attempt / 'spec.json')]
+    tmp = '/tmp' if Path('/tmp').is_dir() and os.access('/tmp', os.W_OK) else None
+    with tempfile.TemporaryDirectory(prefix='aha3d-regions-', dir=tmp) as directory:
+        staging = Path(directory)
+        views = []
+        for slot, need in pending:
+            with Image.open(frames[slot]['path']) as photo:
+                size = photo.size
+            crops = [str(staging / f's{slot:02d}_r{k}.png') for k in range(len(need['regions']))]
+            small = None
+            if need['small']:
+                small = dict(percentage=need['small'], out=str(staging / f's{slot:02d}_small.png'))
+            views.append(dict(slot=slot, frame=frames[slot]['timeline_frame'], size=list(size), regions=need['regions'],
+                              out=crops, small=small))
+        report = attempt / 'report.json'
+        write(attempt / 'spec.json', dict(report=str(report), views=views))
+        command = [config['runtime']['blender'], '-b', master['scene'], '-t', '8', '--python-exit-code', '1', '--python',
+                   str(Path(root) / 'src/aha3d/video_input/regions_blender.py'), '--', str(attempt / 'spec.json')]
+        failure = None
+        try:
+            base.run_gpu_blender(root, config, command, attempt / 'process.log', attempt / 'gpu_execution.json')
+        except shared.StageFailure as error:
+            failure = error
+        # Blender checkpoints the report after each slot, even if a later render fails.
+        done = read(report)['views'] if report.exists() else {}
+        for view in views:
+            slot = view['slot']
+            if str(slot) in done:
+                _publish_region_view(_region_dir(config, slot, name), master, view)
+            elif raise_on_failure and failure is None:
+                failure = ValueError('Region job did not finish view %d: %s' % (slot, attempt))
+        if raise_on_failure and failure is not None:
+            raise failure
+
+
+@contextmanager
+def _region_png(path):
+    temporary = path.with_name(f'.{path.stem}.{uuid4().hex}.tmp.png')
     try:
-        base.run_gpu_blender(root, config, command, attempt / 'process.log', attempt / 'gpu_execution.json')
-    except shared.StageFailure:
-        if raise_on_failure:
-            raise
-        return  # ensure renders the missing views
-    done = read(attempt / 'report.json')['views'] if (attempt / 'report.json').exists() else {}
-    for view in views:
-        if str(view['slot']) not in done:
-            if raise_on_failure:
-                raise ValueError('Region job did not finish view %d: %s' % (view['slot'], attempt))
-            continue
-        out = _region_dir(config, view['slot'], name)
-        out.mkdir(parents=True, exist_ok=True)
-        receipt = dict(master=master['scene'], master_file=master['scene_file'], frame=view['frame'], regions=view['regions'],
-                       small=None, small_render=None, render=None)
-        # Retire the old coverage before replacing its images. Timings stay with the job report.
-        (out / 'regions.json').unlink(missing_ok=True)
+        yield temporary
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _publish_region_view(out, master, view):
+    import shutil
+    from PIL import Image
+    out.mkdir(parents=True, exist_ok=True)
+    receipt = dict(master=master['scene'], master_file=master['scene_file'], frame=view['frame'], regions=view['regions'],
+                   small=None, small_render=None, render=None)
+    # Retire the old coverage before replacing its images. Timings stay with the job report.
+    (out / 'regions.json').unlink(missing_ok=True)
+    if view['small']:
+        with _region_png(out / 'small.png') as path:
+            shutil.copyfile(view['small']['out'], path)
+        receipt.update(small=view['small']['percentage'], small_render=str(out / 'small.png'))
+    if view['regions']:
+        # Black outside the regions; with a smaller frame, that frame enlarged (only the sheets show it there).
         if view['small']:
-            shutil.copyfile(view['small']['out'], out / 'small.png')
-            receipt.update(small=view['small']['percentage'], small_render=str(out / 'small.png'))
-        if view['regions']:
-            # Black outside the regions; with a smaller frame, that frame enlarged (only the sheets show it there).
-            if view['small']:
-                with Image.open(out / 'small.png') as image:
-                    canvas = image.convert('RGB').resize(tuple(view['size']), Image.BICUBIC)
-            else:
-                canvas = Image.new('RGB', tuple(view['size']))
-            for (x0, y0, x1, y1), path in zip(view['regions'], view['out']):
-                with Image.open(path) as image:
-                    if image.size != (x1 - x0, y1 - y0):
-                        raise ValueError('Region render size mismatch: ' + path)
-                    canvas.paste(image.convert('RGB'), (x0, y0))
-            canvas.save(out / 'render.png')
-            receipt['render'] = str(out / 'render.png')
-        write(out / 'regions.json', receipt)
+            with Image.open(view['small']['out']) as image:
+                canvas = image.convert('RGB').resize(tuple(view['size']), Image.BICUBIC)
+        else:
+            canvas = Image.new('RGB', tuple(view['size']))
+        for (x0, y0, x1, y1), path in zip(view['regions'], view['out']):
+            with Image.open(path) as image:
+                if image.size != (x1 - x0, y1 - y0):
+                    raise ValueError('Region render size mismatch: ' + path)
+                canvas.paste(image.convert('RGB'), (x0, y0))
+        with _region_png(out / 'render.png') as path:
+            canvas.save(path)
+        receipt['render'] = str(out / 'render.png')
+    write(out / 'regions.json', receipt)
 
 
 def _small_photo(config, slot, small):
@@ -810,7 +919,8 @@ def _packet(view, st, phase, options, incumbent, runtime, renders=None, regions=
 
 
 METRICS_TIMEOUT = 3600  # seconds one scorer process may take
-METRICS_SPLIT = 12  # fewest packets worth a scorer process of their own on another GPU of the runtime
+METRICS_IDLE_SECONDS = 15.0
+METRICS_SPLIT = 12  # target packets per scorer once rendering finishes
 
 
 def _metric_env(root, runtime):
@@ -823,19 +933,143 @@ def _metric_env(root, runtime):
     return env
 
 
+def _stream_metrics(root, config, phase, allow_missing_views, produce, prepare):
+    """Producers publish complete slots. Only the coordinator launches scorers and reserves first packets."""
+    from aha3d.runtime import cuda_admission_modes, gpu_choices, gpu_env, metrics_slot, producer_scope
+    from aha3d.workflow.appearance_metrics import MetricsWorker
+
+    runtime = config['appearance_metrics']
+    folder = _work(config) / 'metrics'
+    lock = config.get('gpu_lock')
+    gpus = gpu_choices(config['runtime'])
+    parent_cancel = owned_process.cancel_event.get()
+    stop = threading.Event()
+    changed = threading.Condition()
+    prepared, ready = {}, deque()
+    producers_active = True
+    failure = None
+    remaining = running = launched = 0
+
+    def fail(exc):
+        nonlocal failure
+        with changed:
+            if failure is None:
+                failure = exc
+                stop.set()
+                changed.notify_all()
+
+    def publish(slot):
+        nonlocal remaining
+        if stop.is_set():
+            return
+        try:
+            item = prepare(slot)
+            if item is None:
+                return
+            packets = [p for p in item[2] if not Path(p['out']).exists()]
+            with changed:
+                prepared[slot] = item
+                ready.extend(packets)
+                remaining += len(packets)
+                changed.notify_all()
+        except BaseException as exc:
+            fail(exc)
+
+    def render():
+        nonlocal producers_active
+        owned_process.cancel_event.set(stop)
+        _producer_failure.set(fail)
+        try:
+            # Join preparation (including fallback ensure calls) before dropping render demand.
+            with producer_scope(), ThreadPoolExecutor(max_workers=max(WORKERS, group_workers(config))) as preparers:
+                _producer_step(produce, lambda slot: preparers.submit(copy_context().run, publish, slot))
+        except BaseException as exc:
+            fail(exc)
+        finally:
+            with changed:
+                producers_active = False
+                changed.notify_all()
+
+    def score(index, packet):
+        nonlocal remaining, running
+        retire = threading.Event()
+
+        def on_yield():
+            with changed:
+                retire.set()
+                changed.notify_all()
+
+        started = False
+        try:
+            with metrics_slot(lock, gpus, cancel=stop, yieldable=True, on_yield=on_yield) as gpu:
+                if stop.is_set() or retire.is_set():
+                    return
+                with MetricsWorker(runtime['python'], folder / f'{phase}_{index}.log', cwd=root,
+                                   env=_metric_env(root, runtime) | gpu_env(gpu),
+                                   skip_failed_packets=allow_missing_views) as worker:
+                    if stop.is_set() or retire.is_set():
+                        return
+                    started = True
+                    while True:
+                        worker.evaluate(packet['path'], packet['runtime'], packet['out'],
+                                        timeout=METRICS_TIMEOUT, cancel=stop)
+                        with changed:
+                            remaining -= 1
+                            changed.wait_for(lambda: ready or not producers_active or retire.is_set() or stop.is_set(),
+                                             timeout=METRICS_IDLE_SECONDS)
+                            if retire.is_set() or stop.is_set() or not ready:
+                                return
+                            packet = ready.popleft()
+        except BaseException as exc:
+            fail(exc)
+        finally:
+            if not started:
+                # Back off outside the lease and queue lock if the broker retires us on grant.
+                stop.wait(.1)
+            with changed:
+                if not started and not stop.is_set():
+                    ready.appendleft(packet)
+                running -= 1
+                changed.notify_all()
+
+    capacity = None
+    with ThreadPoolExecutor(max_workers=1 + max(1, len(gpus))) as pool:
+        try:
+            pool.submit(copy_context().run, render)
+            while True:
+                with changed:
+                    if stop.is_set() or not (producers_active or ready or running):
+                        break
+                    if parent_cancel is not None and parent_cancel.is_set():
+                        raise CancelledError()
+                    if ready and capacity is not None:
+                        target = (int(capacity >= 2) if producers_active else
+                                  min(capacity, math.ceil(remaining / METRICS_SPLIT)))
+                        while ready and running < target:
+                            running += 1
+                            pool.submit(copy_context().run, score, launched, ready.popleft())
+                            launched += 1
+                    if not ready or capacity is not None:
+                        changed.wait(timeout=.1 if parent_cancel is not None else None)
+                        continue
+                # Query modes only on first demand, without holding up completion callbacks.
+                capacity = max(1, len(cuda_admission_modes(gpus))) if '{gpu}' in str(lock) else 1
+        except BaseException as exc:
+            fail(exc)
+    if failure is not None:
+        raise failure
+    return prepared
+
+
 def view_metrics(root, config, state, slots, options, incumbent, roots=None, *, gains=False, allow_missing_views=False):
-    """CLIP/LPIPS of every option at every keyframe view: the lighting views are rendered first (batched) and the
-    others as their plans need (small_frame, render_regions), then all packets are scored in one process and GPU
-    slot, or, with several GPUs (a gpu_lock with {gpu}), split over up to one scorer process per GPU (every packet is
-    scored on its own, so the values are the same)."""
-    from aha3d.runtime import gpu_choices, gpu_env, gpu_slot
+    """Stream complete keyframe packets to persistent scorers, then aggregate in request order."""
     state['agent']['compares'] = state['agent'].get('compares', 0) + 1
     phase = 'agent_compare_%02d' % state['agent']['compares']
     _save(config, state)
     options = list(dict.fromkeys([incumbent, *options]))
     runtime = config['appearance_metrics']
     plan = _plan(config)
-    regional = [s for s in slots if s not in lighting_views(plan)]
+    regional = set(slots).difference(lighting_views(plan))
 
     def prepare(slot):
         """The packets of keyframe SLOT: one, or at a region view one of its planned roots and one of its big roots in
@@ -873,8 +1107,11 @@ def view_metrics(root, config, state, slots, options, incumbent, roots=None, *, 
             packets.append(_packet(view, st, phase, options, incumbent, runtime, {n: receipts[n]['small_render'] for n in options},
                                    {r: small_box(regions[r], size, small[1]) for r in big}, _small_photo(config, slot, small)))
         return slot, view, packets
+
     view_errors = []
     allow_missing_views |= gains
+    pending = {slot: set(options) for slot in slots}
+    guard = threading.Lock()
 
     def local_view(function, slot):
         try:
@@ -882,45 +1119,47 @@ def view_metrics(root, config, state, slots, options, incumbent, roots=None, *, 
         except (ValueError, shared.StageFailure) as exc:
             if not allow_missing_views or not _local_fit_view_failure(exc):
                 raise
-            view_errors.append(dict(slot=slot, error=str(exc)))
+            with guard:
+                view_errors.append(dict(slot=slot, error=str(exc)))
             return None
 
-    if allow_missing_views:
-        slots = [s for s, ready in zip(slots, _parallel_views(
-            config, lambda s: local_view(lambda k: view_state(root, config, state, k, render=False), s), slots)) if ready]
-        regional = [s for s in regional if s in slots]
-        prerender(root, config, state, [s for s in slots if s not in regional], options, prepare_missing=False)
-    else:
-        prerender(root, config, state, [s for s in slots if s not in regional], options)
-        if regional:
-            _parallel_views(config, lambda slot: view_state(root, config, state, slot, render=False), regional)
-    if regional:
-        render_regions(root, config, state, regional, options, roots=roots)
-    prepared = [item for item in _parallel_views(config, lambda s: local_view(prepare, s), list(slots))
-                if item is not None]
-    jobs = [dict(packet=p['path'], runtime=p['runtime'], out=p['out']) for _, _, packets in prepared for p in packets
-            if not Path(p['out']).exists()]
-    if jobs:
-        folder = _work(config) / 'metrics'
-        gpus = gpu_choices(config['runtime']) if '{gpu}' in str(config.get('gpu_lock') or '') else [None]
-        parts = max(1, min(len(gpus), len(jobs) // METRICS_SPLIT))
-        def score(name, part):
-            write(folder / (name + '_jobs.json'), part)
-            with gpu_slot(config.get('gpu_lock'), gpu_choices(config['runtime'])) as gpu:
-                shared.execute_process([runtime['python'], '-m', 'aha3d.workflow.appearance_metrics',
-                                        *(['--skip-failed-packets'] if allow_missing_views else []),
-                                        '--jobs', folder / (name + '_jobs.json')],
-                                       folder / (name + '.log'), cwd=root, timeout=METRICS_TIMEOUT, env=_metric_env(root, runtime) | gpu_env(gpu))
-        if parts == 1:
-            score(phase, jobs)
-        else:
-            _parallel_views(config, lambda k: score('%s_%d' % (phase, k), jobs[k::parts]), list(range(parts)))
+    def produce(submit):
+        def settled(slot, name):
+            with guard:
+                pending[slot].remove(name)
+                complete = not pending[slot]
+            if complete:
+                submit(slot)
+
+        def inventory(slot):
+            return local_view(lambda s: view_state(root, config, state, s, render=False), slot)
+
+        def render(is_regional):
+            batch = [s for s in pending if (s in regional) == is_regional]
+            if not batch:
+                return
+            if is_regional or allow_missing_views:
+                states = _parallel_views(config, lambda s: _producer_step(inventory, s), batch)
+                batch = [s for s, item in zip(batch, states) if item]
+            if is_regional:
+                render_regions(root, config, state, batch, options, roots=roots, on_slot_done=settled)
+            else:
+                prerender(root, config, state, batch, options, prepare_missing=not allow_missing_views,
+                          on_slot_done=settled)
+
+        _parallel(lambda regional: _producer_step(render, regional), [False, True])
+
+    prepared = _stream_metrics(root, config, phase, allow_missing_views, produce, lambda s: local_view(prepare, s))
     values = {}
-    for slot, view, packets in prepared:
+    for slot in slots:
+        if slot not in prepared:
+            continue
+        _, _, packets = prepared[slot]
         values[slot] = {name: {} for name in options}
         for p in packets:
             if allow_missing_views and not Path(p['out']).is_file():
-                view_errors.append(dict(slot=slot, packet=str(p['path']), error='Metric packet did not score'))
+                with guard:
+                    view_errors.append(dict(slot=slot, packet=str(p['path']), error='Metric packet did not score'))
                 continue
             value = read(p['out'])
             if value['packet'] != p['packet']:

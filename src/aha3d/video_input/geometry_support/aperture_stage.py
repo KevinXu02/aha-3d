@@ -19,6 +19,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[4]
 sys.path[:0] = [str(ROOT), str(ROOT / 'src')]
 from aha3d.io import file_record, read, write
+from aha3d.video_input import wall_geometry
 
 EDGES = ('start', 'end', 'bottom', 'top')
 DECLARATION_PROMPT = '''Identify source-visible door, passage and window apertures
@@ -31,8 +32,8 @@ boundary pixel samples in at least two translated camera views. Hidden rough
 construction cuts behind trim are not observable and are not requested. The
 visible inside frame/reveal edge that bounds the clear opening is valid evidence;
 outer decorative trim, the swung door leaf, furniture, reflections and corridor
-rear walls are not the aperture boundary. start/end mean the wall's xy[0]/xy[1]
-direction, not image left/right. Declare edge_planes for each boundary: front
+rear walls are not the aperture boundary. start/end are inner arc lengths from xy[0] along
+the straight (2 points) or curved (3+ points) wall in listed order. Declare edge_planes for each boundary: front
 for the source-facing fitted wall plane, back only for a visibly supported
 stationary rear reveal edge at the modeled wall thickness. Do not use a swung
 leaf, corridor wall or invented pixel to force a bound. Projection uses the
@@ -101,7 +102,11 @@ def canonical(openings):
             for k, rows in sorted(openings.items()) if rows}
 
 
-def ray_plane(data, wall, slot, pixels, *, support_plane='front'):
+def _world_from_parts(layout):
+    return np.asarray(layout.get('structural_frame', {}).get('world_from_parts', np.eye(4)))
+
+
+def ray_plane(data, wall, slot, pixels, *, support_plane='front', layout=None):
     if type(slot) is not int or not 0 <= slot < len(data.frames):
         raise ValueError('Aperture slot outside native source cohort')
     pixels = np.asarray(pixels, float)
@@ -109,25 +114,45 @@ def ray_plane(data, wall, slot, pixels, *, support_plane='front'):
             or not np.isfinite(pixels).all() or (pixels < 0).any()
             or (pixels >= np.asarray(data.size)).any()):
         raise ValueError('Aperture samples must lie in the original source raster')
-    a, b = np.asarray(wall['xy'], float)
-    tangent = (b-a) / np.linalg.norm(b-a)
-    normal = np.asarray(wall['normal'], float)
-    pose = data.pose(slot)
+    pose = np.linalg.solve(_world_from_parts(layout or {}), data.pose(slot))
     rays = np.c_[pixels, np.ones(len(pixels))] @ np.linalg.inv(data.K(slot)).T @ pose[:3, :3].T
-    denominator = rays[:, :2] @ normal
-    if np.any(np.abs(denominator) / np.linalg.norm(rays, axis=1) < .15):
-        raise ValueError('Grazing source ray cannot constrain aperture bounds')
     if support_plane not in ('front','back'):
         raise ValueError('Aperture edge support plane must be front or back')
     depth = float(wall['thickness']) if support_plane == 'back' else 0.0
     if not np.isfinite(depth) or (support_plane == 'back' and depth <= 0):
         raise ValueError('Back reveal needs a positive finite modeled wall thickness')
-    support_origin = a - normal * depth
-    distance = ((support_origin - pose[:2, 3]) @ normal) / denominator
-    if np.any(distance <= 0):
-        raise ValueError('Aperture boundary projects behind the source camera')
-    points = pose[:3, 3] + distance[:, None] * rays
-    return np.c_[(points[:, :2] - a) @ tangent, points[:, 2]]
+    xy = np.asarray(wall['xy'], float)
+    arc = wall_geometry.arc_lengths(xy)
+    surface = wall_geometry.exterior(xy, depth, normal=wall.get('normal')) if depth else xy
+    segments = np.diff(surface, axis=0)
+    lengths = np.linalg.norm(segments, axis=1)
+    origin = pose[:3, 3]
+    result = []
+    for ray in rays:
+        hits = []
+        for i, length in enumerate(lengths):
+            if length < 1e-12:  # Collapsed exterior miter has no surface to intersect.
+                continue
+            a, b = surface[i:i+2]
+            n = segments[i, ::-1] * [-1, 1] / length
+            denominator = ray[:2] @ n
+            if abs(denominator) < 1e-12:
+                continue
+            distance = ((a - origin[:2]) @ n) / denominator
+            point = origin + distance * ray
+            fraction = (point[:2] - a) @ (b-a) / ((b-a) @ (b-a))
+            if (distance > 0 and -1e-9 <= fraction <= 1+1e-9 and
+                    wall['z'][0]-1e-9 <= point[2] <= wall['z'][1]+1e-9):
+                hits.append((distance, i, fraction, point[2], denominator))
+        if not hits:
+            raise ValueError('Aperture ray misses the finite wall surface')
+        nearest = min(h[0] for h in hits)
+        # Segment order breaks shared-vertex ties, including roundoff.
+        _, i, f, z, denom = next(h for h in hits if h[0] <= nearest + 1e-9)
+        if abs(denom) / np.linalg.norm(ray) < .15:
+            raise ValueError('Grazing source ray cannot constrain aperture bounds')
+        result.append((arc[i] + np.clip(f, 0, 1) * (arc[i+1]-arc[i]), np.clip(z, *wall['z'])))
+    return np.asarray(result)
 
 
 def fit(data, layout, declarations, *, tolerance=.055, baseline=.11):
@@ -163,7 +188,7 @@ def fit(data, layout, declarations, *, tolerance=.055, baseline=.11):
                 if not samples:
                     continue
                 support_plane = edge_planes.get(edge, 'front')
-                uv = ray_plane(data, wall, slot, samples, support_plane=support_plane)
+                uv = ray_plane(data, wall, slot, samples, support_plane=support_plane, layout=layout)
                 values = uv[:, 0 if edge in ('start', 'end') else 1]
                 measurements[edge].append(dict(slot=slot, median=float(np.median(values)),
                                                 values=values.tolist(), pixels=samples,
@@ -189,7 +214,7 @@ def fit(data, layout, declarations, *, tolerance=.055, baseline=.11):
                                         max_residual=float(residual), views=rows)
             bounds.append(value)
         start, end, bottom, top = bounds
-        length = float(np.linalg.norm(np.diff(np.asarray(wall['xy']), axis=0)))
+        length = wall_geometry.total_length(wall['xy'])
         if not (0 <= start < end <= length and wall['z'][0] <= bottom < top <= wall['z'][1]):
             raise ValueError(identity + ': fitted aperture leaves the locked wall bounds')
         result.append(dict(id=identity, wall_id=item['wall_id'], kind=item['kind'], bounds=bounds,
@@ -266,25 +291,26 @@ def overlays(data, layout, manifest, out):
         for item in manifest['apertures']:
             if slot not in item['slots']:
                 continue
-            a, b = np.asarray(walls[item['wall_id']]['xy']); tangent=(b-a)/np.linalg.norm(b-a)
-            left,right,bottom,top=item['bounds']
-            world=np.asarray([np.r_[a+tangent*u,z] for u,z in
-                              ((left,bottom),(right,bottom),(right,top),(left,top),(left,bottom))])
-            pose=data.pose(slot); local=(world-pose[:3,3])@pose[:3,:3]
-            if np.any(local[:,2]<=0):
-                raise ValueError('Aperture projection crosses behind an annotated camera')
-            pixels=local@data.K(slot).T; pixels=pixels[:,:2]/pixels[:,2:]
-            draw.line([tuple(p) for p in pixels],fill='#00ff80',width=4)
-            draw.text(tuple(pixels[0]),item['id']+' / '+item['wall_id'],fill='#ff0040')
-            if any(e.get('support_plane')=='back' for e in item['edges'].values()):
-                wall=walls[item['wall_id']]
-                rear=world.copy(); rear[:,:2]-=np.asarray(wall['normal'])*float(wall['thickness'])
-                rear_local=(rear-pose[:3,3])@pose[:3,:3]
-                if np.any(rear_local[:,2]<=0):
-                    raise ValueError('Back aperture projection crosses behind an annotated camera')
-                rear_pixels=rear_local@data.K(slot).T
-                rear_pixels=rear_pixels[:,:2]/rear_pixels[:,2:]
-                draw.line([tuple(p) for p in rear_pixels],fill='#0080ff',width=4)
+            wall = walls[item['wall_id']]
+            left, right, bottom, top = item['bounds']
+            arc = wall_geometry.arc_lengths(wall['xy'])
+            cuts = [left, *(s for s in arc if left < s < right), right]
+            skins = wall_geometry.interpolate(wall['xy'], wall['thickness'], cuts, normal=wall.get('normal'))
+            transform = _world_from_parts(layout)
+            pose = data.pose(slot)
+            back = any(e.get('support_plane') == 'back' for e in item['edges'].values())
+            for side, xy in enumerate(skins if back else skins[:1]):
+                outline = np.array([(*p, bottom) for p in xy] + [(*p, top) for p in xy[::-1]] + [(*xy[0], bottom)])
+                world = outline @ transform[:3,:3].T + transform[:3,3]
+                local = (world-pose[:3,3]) @ pose[:3,:3]
+                if np.any(local[:,2] <= 0):
+                    raise ValueError('Aperture projection crosses behind an annotated camera')
+                pixels = local @ data.K(slot).T
+                pixels = pixels[:,:2] / pixels[:,2:]
+                draw.line([tuple(p) for p in pixels], fill='#0080ff' if side else '#00ff80', width=4)
+                if not side:
+                    draw.text(tuple(pixels[0]), item['id']+' / '+item['wall_id'], fill='#ff0040')
+            if back:
                 draw.rectangle((5,5,600,34),fill='white')
                 draw.text((10,10),'Green: front | Blue: back | Red: source samples',fill='black')
             for edge in item['edges'].values():

@@ -103,6 +103,8 @@ def apply(shell, directives):
         seen.update((container,inset))
         if shell.parts[container]['kind']!='wall' or shell.parts[inset]['kind']!='ceiling':
             raise ValueError('Composite underside expects a wall container and ceiling inset')
+        if len(shell.parts[container]['xy']) > 2:
+            raise ValueError('Composite underside ownership is unsupported for polyline wall containers')
         if shell.openings.get(container):
             raise ValueError('Composite container cuts require a new ownership decomposition')
         # Restore canonical full prisms before applying this idempotent policy.

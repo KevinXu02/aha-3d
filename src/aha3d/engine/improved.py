@@ -270,7 +270,7 @@ class Author(geometry.Author):
     def object_masks(self, objects):
         """Accepted SAM3 photo masks (object_masks.py on one GPU, cached by the declared objects) and notes."""
         import numpy as np
-        from aha3d.runtime import gpu_choices, gpu_env, gpu_slot
+        from aha3d.runtime import gpu_choices, gpu_env, gpu_lease_fds, gpu_slot
         w, h = self.size
         rows, notes = [], {}
         for o in objects:
@@ -293,7 +293,8 @@ class Author(geometry.Author):
                 env = dict(self.env(), **gpu_env(gpu))
                 code = subprocess.run([sam['python'], '-I', HERE / 'object_masks.py', self.reference['input'],
                                        self.review_dir / ('sam3_%s_objects.json' % key), sam['checkpoint'], out],
-                                      cwd=self.root, env=env, stdout=stream, stderr=subprocess.STDOUT, timeout=1800).returncode
+                                      cwd=self.root, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                                      pass_fds=gpu_lease_fds(), timeout=1800).returncode
             if code or not out.with_suffix('.json').exists():
                 raise GeometryError('SAM3 object masks failed; see %s' % log)
         report = read(out.with_suffix('.json'))

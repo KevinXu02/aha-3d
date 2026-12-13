@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -379,32 +380,35 @@ def _cmd_run(args, root: Path) -> int:
         }, indent=2))
         return 0
 
+    from .gpu_broker import GpuBroker
     from .video_input.fixed_pipeline import run as run_video
 
-    result = run_video(pipeline_cfg, out_dir, root, stage=stage)
-    if result.get('status'):
-        # The stage stopped before producing a usable geometry handoff.
-        print(json.dumps(result, indent=2))
-        return 1
+    start_broker = rt_helpers.gpu_choices(runtime_cfg) and 'AHA3D_GPU_BROKER' not in os.environ
+    with GpuBroker(log_path=out_dir / 'gpu_broker_events.jsonl') if start_broker else nullcontext():
+        result = run_video(pipeline_cfg, out_dir, root, stage=stage)
+        if result.get('status'):
+            # The stage stopped before producing a usable geometry handoff.
+            print(json.dumps(result, indent=2))
+            return 1
 
-    if export_cfg.get('enabled'):
-        final_scene = (
-            (result.get('appearance') or {}).get('scene')
-            or (result.get('geometry') or {}).get('scene')
-        )
-        if not final_scene:
-            raise ValueError('Browser export requested, but no output scene was produced')
-        _export_browser(
-            Path(final_scene),
-            Path(export_cfg['out']),
-            runtime_cfg,
-            root,
-            bake_lighting=bool(export_cfg.get('bake_lighting', False)),
-            bake_indirect=bool(export_cfg.get('bake_indirect', False)),
-            no_albedo_bake=bool(export_cfg.get('no_albedo_bake', False)),
-            static=bool(export_cfg.get('static', False)),
-        )
-        result['browser_demo'] = str(Path(export_cfg['out']) / 'demo.html')
+        if export_cfg.get('enabled'):
+            final_scene = (
+                (result.get('appearance') or {}).get('scene')
+                or (result.get('geometry') or {}).get('scene')
+            )
+            if not final_scene:
+                raise ValueError('Browser export requested, but no output scene was produced')
+            _export_browser(
+                Path(final_scene),
+                Path(export_cfg['out']),
+                runtime_cfg,
+                root,
+                bake_lighting=bool(export_cfg.get('bake_lighting', False)),
+                bake_indirect=bool(export_cfg.get('bake_indirect', False)),
+                no_albedo_bake=bool(export_cfg.get('no_albedo_bake', False)),
+                static=bool(export_cfg.get('static', False)),
+            )
+            result['browser_demo'] = str(Path(export_cfg['out']) / 'demo.html')
 
     print(json.dumps(result, indent=2))
     return 0

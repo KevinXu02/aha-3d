@@ -4,6 +4,8 @@ import gpu
 from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix
 
+from aha3d.blender.workbench import graphics_metadata
+
 
 class Raster:
     def __init__(self, vertices, triangle_ids):
@@ -62,7 +64,6 @@ class Raster:
 
 
 def renderer():
-    return dict(engine='GPU_DEPTH_OBJECT_ID', graphics_renderer=gpu.platform.renderer_get(),
-        graphics_vendor=gpu.platform.vendor_get(), graphics_backend=gpu.platform.backend_type_get(),
+    return dict(engine='GPU_DEPTH_OBJECT_ID', **graphics_metadata(),
         depth='optical_axis_float32', id_filter='nearest_no_AA', raster='native_camera',
         occlusion='approximate_depth_lookup; all feature edges retained')

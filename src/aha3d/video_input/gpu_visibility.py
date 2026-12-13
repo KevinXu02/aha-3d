@@ -88,8 +88,9 @@ def inspect(shared,spec,out,cache=None, *, gpu_strokes=False):
         if missing:
             with np.load(saved['data']) as archive:
                 for name in missing:
-                    arrays[name] = archive[name]
-                    arrays[name].flags.writeable = False
+                    arr = archive[name]
+                    arr.flags.writeable = False
+                    arrays[name] = arr
         index = arrays['object_ids']
         k=np.asarray(view['K']);pose=np.asarray(view['c2w']);near,far=saved['near'],saved['far']
         active=[t for t in targets if view['slot'] in spec['per_target_slots'][t['id']]]
