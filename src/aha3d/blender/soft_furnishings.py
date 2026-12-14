@@ -520,299 +520,231 @@ def _clustered_grid(n, edge_power=1.38):
     return np.sign(t) * (1.0 - (1.0 - np.abs(t)) ** edge_power)
 
 
-def _build_sewn_pillow_local(kind, size_m, seed=0, upright=False):
-    """Build a watertight plush stuffed-fabric pillow with rounded border roll, soft corners, and continuous dome loft."""
-    w, h, thickness = map(float, size_m)
-    rng = random.Random(int(seed))
-    nu, nv, nb = 28, 28, 6
-    su = _clustered_grid(nu, 1.36)
-    sv = _clustered_grid(nv, 1.36)
+def _fabric_grid(points):
+    """Straight warp and weft, spaced by mean rest lengths along the two panel axes."""
 
-    if kind == 'seat_pad':
-        gusset_frac, dome_pow = 0.48, 0.38
-        waist_x, waist_y, ear_flare, corner_k = 0.004, 0.004, 0.0, 0.36
-        chop, belly_shift, loft_boost = 0.0, 0.0, 1.00
-    elif kind == 'bed_pillow':
-        gusset_frac, dome_pow = 0.115, 0.47
-        waist_x, waist_y, ear_flare, corner_k = 0.018, 0.018, 0.008, 0.58
-        chop = 0.008 if upright else 0.0
-        belly_shift = 0.15 if upright else 0.0
-        loft_boost = 1.28
-    elif kind == 'lumbar':
-        gusset_frac, dome_pow = 0.150, 0.49
-        waist_x, waist_y, ear_flare, corner_k = 0.016, 0.020, 0.008, 0.56
-        chop = 0.007 if upright else 0.0
-        belly_shift = 0.13 if upright else 0.0
-        loft_boost = 1.24
-    else:  # throw_pillow: plush rounded border roll, flat stable lower edge + soft crowned upper edge
-        gusset_frac, dome_pow = 0.185, 0.50
-        waist_x, waist_y, ear_flare, corner_k = 0.022, 0.022, 0.010, 0.52
-        chop = 0.010 if upright else 0.0
-        belly_shift = 0.16 if upright else 0.0
-        loft_boost = 1.30
+    def distance(axis):
+        lengths = np.linalg.norm(np.diff(points, axis=axis), axis=-1)
+        return np.r_[0., np.cumsum(lengths.mean(axis=1 - axis))]
 
-    phase1 = rng.uniform(0.0, 2.0 * math.pi)
-    phase2 = rng.uniform(0.0, 2.0 * math.pi)
-    chop_u0 = rng.uniform(-0.08, 0.08)
-    corner_phases = [rng.uniform(0.0, 2.0 * math.pi) for _ in range(4)]
-    ear_asym = [rng.uniform(-0.004, 0.004) for _ in range(4)]
-    amp = 0.0075 * thickness if kind != 'seat_pad' else 0.0020 * thickness
-    d_seam_norm = math.sqrt(2.020)
+    return np.stack(np.meshgrid(distance(1), distance(0)), axis=-1)
 
-    def panel_point(u, v, side_sign):
-        rc = abs(u) * abs(v)
-        # Smooth C^inf superellipse corner rounding eliminates 90-degree crisp paper spikes
-        s_corner = 1.0 / ((1.0 + corner_k * (u * u) * (v * v)) ** 0.25)
-        c_quad = (0 if u < 0 else 1) + (0 if v < 0 else 2)
-        ear = 1.0 + (ear_flare + ear_asym[c_quad]) * (u * u) * (v * v)
-        # Keep lower bearing edge (v < 0) non-rocking while giving upper crown (v > 0) soft outward stuffed fullness
-        top_crown_y = (-0.016 * max(0.0, v)) if (upright and kind != 'seat_pad') else 0.0
-        eff_wy = waist_y * (1.0 - 0.85 * max(0.0, v)) + top_crown_y
-        wx = (1.0 - waist_x * (1.0 - v * v)) * ear * s_corner
-        wy = (1.0 - eff_wy * (1.0 - u * u)) * ear * s_corner
-        px = 0.5 * w * u * wx
-        chop_dent = chop * math.exp(-((u - chop_u0) / 0.40) ** 2) * ((0.5 * (1.0 + v)) ** 5.0)
-        py = 0.5 * h * (v * wy - chop_dent)
 
-        a_u = max(0.0, 1.0 - u * u)
-        b_v = max(0.0, 1.0 - v * v)
-        edge_env = a_u * b_v
-        d_seam = min(1.0, ((a_u * b_v) / math.sqrt(a_u * a_u + b_v * b_v + 0.020)) * d_seam_norm)
-        # Blend ellipsoidal shoulder fullness near the border with continuous center-to-edge 3D pillow dome
-        w_sh = 0.44 if kind == 'throw_pillow' else 0.52
-        crown = w_sh * (d_seam ** dome_pow) + (1.0 - w_sh) * (edge_env ** 0.80)
-        belly = 1.0 - belly_shift * v
-        if upright and kind != 'seat_pad':
-            py -= 0.009 * h * edge_env
-        slouch_fwd = (0.014 * thickness * 0.5 * (1.0 - v) * crown) if (upright and kind != 'seat_pad') else 0.0
-        ear_curl = (0.006 * thickness * (u * u) * (v * v) * v) if kind != 'seat_pad' else 0.0
+def _fabric_quads(grid):
+    return np.stack((grid[:-1, :-1], grid[:-1, 1:], grid[1:, 1:], grid[1:, :-1]), axis=2).reshape(
+        (-1, 4) + grid.shape[2:])
 
-        gathers = 0.0
-        if kind != 'seat_pad':
-            for c_idx, (su_c, sv_c) in enumerate(((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0))):
-                r_d = 0.5 * ((1.0 - su_c * u) + (1.0 - sv_c * v))
-                q_d = 0.5 * ((1.0 - su_c * u) - (1.0 - sv_c * v))
-                phi = corner_phases[c_idx] + (0.0 if side_sign > 0 else 1.15)
-                gathers += 0.0018 * math.exp(-((r_d - 0.22) / 0.16) ** 2 - (q_d / 0.12) ** 2) * math.cos(
-                    2.0 * math.pi * q_d / 0.13 + phi
-                )
 
-        ripple = 0.0 if (not upright and side_sign < 0) else amp * (edge_env ** 1.3) * (
-            0.65 * math.sin(1.7 * u + 1.3 * v + phase1) + 0.35 * math.cos(2.3 * u - 1.5 * v + phase2)
-        )
-        corner_pinch = 1.0 - (0.24 if kind != 'seat_pad' else 0.10) * (rc ** 1.3)
-        eff_t = thickness * loft_boost
-        half_g = 0.5 * gusset_frac * thickness * corner_pinch
-        half_dome = 0.5 * (eff_t - gusset_frac * thickness)
-        pz = slouch_fwd + ear_curl + side_sign * (half_g + half_dome * crown * belly + crown * gathers + ripple)
-        return (px, py, pz)
+def _pack_fabric(islands):
+    """Stack cut pieces at one common texel density, retaining a gutter on every side."""
+    width = max(uv[..., 0].max() for uv in islands)
+    height = sum(uv[..., 1].max() for uv in islands)
+    scale = 0.96 / max(width, height)
+    offset = 0.01
+    for uv in islands:
+        uv *= scale
+        uv += (0.01, offset)
+        offset = uv[..., 1].max() + 0.02 / len(islands)
 
-    def _panel_side_val(d_ring, sign):
-        return sign * (0.25 + 0.75 * float(_smoothstep01(0.0, 4.0, float(d_ring))))
 
-    ring_stiff = {0: 1.0, 1: 0.55, 2: 0.22, 3: 0.06}
-    verts, uv_coords, seam_weights, panel_sides = [], [], [], []
-    front_idx = np.zeros((nu + 1, nv + 1), dtype=int)
-    for j, v in enumerate(sv):
-        for i, u in enumerate(su):
-            front_idx[i, j] = len(verts)
-            verts.append(panel_point(u, v, +1.0))
-            uv_coords.append((float(u), float(v)))
-            d_ring = min(i, nu - i, j, nv - j)
-            seam_weights.append(ring_stiff.get(d_ring, 0.0))
-            panel_sides.append(_panel_side_val(d_ring, +1.0))
+def _panel_folds(u, v, rng):
+    """Tapered tension folds with raised lips, running in from corners and seam gathers."""
+    folds = np.zeros_like(u)
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            x, y = 1 - sx * u, 1 - sy * v
+            d = (x + y) * 0.5
+            q = (x - y) * 0.5 - d * rng.uniform(-0.32, 0.32)
+            q += 0.027 * np.sin(8 * d + rng.uniform(0, math.tau))
+            s = q / (0.032 + 0.075 * d)
+            folds += (1.6 * s**2 - 1) * np.exp(-s**2 - ((d - 0.23) / 0.21)**2)
+    for along, across in ((u, v), (v, u)):
+        for side in (-1, 1):
+            d = 1 - side * across
+            for start in (-0.66, -0.29, 0.25, 0.65):
+                q = along - start - rng.uniform(-0.15, 0.15) + d * rng.uniform(-0.48, 0.48)
+                s = q / (rng.uniform(0.034, 0.063) + 0.07 * d)
+                folds += rng.uniform(0.32, 0.88) * (1.5 * s**2 - 1) * np.exp(
+                    -s**2 - ((d - 0.11) / rng.uniform(0.10, 0.24))**2)
+    return folds
 
-    perim_uv = (
-        [(i, 0) for i in range(nu)]
-        + [(nu, j) for j in range(nv)]
-        + [(i, nv) for i in range(nu, 0, -1)]
-        + [(0, j) for j in range(nv, 0, -1)]
-    )
-    n_perim = len(perim_uv)
-    front_ring = [int(front_idx[i, j]) for i, j in perim_uv]
 
-    back_idx = np.zeros((nu + 1, nv + 1), dtype=int)
-    for j in range(1, nv):
-        for i in range(1, nu):
-            back_idx[i, j] = len(verts)
-            verts.append(panel_point(su[i], sv[j], -1.0))
-            uv_coords.append((float(su[i]), float(sv[j])))
-            d_ring = min(i, nu - i, j, nv - j)
-            seam_weights.append(ring_stiff.get(d_ring, 0.0))
-            panel_sides.append(_panel_side_val(d_ring, -1.0))
-    for i, j in perim_uv:
-        back_idx[i, j] = len(verts)
-        verts.append(panel_point(su[i], sv[j], -1.0))
-        uv_coords.append((float(su[i]), float(sv[j])))
-        seam_weights.append(1.0)
-        panel_sides.append(-0.25)
-    back_ring = [int(back_idx[i, j]) for i, j in perim_uv]
+def _build_sewn_pillow_local(kind, size_m, seed=0, upright=False, *, flange_m=0., tufts=None):
+    """Two shaped panels joined by a single continuous welt, flange or boxed gusset."""
+    w, h, t = size_m
+    rng = random.Random(seed)
+    boxed = kind == 'seat_pad'
+    bed = kind == 'bed_pillow'
+    if tufts is not None:
+        cols, rows = tufts
+        if not all(type(n) is int and 1 <= n <= 8 for n in (cols, rows)):
+            raise ValueError('tufts must be [columns, rows] with counts from 1 to 8')
 
-    seam_rings = [front_ring]
-    if kind == 'seat_pad':
-        bead_base = 0.0025
-    elif kind == 'bed_pillow':
-        bead_base = min(0.0050, max(0.0036, 0.028 * thickness))
+    nu, nv = (2 * int(np.clip(round(dim * 42), 16, 26)) for dim in (w, h))
+    u, v = np.meshgrid(_clustered_grid(nu), _clustered_grid(nv))
+    r = min(0.0032, 0.025 * t, 0.012 * min(w, h))
+    inset = flange_m + 1.6 * r
+    a, b = w / 2 - inset, h / 2 - inset
+    corner = (u * v)**2
+    rounding = (0.046 if boxed else 0.041) * corner**4
+    waist = 0. if boxed else (0.029 if bed else 0.052)
+    x = a * u * (1 - rounding - waist * (1 - v*v))
+    y = b * v * (1 - rounding - waist * (1 - u*u))
+    phase = rng.uniform(0, math.tau)
+    mid = np.zeros_like(x)
+    if not boxed:
+        # Off-centre chop, curled ears and an uneven seam line under the weight of the fill.
+        chop = np.exp(-((u - rng.uniform(-0.14, 0.14)) / 0.29)**2) * ((1 + v) / 2)**5
+        if upright:
+            y -= b * (0.092 if kind == 'throw_pillow' else 0.048) * chop
+        mid = t * (0.021 * np.sin(4*u + phase) * np.cos(3*v) + 0.072 * corner * np.sin(2*u + 3*v + phase))
+        if upright:
+            mid += t * (0.036 * (1 - v*v) - 0.082 * chop)
+
+    edge = (1 - u*u) * (1 - v*v)
+    if boxed:
+        shoulder = ((1 - u**10) * (1 - v**10))**0.48
+        crown = 0.78 * shoulder + 0.22 * edge
+        half = 0.355 * t
     else:
-        bead_base = max(0.0045, 0.044 * thickness)
-    for k in range(1, nb):
-        frac = k / nb
-        angle = math.pi * frac
-        ps_ring = 0.25 * math.cos(angle)
-        ring = []
-        for p_i, (ii, jj) in enumerate(perim_uv):
-            pf = np.asarray(verts[front_ring[p_i]], dtype=float)
-            pb = np.asarray(verts[back_ring[p_i]], dtype=float)
-            rc = abs(su[ii]) * abs(sv[jj])
-            bulge = bead_base * (1.0 - (0.28 if kind != 'seat_pad' else 0.10) * (rc ** 1.3)) * math.sin(angle)
-            xy = (1.0 - frac) * pf[:2] + frac * pb[:2]
-            n_xy = xy / max(np.linalg.norm(xy), 1e-8)
-            z_val = 0.5 * (pf[2] - pb[2]) * math.cos(angle) + 0.5 * (pf[2] + pb[2])
-            ring.append(len(verts))
-            verts.append((float(xy[0] + bulge * n_xy[0]), float(xy[1] + bulge * n_xy[1]), float(z_val)))
-            uv_coords.append((float(su[ii]), float(sv[jj])))
-            seam_weights.append(1.0)
-            panel_sides.append(ps_ring)
-        seam_rings.append(ring)
-    seam_rings.append(back_ring)
+        shoulder = ((1 - u**4) * (1 - v**4))**0.55
+        crown = 0.62 * shoulder + 0.38 * edge**0.68
+        if upright:
+            crown *= 1 - 0.105 * v - 0.28 * chop
+        half = 1.65 * r
 
-    quads, quad_uvs, trim_slots = [], [], []
-    for j in range(nv):
-        for i in range(nu):
-            quads.append((int(front_idx[i, j]), int(front_idx[i + 1, j]),
-                          int(front_idx[i + 1, j + 1]), int(front_idx[i, j + 1])))
-            quad_uvs.append([
-                (0.02 + 0.46 * (0.5 * (su[ii] + 1.0)), 0.02 + 0.80 * (0.5 * (sv[jj] + 1.0)))
-                for ii, jj in ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1))
-            ])
-            trim_slots.append(0)
+    tuft = np.zeros_like(x)
+    if tufts is not None:
+        radius = min(0.31 * t, 0.52 * a / cols, 0.52 * b / rows)
+        for cy in (np.arange(rows) + 0.5) * 2 / rows - 1:
+            for cx in (np.arange(cols) + 0.5) * 2 / cols - 1:
+                dx, dy = a * (u - cx) / radius, b * (v - cy) / radius
+                d2 = dx**2 + dy**2
+                # A pinched centre and short radial puckers where stitches draw the cloth in.
+                pull = np.cos(5 * np.arctan2(dy, dx) + phase + cx - cy)
+                tuft += (0.15 + 0.041 * d2 * pull) * np.exp(-d2) + 0.077 * np.exp(-7 * d2)
 
-    for j in range(nv):
-        for i in range(nu):
-            quads.append((int(back_idx[i, j]), int(back_idx[i, j + 1]),
-                          int(back_idx[i + 1, j + 1]), int(back_idx[i + 1, j])))
-            quad_uvs.append([
-                (0.52 + 0.46 * (0.5 * (su[ii] + 1.0)), 0.02 + 0.80 * (0.5 * (sv[jj] + 1.0)))
-                for ii, jj in ((i, j), (i, j + 1), (i + 1, j + 1), (i + 1, j))
-            ])
-            trim_slots.append(0)
+    panels = []
+    for sign in (1, -1):
+        folds = _panel_folds(u, v, rng)
+        ripple = np.sin(4*u + phase) * np.cos(5*v - sign * phase)
+        loft = (0.52 if boxed else 0.56) * t
+        strength = 0.009 if boxed else 0.055
+        if bed:
+            strength *= 1.27 if upright or sign > 0 else 0.42
+        relief = t * (strength * folds + (0.003 if boxed else 0.014) * ripple)
+        height = half + (loft - half - t * tuft) * crown + relief * _smoothstep01(0, 0.14, edge)
+        panels.append(np.stack((x, y, mid + sign * height), axis=-1))
 
-    for k in range(nb):
-        r0, r1 = seam_rings[k], seam_rings[k + 1]
-        v0, v1 = 0.85 + 0.13 * (k / nb), 0.85 + 0.13 * ((k + 1) / nb)
-        for p in range(n_perim):
-            pn = (p + 1) % n_perim
-            quads.append((r0[p], r1[p], r1[pn], r0[pn]))
-            u0, u1 = 0.02 + 0.96 * (p / n_perim), 0.02 + 0.96 * ((p + 1) / n_perim)
-            quad_uvs.append([(u0, v0), (u0, v1), (u1, v1), (u1, v0)])
-            trim_slots.append(1)
+    # Trace the two panel boundaries counterclockwise. Each profile sample is (outset, height).
+    idx = np.arange(u.size).reshape(u.shape)
+    rim = np.r_[idx[0, :-1], idx[:-1, -1], idx[-1, :0:-1], idx[:0:-1, 0]]
+    uv = np.stack((u, v), axis=-1).reshape(-1, 2)
+    rim_uv = uv[rim]
+    direction = rim_uv**5
+    direction /= np.linalg.norm(direction, axis=1, keepdims=True)
+    if boxed:
+        lip = [(0., half), (0.85*r, half + 0.24*r), (1.55*r, half - 0.48*r),
+               (1.48*r, half - 1.36*r), (0.65*r, half - 1.92*r), (0.12*r, half - 2.1*r)]
+        profile = lip + [(1.1*r, 0.22*t), (1.48*r, 0.), (1.1*r, -0.22*t)] + [(d, -z) for d, z in reversed(lip)]
+        trim = [True] * 5 + [False] * 4 + [True] * 5
+    else:
+        lip = [(0., half), (0.16*r, 0.72*r)]
+        if flange_m:
+            lip += [(0.16*r + flange_m * f, 0.4*r) for f in (0.25, 0.55, 0.82)]
+        lip += [(flange_m + 0.57*r, 0.91*r), (flange_m + 1.32*r, 0.68*r)]
+        profile = lip + [(flange_m + 1.6*r, 0.)] + [(d, -z) for d, z in reversed(lip)]
+        trim = [abs(i - len(lip) + 0.5) < 2 for i in range(len(profile) - 1)]
 
-    return (
-        np.asarray(verts, dtype=float),
-        quads,
-        quad_uvs,
-        trim_slots,
-        np.asarray(uv_coords, dtype=float),
-        np.asarray(seam_weights, dtype=float),
-        np.asarray(panel_sides, dtype=float),
-    )
+    seam = []
+    for d, z in profile[1:-1]:
+        xy = panels[0].reshape(-1, 3)[rim, :2] + d * direction
+        curl = 0.18 * d * np.sin(5 * rim_uv[:, 0] + 4 * rim_uv[:, 1] + phase) if flange_m else 0.
+        seam.append(np.column_stack((xy, mid.flat[rim] + z + curl)))
+    verts = np.vstack([p.reshape(-1, 3) for p in panels] + seam)
+    rings = np.vstack((rim, np.arange(2 * u.size, len(verts)).reshape(len(seam), -1), rim + u.size))
+    # Reverse the underside grain in U to keep both fabric faces right-handed.
+    grids = [idx, idx[:, ::-1] + u.size]
+    band = np.column_stack((rings, rings[:, 0]))[::-1]
+    cuts = (0, nu, nu + nv, 2 * nu + nv, len(rim))
+    for start, end in zip(cuts, cuts[1:]):
+        grids.append(band[:, start:end + 1])
+    islands = [_fabric_grid(verts[g]) for g in grids]
+    _pack_fabric(islands)
+    faces = np.concatenate([_fabric_quads(g) for g in grids])
+    face_uvs = np.concatenate([_fabric_quads(g) for g in islands])
+    slots = [0] * (2 * nu * nv)
+    for grid in grids[2:]:
+        slots.extend(np.repeat(trim[::-1], grid.shape[1] - 1).tolist())
+
+    stiff = _smoothstep01(0.78, 1., np.abs(uv).max(axis=1))
+    seam_weights = np.r_[stiff, stiff, np.ones(len(seam) * len(rim))]
+    sides = 1 - 0.75 * stiff
+    panel_sides = np.r_[sides, -sides, np.repeat(np.linspace(0.25, -0.25, len(profile))[1:-1], len(rim))]
+    coords = np.vstack((uv, uv, np.tile(rim_uv, (len(seam), 1))))
+    return verts, faces.tolist(), face_uvs.tolist(), slots, coords, seam_weights, panel_sides
 
 
 def _build_bolster_local(size_m, seed=0):
-    """Build a watertight cylindrical bolster pillow along local X (length=W, diameters=H, T)."""
-    length, diam_y, diam_z = map(float, size_m)
-    n_theta, n_x, n_cap = 36, 26, 5
-    sx = _clustered_grid(n_x, 1.35)
-    verts, rings = [], []
+    """Upholstered barrel with a welt and a gathered, recessed centre on each end cap."""
+    length, dy, dz = size_m
+    phase = random.Random(seed).uniform(0, math.tau)
+    n = 56
+    theta = np.arange(n) * (math.tau / n) - math.pi / 2
+    oval = np.column_stack((dy/2 * np.cos(theta), dz/2 * np.sin(theta)))
+    r = min(0.0032, 0.016 * min(size_m))
+    a = length / 2 - 4 * r
 
-    for ux in sx:
-        shoulder = max(0.28, (1.0 - 0.50 * (abs(ux) ** 4.0))) ** 0.45
-        crown = 1.0 + 0.030 * (1.0 - ux * ux)
-        x = 0.5 * length * ux
-        ring = []
-        for it in range(n_theta):
-            ang = 2.0 * math.pi * it / n_theta
-            pleat = 1.0 + 0.004 * math.cos(12.0 * ang) * (abs(ux) ** 2.0)
-            y = 0.5 * diam_y * shoulder * crown * pleat * math.cos(ang)
-            z = 0.5 * diam_z * shoulder * crown * pleat * math.sin(ang)
-            ring.append(len(verts))
-            verts.append((x, y, z))
-        rings.append(ring)
+    def ring(x, scale):
+        return np.column_stack((np.broadcast_to(x, n), oval * np.broadcast_to(scale, n)[:, None]))
 
-    polys, poly_uvs, trim_slots = [], [], []
-    for ix in range(n_x):
-        r0, r1 = rings[ix], rings[ix + 1]
-        u0, u1 = 0.02 + 0.72 * (ix / n_x), 0.02 + 0.72 * ((ix + 1) / n_x)
-        is_trim = 1 if ix in (0, n_x - 1) else 0
-        for it in range(n_theta):
-            itn = (it + 1) % n_theta
-            polys.append((r0[it], r0[itn], r1[itn], r1[it]))
-            v0, v1 = 0.02 + 0.96 * (it / n_theta), 0.02 + 0.96 * ((it + 1) / n_theta)
-            poly_uvs.append([(u0, v0), (u0, v1), (u1, v1), (u1, v0)])
-            trim_slots.append(is_trim)
+    barrel = []
+    for u in _clustered_grid(36):
+        gathers = np.cos(15*theta + 1.2*u + phase) + 0.55 * np.sin(9*theta - 5*u)
+        scale = 1 - 0.025*u*u - 0.077*u**12 + 0.014 * u**6 * gathers
+        barrel.append(ring(a * u, scale))
+    # Each lip rounds over from the sleeve towards a slightly dished end panel.
+    lip = [(0.55, 0.914), (1.45, 0.922), (2.24, 0.90), (2.35, 0.87), (1.91, 0.85)]
+    rings = [ring(-a - d*r, s) for d, s in reversed(lip)] + barrel + [ring(a + d*r, s) for d, s in lip]
+    verts = list(np.vstack(rings))
+    sleeve = np.arange(len(verts)).reshape(-1, n)
+    wrap = np.column_stack((sleeve, sleeve[:, 0]))
+    faces = _fabric_quads(wrap).tolist()
+    islands = [_fabric_grid(np.asarray(verts)[wrap])]
+    slots = [1] * (n * len(lip)) + [0] * (n * (len(barrel) - 1)) + [1] * (n * len(lip))
 
-    for end_sign, base_ring, uv_cx in ((-1.0, rings[0], 0.87), (+1.0, rings[-1], 0.87)):
-        uv_cy = 0.25 if end_sign < 0 else 0.75
-        cap_rings = [base_ring]
-        base_pts = np.asarray([verts[k] for k in base_ring], dtype=float)
-        center_yz = base_pts[:, 1:].mean(0)
-        base_x = float(base_pts[:, 0].mean())
-        for ic in range(1, n_cap):
-            frac = 1.0 - ic / n_cap
-            dome_x = base_x + end_sign * 0.020 * min(diam_y, diam_z) * math.sin(0.5 * math.pi * (1.0 - frac))
-            ring = []
-            for it in range(n_theta):
-                yz = center_yz + frac * (base_pts[it, 1:] - center_yz)
-                ring.append(len(verts))
-                verts.append((dome_x, float(yz[0]), float(yz[1])))
-            cap_rings.append(ring)
-        tip_idx = len(verts)
-        verts.append((base_x + end_sign * 0.018 * min(diam_y, diam_z), float(center_yz[0]), float(center_yz[1])))
+    caps = []
+    for sign, outer in ((-1, sleeve[0]), (1, sleeve[-1])):
+        cap = [outer]
+        for radius in np.linspace(0.79, 0.075, 12):
+            pleat = np.sin(12*theta + sign*phase + 2*radius) + 0.4 * np.cos(7*theta + phase)
+            d = 1.9 + 1.9 * math.sin(math.pi * radius / 0.85) - 3.1 * math.exp(-(radius / 0.24)**2)
+            d += 0.92 * radius * (1 - radius) * pleat * 3
+            cap.append(np.arange(len(verts), len(verts) + n))
+            verts.extend(ring(sign * (a + r*d), radius))
+        center = len(verts)
+        verts.append((sign * (a - 1.2*r), 0., 0.))
+        cap = np.asarray(cap)
+        cap_grid = np.column_stack((cap, cap[:, 0]))
+        quads = _fabric_quads(cap_grid)
+        fan = np.column_stack((cap[-1], np.roll(cap[-1], -1), np.full(n, center)))
+        if sign < 0:
+            quads, fan = quads[:, ::-1], fan[:, ::-1]
+        faces.extend(quads.tolist())
+        faces.extend(fan.tolist())
+        slots.extend([0] * (len(quads) + n))
+        # Project each cap onto its own YZ plane, sharing only geometry with the sleeve.
+        ids = np.r_[np.ravel(cap), center]
+        cap_uv = np.asarray(verts)[ids, 1:] * [sign, 1]
+        islands.append(cap_uv - cap_uv.min(axis=0))
+        caps.append((np.searchsorted(ids, quads), np.searchsorted(ids, fan)))
 
-        for ic in range(n_cap - 1):
-            r_out, r_in = cap_rings[ic], cap_rings[ic + 1]
-            ro_uv, ri_uv = 0.11 * (1.0 - ic / n_cap), 0.11 * (1.0 - (ic + 1) / n_cap)
-            for it in range(n_theta):
-                itn = (it + 1) % n_theta
-                a0, a1 = 2.0 * math.pi * it / n_theta, 2.0 * math.pi * (it + 1) / n_theta
-                if end_sign > 0:
-                    polys.append((r_out[it], r_out[itn], r_in[itn], r_in[it]))
-                    poly_uvs.append([
-                        (uv_cx + ro_uv * math.cos(a0), uv_cy + ro_uv * math.sin(a0)),
-                        (uv_cx + ro_uv * math.cos(a1), uv_cy + ro_uv * math.sin(a1)),
-                        (uv_cx + ri_uv * math.cos(a1), uv_cy + ri_uv * math.sin(a1)),
-                        (uv_cx + ri_uv * math.cos(a0), uv_cy + ri_uv * math.sin(a0)),
-                    ])
-                else:
-                    polys.append((r_out[it], r_in[it], r_in[itn], r_out[itn]))
-                    poly_uvs.append([
-                        (uv_cx + ro_uv * math.cos(a0), uv_cy + ro_uv * math.sin(a0)),
-                        (uv_cx + ri_uv * math.cos(a0), uv_cy + ri_uv * math.sin(a0)),
-                        (uv_cx + ri_uv * math.cos(a1), uv_cy + ri_uv * math.sin(a1)),
-                        (uv_cx + ro_uv * math.cos(a1), uv_cy + ro_uv * math.sin(a1)),
-                    ])
-                trim_slots.append(0)
-        last_ring = cap_rings[-1]
-        ri_uv = 0.11 / n_cap
-        for it in range(n_theta):
-            itn = (it + 1) % n_theta
-            a0, a1 = 2.0 * math.pi * it / n_theta, 2.0 * math.pi * (it + 1) / n_theta
-            if end_sign > 0:
-                polys.append((last_ring[it], last_ring[itn], tip_idx))
-                poly_uvs.append([
-                    (uv_cx + ri_uv * math.cos(a0), uv_cy + ri_uv * math.sin(a0)),
-                    (uv_cx + ri_uv * math.cos(a1), uv_cy + ri_uv * math.sin(a1)),
-                    (uv_cx, uv_cy),
-                ])
-            else:
-                polys.append((last_ring[it], tip_idx, last_ring[itn]))
-                poly_uvs.append([
-                    (uv_cx + ri_uv * math.cos(a0), uv_cy + ri_uv * math.sin(a0)),
-                    (uv_cx, uv_cy),
-                    (uv_cx + ri_uv * math.cos(a1), uv_cy + ri_uv * math.sin(a1)),
-                ])
-            trim_slots.append(0)
-    return np.asarray(verts, dtype=float), polys, poly_uvs, trim_slots
+    _pack_fabric(islands)
+    face_uvs = _fabric_quads(islands[0]).tolist()
+    for uv, (quads, fan) in zip(islands[1:], caps):
+        face_uvs.extend(uv[quads].tolist())
+        face_uvs.extend(uv[fan].tolist())
+    return np.asarray(verts), faces, face_uvs, slots
 
 
 def _diffeo_clearance(d, eps, band):
@@ -994,6 +926,8 @@ def _seat_heightfield(seat_pts, fallback_z, sigma=0.065):
     """Smooth 2D Gaussian Nadaraya-Watson heightfield evaluator over raycast seat surface hits."""
     pts_xy = np.asarray(seat_pts[:, :2], dtype=float)
     pts_z = np.asarray(seat_pts[:, 2], dtype=float)
+    if np.ptp(pts_z) < 1e-6:
+        return lambda xy: np.full(np.shape(xy)[:-1], fallback_z)
     inv_2s2 = 1.0 / (2.0 * sigma * sigma)
 
     def eval_z(query_xy):
@@ -1484,12 +1418,17 @@ def _settle_pillow_world(v_local, uv_coords, seam_weights, panel_sides, polys, o
 
     # 3. Initial gentle seat & raycast-verified backrest placement
     if kind == 'bolster':
-        delta_seat = 0.18 * t
+        delta_seat = 0.092 * t
     elif upright:
         delta_seat = min(0.024, 0.068 * span_z_proj)
     else:
-        delta_seat = 0.11 * t if kind != 'seat_pad' else 0.04 * t
-    delta_seat = min(max(delta_seat, 0.012), 0.030)
+        delta_seat = (0.15 if kind != 'seat_pad' else 0.055) * t
+    delta_seat = min(delta_seat, 0.16 * span_z_proj, 0.026)
+
+    if kind == 'bed_pillow' and not upright:
+        # The unfilled perimeter drapes down past the centre of a rounded support.
+        edge = np.max(np.abs(uv_coords), axis=1)
+        v_rot[:, 2] -= 0.16 * t * _smoothstep01(0.42, 1., edge)
 
     v_w = v_rot + pos
     z_under = z_seat_fn(v_w[:, :2])
@@ -1536,7 +1475,7 @@ def _settle_pillow_world(v_local, uv_coords, seam_weights, panel_sides, polys, o
             q_back = hit_pts[best_k].copy()
             max_tuck = 0.055 if is_u_cavity else 0.175
             if -0.14 <= min_gap_s <= max_tuck:
-                delta_back = 0.0016 if is_u_cavity else min(0.0018, 0.018 * t)
+                delta_back = 0.0016 if is_u_cavity else min(0.009, 0.055 * t)
                 shift_b = float(np.clip(-delta_back - min_gap_s, -max_tuck, 0.14))
                 pos += shift_b * n_back
                 v_w = v_rot + pos
@@ -1559,7 +1498,7 @@ def _settle_pillow_world(v_local, uv_coords, seam_weights, panel_sides, polys, o
             w_drape = w_grav
             ear_allowance = 0.0
         excess_hover = np.maximum(0.0, h_above - ear_allowance)
-        v_w[:, 2] -= 0.78 * w_drape * np.minimum(excess_hover, 0.105)
+        v_w[:, 2] -= 0.55 * w_drape * np.minimum(excess_hover, 0.17 * h)
 
         rear_dir = -n_back if n_back is not None else np.array([-z_ax[0], -z_ax[1], 0.0])
         rear_h = np.array([rear_dir[0], rear_dir[1], 0.0])
@@ -1568,44 +1507,22 @@ def _settle_pillow_world(v_local, uv_coords, seam_weights, panel_sides, polys, o
             w_crease = (_quintic_c2(z_rel / 0.42) ** 1.2)
             if uv_coords is not None:
                 w_crease *= (1.0 - 0.55 * (uv_coords[:, 0] ** 2))
-            v_w += (0.20 * t) * w_crease[:, None] * (0.85 * rear_h - 0.25 * world_up)[None, :]
+            v_w += (0.14 * t) * w_crease[:, None] * (0.85 * rear_h - 0.25 * world_up)[None, :]
 
-    # 5. Soft curved 3D seat conform + 2D rear-envelope diffeomorphic backrest conform (broad flush patch, zero folding)
+    # Compress along the actual backrest rays, including a sloping or crowned back.
+    if active_back:
+        gaps = np.full(len(v_w), 0.08)
+        for i in np.flatnonzero((v_w - q_back) @ n_back < 0.10):
+            hit = _raycast_entries(back_targets, v_w[i] + 0.08 * n_back, -n_back,
+                                   max_dist=0.16, min_normal_dot=0.22, align_vec=n_back)
+            if hit is not None:
+                gaps[i] = hit['dist'] - 0.08
+        push = _diffeo_clearance(gaps, 0.0014, 0.026) - gaps
+        v_w += push[:, None] * n_back
+
     v_w = _smooth_seat_conform(
         v_w, uv_coords, z_seat_fn, seam_weights=seam_weights,
         clear_m=0.00115, band_m=min(0.052, 0.34 * t), kind=kind, upright=upright)
-
-    if n_back is not None and active_back:
-        d_back_v = (v_w - q_back[None, :]) @ n_back
-        if float(d_back_v.min()) < 0.0018 - 1e-7:
-            ref_a = np.array([0.0, 0.0, 1.0]) if abs(float(n_back[2])) < 0.85 else np.array([1.0, 0.0, 0.0])
-            b_u1 = np.cross(ref_a, n_back)
-            b_u1 /= max(float(np.linalg.norm(b_u1)), 1e-8)
-            b_u2 = np.cross(n_back, b_u1)
-            b_u2 /= max(float(np.linalg.norm(b_u2)), 1e-8)
-            uv_b = np.column_stack(((v_w - q_back[None, :]) @ b_u1, (v_w - q_back[None, :]) @ b_u2))
-            d_b_med = float(np.percentile(d_back_v, 45))
-            rear_mask_env = d_back_v <= d_b_med + 0.025
-            src_uv = uv_b[rear_mask_env] if np.any(rear_mask_env) else uv_b
-            src_d = d_back_v[rear_mask_env] if np.any(rear_mask_env) else d_back_v
-            if len(src_uv) > 480:
-                st = max(1, len(src_uv) // 480)
-                src_uv, src_d = src_uv[::st], src_d[::st]
-            duv2 = np.sum((uv_b[:, None, :] - src_uv[None, :, :]) ** 2, axis=-1)
-            sc_b = -duv2 / (2.0 * 0.020 * 0.020) - (src_d[None, :] - float(src_d.min())) / 0.0018
-            sc_b -= sc_b.max(axis=1, keepdims=True)
-            wb_sm = np.exp(sc_b)
-            d_rear_env = (wb_sm @ src_d) / np.maximum(wb_sm.sum(axis=1), 1e-12)
-            push_env = np.maximum(0.0, 0.0018 - d_rear_env)
-            h_front = np.maximum(0.0, d_back_v - d_rear_env)
-            eff_b_band = np.maximum(min(0.048, 0.30 * t), 2.65 * push_env)
-            db_push = push_env * _quintic_c2(h_front / np.maximum(eff_b_band, 1e-4))
-            s_gate = _panel_side_gate(panel_sides, -1.0)
-            if not np.isscalar(s_gate):
-                db_push = db_push * s_gate
-            b_mask = db_push > 1e-7
-            if np.any(b_mask):
-                v_w[b_mask] += db_push[b_mask, None] * n_back[None, :]
 
     for _eq_it in range(3):
         metrics = _mesh_topology_metrics(v_w, tris)
@@ -1646,7 +1563,7 @@ def _settle_pillow_world(v_local, uv_coords, seam_weights, panel_sides, polys, o
         seam_weights=seam_weights, panel_sides=panel_sides, kind=kind, upright=upright,
         fine_tail=use_fine_tail, polys=polys)
 
-    # 6. Default fast headless Blender Cloth pressure + gravity micro-settle onto local 3D colliders (with fiberfill core loft preservation)
+    # Optional Blender Cloth pass for additional gravity and pressure relaxation.
     relax_info = dict(requested=bool(use_relax), applied=False)
     if use_relax:
         pre_vol = float(_mesh_topology_metrics(v_w, tris)['volume_m3'])
@@ -1668,30 +1585,22 @@ def _settle_pillow_world(v_local, uv_coords, seam_weights, panel_sides, polys, o
 
     v_w = _untangle_self_intersections(v_w, polys, tris)
 
-    # Exact raycast bottom-contact snap keeps broad bottom patch in [1.0, 2.0] mm (< 3.0 mm hard_contact_m)
-    z_surf_final = z_seat_fn(v_w[:, :2])
-    h_seat_chk = v_w[:, 2] - z_surf_final
-    low_cand = v_w[h_seat_chk <= 0.014]
-    if len(low_cand):
-        ray_gaps = []
-        for p in low_cand[::max(1, len(low_cand) // 48)]:
-            rh = _raycast_entries(effective_seat, (p[0], p[1], p[2] + 0.025), (0.0, 0.0, -1.0), max_dist=0.055)
-            if rh is not None:
-                ray_gaps.append(float(p[2] - rh['point'][2]))
-        if ray_gaps:
-            min_rg = min(ray_gaps)
-            if 0.0014 < min_rg < 0.016:
-                drop_s = min_rg - 0.0011
-                v_w[:, 2] -= drop_s
-                pos[2] -= drop_s
-                h_seat_chk = v_w[:, 2] - z_surf_final
-    if not upright:
-        # Subtle 1.1 mm center arch inside the bottom contact ring prevents single-apex inverted-pendulum wobble on flat tables/seats
-        c_xy = 0.5 * (v_w[:, :2].min(0) + v_w[:, :2].max(0))
-        half_xy = np.maximum(0.5 * (v_w[:, :2].max(0) - v_w[:, :2].min(0)), 0.05)
-        r_sq = ((v_w[:, 0] - c_xy[0]) / half_xy[0]) ** 2 + ((v_w[:, 1] - c_xy[1]) / half_xy[1]) ** 2
-        center_arch = 0.0011 * np.maximum(0.0, 1.0 - r_sq / 0.72)
-        v_w[:, 2] += center_arch * _quintic_c2(np.maximum(0.0, h_seat_chk - 0.0011) / 0.018)
+    # A strided sample can miss an entire row of low points on a regular grid.
+    # Limit the final drop by every near-seat ray and by triangle clearance.
+    low = v_w[:, 2] - z_seat_fn(v_w[:, :2]) <= 0.022
+    drop = 0.016
+    for p in v_w[low]:
+        hit = _raycast_entries(effective_seat, p + 0.025 * world_up, -world_up, max_dist=0.055)
+        if hit is not None:
+            drop = min(drop, p[2] - hit['point'][2] - 0.0011)
+            if drop < 0.0003:
+                break
+    if 0.0003 <= drop < 0.016:
+        candidate = v_w - drop * world_up
+        tree = BVHTree.FromPolygons(candidate.tolist(), tris.tolist(), all_triangles=True)
+        if not any(tree.overlap(e['tree']) for e in all_nearby_colliders):
+            v_w = candidate
+            pos[2] -= drop
 
     metrics = _mesh_topology_metrics(v_w, tris)
     back_target_rid = back_rid or (back_entries[0]['root_id'] if back_entries else seat_entries[0]['root_id'])
@@ -3134,7 +3043,7 @@ def _fit_failure_reasons(metrics, repo, *, item_id, kind, contacts, bullet=None,
     return reasons
 
 
-def _prepare_pillow_record(ctx, item, entries_g, *, furniture_only_entries_g=None, r_up=None, is_z_up=True):
+def _prepare_pillow_record(ctx, item, entries_g, *, r_up=None, is_z_up=True):
     kind = item.get('kind', 'throw_pillow')
     if kind not in PILLOW_KINDS:
         raise ValueError(f'Unknown pillow kind {kind!r}; choose from {PILLOW_KINDS}')
@@ -3164,15 +3073,21 @@ def _prepare_pillow_record(ctx, item, entries_g, *, furniture_only_entries_g=Non
         item['pose'], frame_name, ctx, r_up, is_z_up, upright_default=upright_default)
     is_upright = abs(float(z_ax[2])) < 0.80 and kind != 'seat_pad'
 
+    flange_m = float(item.get('flange_m', 0.0))
+    tufts = item.get('tufts')
+    if not 0 <= flange_m < 0.2 * min(size_m[:2]) or (flange_m and kind in ('seat_pad', 'bolster')):
+        raise ValueError('flange_m requires an unboxed panel and must be below 20% of its shorter edge')
     if kind == 'bolster':
+        if tufts is not None:
+            raise ValueError('Bolsters have gathered ends and do not take a tuft grid')
         v_local, polys, poly_uvs, trim_slots = _build_bolster_local(size_m, seed=seed)
         uv_coords, seam_weights, panel_sides = None, None, None
     else:
         v_local, polys, poly_uvs, trim_slots, uv_coords, seam_weights, panel_sides = _build_sewn_pillow_local(
-            kind, size_m, seed=seed, upright=is_upright)
+            kind, size_m, seed=seed, upright=is_upright,
+            flange_m=flange_m, tufts=tufts)
 
-    default_relax = kind in ('throw_pillow', 'bed_pillow', 'lumbar')
-    use_relax = bool(item.get('relax', default_relax))
+    use_relax = bool(item.get('relax', False))
 
     v_w, center_w, rot_w, metrics, contacts, z_seat_fn, seat_id_set, all_colliders, relax_info, contact_state = _settle_pillow_world(
         v_local, uv_coords, seam_weights, panel_sides, polys, origin_g, x_ax, y_ax, z_ax, size_m, kind,
@@ -3181,13 +3096,10 @@ def _prepare_pillow_record(ctx, item, entries_g, *, furniture_only_entries_g=Non
     if not is_z_up:
         contacts = _measure_pillow_contacts(v_w, metrics, center_w, z_seat_fn, contact_state, r_up=r_up)
     tris = _polygons_to_triangles(polys)
-    furn_src = furniture_only_entries_g if furniture_only_entries_g is not None else all_colliders
-    furn_ids = {id(x) for x in furn_src}
-    furn_colliders = [e for e in all_colliders if id(e) in furn_ids]
     seat_top_z = max(float(e['hi'][2]) for e in seat_entries)
     seat_bot_z = min(float(e['lo'][2]) for e in seat_entries)
     support_footprint_entries = [
-        e for e in furn_src
+        e for e in entries_g
         if id(e) in seat_id_set or (
             e['root_id'] == support_sel['root_id']
             and abs(float(e['hi'][2]) - seat_top_z) <= 0.055
@@ -3202,7 +3114,7 @@ def _prepare_pillow_record(ctx, item, entries_g, *, furniture_only_entries_g=Non
         metrics=metrics, contacts=contacts, contact_state=contact_state, relax=relax_info,
         uv_coords=uv_coords, seam_weights=seam_weights, panel_sides=panel_sides,
         z_seat_fn=z_seat_fn, seat_id_set=seat_id_set,
-        furniture_colliders=furn_colliders, support_footprint_entries=support_footprint_entries,
+        furniture_colliders=all_colliders, support_footprint_entries=support_footprint_entries,
         upright=is_upright, r_up=r_up, is_z_up=is_z_up,
     )
 
@@ -3238,7 +3150,11 @@ def _record_inline_failure(raw_ctx, label):
 
 
 def pillow_craft(ctx, item, *, verify_bullet=False):
-    """Author or replace one artist-manner pillow/cushion/bolster settled stably onto its support."""
+    """Settle a sewn pillow on its support, optionally against a backrest.
+
+    Use flange_m for a flat border and tufts=[columns, rows] for drawn-in stitches.
+    The analytical fit runs for every item. Set relax=True for a Blender Cloth pass.
+    """
     raw_ctx = ctx
     label = str(item.get('id', 'pillow')) if isinstance(item, dict) else 'pillow'
     try:
@@ -3248,8 +3164,7 @@ def pillow_craft(ctx, item, *, verify_bullet=False):
         _, r_up, is_z_up = _gravity_frame(ctx)
         entries = _scene_colliders(scene, exclude_roots=(item['id'],) if mode == 'replace' else ())
         entries_g = _rotate_collider_entries(entries, r_up, is_z_up)
-        rec = _prepare_pillow_record(
-            ctx, item, entries_g, furniture_only_entries_g=entries_g, r_up=r_up, is_z_up=is_z_up)
+        rec = _prepare_pillow_record(ctx, item, entries_g, r_up=r_up, is_z_up=is_z_up)
         v_world, center_world, rot_world, _ = _finalize_record_world_frame(rec)
         root_obj, body, mat4_root = _create_or_replace_mesh_under_root(
             scene, rec['id'], rec['mode'], rec['semantic_class'], rec['support_id'],
@@ -4279,8 +4194,7 @@ def _open_spec_scene(spec):
 
 
 def _normalize_pillow_batch(ctx, items, base_entries_g, *, r_up=None, is_z_up=True):
-    """Scene-agnostic batch preprocessor: topologically orders multi-hop `back` dependency chains so
-    every rear pillow settles before any pillow referencing it."""
+    """Group peers so lower and rear pillows finish settling before their dependents."""
     if r_up is None:
         _, r_up, is_z_up = _gravity_frame(ctx)
     work = []
@@ -4309,7 +4223,8 @@ def _normalize_pillow_batch(ctx, items, base_entries_g, *, r_up=None, is_z_up=Tr
                     fwd_h = -fwd_h
         work.append(dict(
             orig_idx=idx, item=it, id=it['id'],
-            back_rid=(back_sel['root_id'] if back_sel else None),
+            support_rid=_normalize_selector(it['support'])['root_id'],
+            back_rid=back_sel['root_id'] if back_sel else None,
             origin=origin.copy(), fwd_h=fwd_h, area=w * h,
         ))
 
@@ -4323,10 +4238,10 @@ def _normalize_pillow_batch(ctx, items, base_entries_g, *, r_up=None, is_z_up=Tr
         if pid in memo_depth:
             return memo_depth[pid]
         if pid in visiting:
-            raise ValueError(f'Cyclic pillow back dependency involving {pid!r}')
+            raise ValueError(f'Cyclic pillow support/back dependency involving {pid!r}')
         visiting.add(pid)
-        parent = by_id[pid]['back_rid']
-        d_val = (1 + _dep_depth(parent)) if (parent in by_id) else 0
+        parents = (by_id[pid]['support_rid'], by_id[pid]['back_rid'])
+        d_val = max((1 + _dep_depth(parent) for parent in parents if parent in by_id), default=0)
         visiting.remove(pid)
         memo_depth[pid] = d_val
         return d_val
@@ -4338,7 +4253,10 @@ def _normalize_pillow_batch(ctx, items, base_entries_g, *, r_up=None, is_z_up=Tr
         depth_proj = float(np.dot(wrec['origin'], wrec['fwd_h']))
         return (memo_depth[wrec['id']], round(depth_proj, 3), -round(wrec['area'], 3), wrec['orig_idx'])
 
-    return [w['item'] for w in sorted(work, key=sort_key)]
+    layers = {}
+    for rec in sorted(work, key=sort_key):
+        layers.setdefault(memo_depth[rec['id']], []).append(rec['item'])
+    return list(layers.values())
 
 
 def run_pillows(spec, out):
@@ -4358,25 +4276,21 @@ def run_pillows(spec, out):
     replace_ids = {it['id'] for it in items if it.get('mode', 'create') == 'replace'}
     base_entries = _scene_colliders(scene, exclude_roots=replace_ids)
     base_entries_g = _rotate_collider_entries(base_entries, r_up, is_z_up)
-    norm_items = _normalize_pillow_batch(ctx, items, base_entries_g, r_up=r_up, is_z_up=is_z_up)
+    layers = _normalize_pillow_batch(ctx, items, base_entries_g, r_up=r_up, is_z_up=is_z_up)
     order_index = {it['id']: idx for idx, it in enumerate(items)}
 
     records = []
-    settled_by_id = {}
-    for item in norm_items:
-        back_sel = _normalize_selector(item.get('back'))
-        explicit_back_rid = back_sel['root_id'] if back_sel else None
-        item_entries_g = list(base_entries_g)
-        if explicit_back_rid and explicit_back_rid in settled_by_id:
-            item_entries_g.append(settled_by_id[explicit_back_rid])
-        rec = _prepare_pillow_record(
-            ctx, item, item_entries_g, furniture_only_entries_g=base_entries_g, r_up=r_up, is_z_up=is_z_up)
-        records.append(rec)
-        live_entry = _make_collider_entry(rec['id'], f"{rec['id']}_body", rec['semantic_class'].lower(), rec['v_w'], rec['tris'])
-        if live_entry is not None:
-            settled_by_id[rec['id']] = live_entry
-
-    _separate_pillow_batch(records)
+    for depth, layer in enumerate(layers):
+        peers = [
+            _prepare_pillow_record(ctx, item, base_entries_g, r_up=r_up, is_z_up=is_z_up)
+            for item in layer
+        ]
+        _separate_pillow_batch(peers)
+        records.extend(peers)
+        if depth + 1 < len(layers):
+            for rec in peers:
+                base_entries_g.append(_make_collider_entry(
+                    rec['id'], f"{rec['id']}_body", rec['semantic_class'].lower(), rec['v_w'], rec['tris']))
     records.sort(key=lambda r: order_index.get(r['id'], 0))
 
     world_metrics_by_id = {}
@@ -4399,6 +4313,7 @@ def run_pillows(spec, out):
     }
     for rec in records:
         cstate = dict(rec['contact_state'])
+        cstate['effective_seat'] = [saved_entries_g.get(e['root_id'], e) for e in cstate['effective_seat']]
         brid = cstate.get('back_root_id')
         if brid in saved_entries_g and saved_entries_g[brid] is not None:
             cstate['back_targets'] = [saved_entries_g[brid]] + [
