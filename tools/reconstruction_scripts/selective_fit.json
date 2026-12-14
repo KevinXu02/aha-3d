@@ -1,0 +1,16 @@
+{
+  "name": "selective_fit",
+  "category": "appearance",
+  "runtime": "python",
+  "status": "builtin",
+  "script": "selective_fit.py",
+  "description": "Check an authored scene and optionally fit lighting and materials on separate training and validation views.",
+  "spec_keys": [
+    "config",
+    "scene",
+    "source",
+    "review_views",
+    "joint_fit"
+  ],
+  "usage": "run --python PYTHON --script SCRIPT --spec SPEC.json --out NEW_OUTPUT. See docs/minimum_tools/appearance_and_scoring.md for config scene source review_views joint_fit."
+}

@@ -1,0 +1,17 @@
+{
+  "name": "reference_views",
+  "category": "reference",
+  "runtime": "python",
+  "status": "builtin",
+  "script": "reference_views.py",
+  "description": "Plot orthographic views of a reference cloud and measure Pi3X landmarks from native pixels.",
+  "spec_keys": [
+    "config",
+    "reference",
+    "views",
+    "z_slice",
+    "landmarks",
+    "measurements"
+  ],
+  "usage": "run --python PYTHON --script SCRIPT --spec SPEC.json --out NEW_OUTPUT. See docs/minimum_tools/reference_and_measurement.md for config reference views z_slice landmarks measurements."
+}

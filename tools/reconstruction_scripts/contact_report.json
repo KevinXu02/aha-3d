@@ -1,5 +1,6 @@
 {
   "name": "contact_report",
+  "category": "inspection",
   "runtime": "blender",
   "status": "builtin",
   "script": "contact_report.py",

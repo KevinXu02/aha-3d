@@ -12,6 +12,7 @@ Create one machine profile with `aha3d init`, then one run file per scene. The r
 | Mode | Settings in `run.json` | Inputs and result |
 | --- | --- | --- |
 | Geometry and appearance (default) | Both stages enabled | Reconstruct geometry from calibrated frames, then fit materials and lighting to the selected scene. |
+| Minimum Mode | `minimum.enabled = true` | One autonomous session starting with calibrated cameras and source photos. |
 | Geometry only | `appearance.enabled = false` | Stop after geometry authoring and refinement. |
 | Appearance only | `geometry.enabled = false` | Supply `input.source_scene` with the calibrated source camera, plus the corresponding frames and cameras or Pi3X bundle. Appearance can also reuse the saved geometry result in the same bound run. |
 | Optional room shell | `geometry.shell_stage.enabled = true` (default) | Fit and lock walls, floor and ceiling before furniture authoring. Supply reference points or a Pi3X bundle. Set the switch to false to author the room directly. |
@@ -25,7 +26,25 @@ aha3d run --config runs/my_room/run.json --dry-run
 aha3d run --config runs/my_room/run.json
 ```
 
-`--stage geometry|appearance|all` overrides the two stage-enable flags for one invocation. With both flags false, an explicit stage is required.
+`--stage geometry|appearance|all|minimum` overrides stage selection for `run` and `check-config`. Choose an explicit stage if all stages are disabled or minimum and standard stages are enabled together.
+
+## Minimum Mode
+
+Copy [run.minimum.example.json](../configs/run.minimum.example.json) and set a fresh output path.
+Supply a prepared `input.pi3x` or `input.frames` and `input.cameras`. A reference cloud and predictions
+are optional. An explicit `input.reference` must exist. SAM3 is optional unless using text masks or
+extracting window or blind masks. See the [tool index](minimum_tools/INDEX.md) for dependencies.
+
+`minimum.enabled` defaults to false. Enabling it disables omitted geometry and appearance sections.
+`minimum.model` defaults to `gpt-6.3-astra` when omitted or null. Override it with `--model`.
+`reasoning_effort` accepts low, medium, high (default) or xhigh. Optional `task_instructions` adds text
+to the prompt. Set `timeout_seconds` to a positive integer to limit the agent session and nested jobs.
+Both optional fields default to null.
+
+The session runs `codex exec --sandbox danger-full-access` with access to local tools, files and the
+shared library. Use trusted inputs and helpers. The host checks the camera and portable assets in
+`minimum/work/scene.blend` and writes `minimum_result.json`. Source fidelity remains unaccepted.
+Repeating an unchanged completed run reuses its recorded scene.
 
 ## Machine profile
 
@@ -65,6 +84,7 @@ The default file is `configs/runtime.local.json` (git-ignored). The tables give 
 | `out` | Required | Nonempty output directory path. The scaffold writes `runs/<name>`. |
 | `runtime` | `null` | Runtime JSON path, profile name, or `null`. Without a selection, use `configs/runtime.local.json`, or `configs/runtime.json` if only that file exists. A name searches `configs/<name>.local.json`, `configs/<name>.json`, then `configs/runtime.<name>.json`. |
 | `input` | Required | Object with calibrated observations. |
+| `minimum` | Disabled | Optional object described under [Minimum Mode](#minimum-mode). |
 | `geometry`, `appearance`, `export_browser` | Section defaults below | Objects. Omitting a section or supplying `null` uses its defaults. |
 
 ### Input
@@ -77,7 +97,7 @@ All six fields accept a nonempty path or `null`. Supply either a prepared Pi3X d
 | `frames` | `null` | Native frame manifest or directory containing `manifest.json`. If omitted, extract the indexed frames from the source in the bundle. |
 | `cameras` | `null` → `<pi3x>/cameras.json` with a bundle | Calibrated cameras matching the frame slots. |
 | `pi3x` | `null` | Prepared bundle directory. Appearance uses its `predictions.npz` for depth agreement when a bundle is supplied. |
-| `reference` | `null` → `<pi3x>/reference_samples.npz` with a bundle and shell enabled | Reference point samples for shell fitting and geometry. |
+| `reference` | `null` → `<pi3x>/reference_samples.npz` when available for shell fitting or Minimum Mode | Reference point samples for geometry and measurement. |
 | `source_scene` | `null` | Existing calibrated Blender scene for appearance-only reconstruction. A full run uses the newly selected geometry. |
 
 ### Geometry
@@ -201,7 +221,7 @@ Flags: `--non-interactive`, `--python`, `--blender`, `--gpu`, `--threads`, `--pi
 Validate schema, resolve `${ENV}` placeholders, and verify executables and input files on disk.
 
 ```bash
-aha3d check-config --config runs/my_room/run.json [--runtime configs/runtime.local.json]
+aha3d check-config --config runs/my_room/run.json [--stage geometry|appearance|all|minimum] [--runtime configs/runtime.local.json]
 aha3d check-config --runtime configs/runtime.local.json
 ```
 
@@ -218,10 +238,10 @@ Flags: `--video` / `--image`, `--out`, `--runtime`, `--upstream`, `--checkpoint`
 
 ### `aha3d run`
 
-Execute geometry and/or appearance reconstruction from a `run.json`.
+Execute the selected reconstruction stages from a `run.json`.
 
 ```bash
-aha3d run --config runs/my_room/run.json [--stage geometry|appearance|all] [--dry-run]
+aha3d run --config runs/my_room/run.json [--stage geometry|appearance|all|minimum] [--dry-run]
 ```
 
 Run overrides include `--out`, `--runtime`, `--gpus`, `--stage`, `--model`, `--rounds`, `--coverage-mode parallel|agent`, `--object-coverage all|main`, `--appearance-mode full|fast_analytical|agent_direct`, `--export-browser`, and `--dry-run`. The `--appearance-mode` flag rejects the deprecated `fast_lighting` mode.

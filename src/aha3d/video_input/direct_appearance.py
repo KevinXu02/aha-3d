@@ -75,6 +75,33 @@ Use your own scripts for remaining work. No external assets, prior reconstructio
     return result
 
 
+def review_and_fit(config, data, out, authored_scene, *, source_scene=None, review_views=None, joint_fit=None):
+    """Check the authored scene and optionally fit on separate training and validation views."""
+    rt = config['runtime']
+    review_views = review_views if review_views is not None else config.get('review_views', 6)
+    joint_fit = joint_fit if joint_fit is not None else config.get('joint_fit', 'selective')
+    if review_views < 1 or joint_fit not in ('off', 'selective'):
+        raise ValueError('Use positive review_views and joint_fit selective or off')
+    spec = out / 'review.json'
+    n = len(data.frames)
+    count = min(review_views, n)
+    slots = [round((i + 0.5) * n / count - 0.5) for i in range(count)]
+    percentage = max(1, min(100, 80000 // max(data.size)))
+    if joint_fit == 'selective' and count >= 3:
+        size = tuple(max(1, v * percentage // 100) for v in data.size)
+        for i in slots:
+            with Image.open(data.frames[i]['path']) as photo:
+                photo.convert('RGB').resize(size, Image.Resampling.BOX).save(out / f'source_{i}.png')
+    write(spec, dict(percentage=percentage, source=source_scene or authored_scene, authored=authored_scene,
+                     frames=config['frames'], slots=slots, joint_fit=joint_fit))
+    script = Path(__file__).with_name('direct_joint_blender.py')
+    with runtime.gpu_slot(config.get('gpu_lock'), runtime.gpu_choices(rt)) as gpu, (out / 'review.log').open('w') as log:
+        subprocess.run([rt['blender'], '-b', '-noaudio', '-t', str(runtime.threads(rt)),
+                        '--python-exit-code', '1', '-P', str(script), '--', str(spec)],
+                       stdout=log, stderr=subprocess.STDOUT, check=True, env=dict(os.environ, **runtime.gpu_env(gpu)))
+    return read(out / 'review_result.json')
+
+
 def run(config, out, data):
     out = Path(out).resolve()
     write_frozen(out / 'direct_binding.json', dict(config=config, source=file_record(config['source_scene']),
@@ -86,26 +113,8 @@ def run(config, out, data):
             raise ValueError('Direct appearance output changed')
         return saved
     authored = author(config, out)
-    rt = config['runtime']
     started = time.monotonic()
-    spec = out / 'review.json'
-    n = len(data.frames)
-    count = min(config['review_views'], n)
-    slots = [round((i + 0.5) * n / count - 0.5) for i in range(count)]
-    percentage = max(1, min(100, 80000 // max(data.size)))
-    if config['joint_fit'] == 'selective' and count >= 3:
-        size = tuple(max(1, v * percentage // 100) for v in data.size)
-        for i in slots:
-            with Image.open(data.frames[i]['path']) as photo:
-                photo.convert('RGB').resize(size, Image.Resampling.BOX).save(out / f'source_{i}.png')
-    write(spec, dict(percentage=percentage, source=config['source_scene'], authored=authored['scene'], frames=config['frames'],
-                     slots=slots, joint_fit=config['joint_fit']))
-    script = Path(__file__).with_name('direct_joint_blender.py')
-    with runtime.gpu_slot(config.get('gpu_lock'), runtime.gpu_choices(rt)) as gpu, (out / 'review.log').open('w') as log:
-        subprocess.run([rt['blender'], '-b', '-noaudio', '-t', str(runtime.threads(rt)),
-                        '--python-exit-code', '1', '-P', str(script), '--', str(spec)],
-                       stdout=log, stderr=subprocess.STDOUT, check=True, env=dict(os.environ, **runtime.gpu_env(gpu)))
-    review = read(out / 'review_result.json')
+    review = review_and_fit(config, data, out, authored['scene'], source_scene=config['source_scene'])
     usage = authored['usage']
     try:
         recorded = run_usage([authored['trace']])

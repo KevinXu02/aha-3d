@@ -1,0 +1,19 @@
+{
+  "name": "score_views",
+  "category": "appearance",
+  "runtime": "python",
+  "status": "builtin",
+  "script": "score_views.py",
+  "description": "Compare calibrated Cycles renders with photos using MAE and PSNR, optionally CLIP and LPIPS.",
+  "spec_keys": [
+    "config",
+    "scene",
+    "slots",
+    "count",
+    "samples",
+    "max_side",
+    "device",
+    "metrics"
+  ],
+  "usage": "run --python PYTHON --script SCRIPT --spec SPEC.json --out NEW_OUTPUT. See docs/minimum_tools/appearance_and_scoring.md for config scene slots count samples max_side device metrics."
+}

@@ -1,5 +1,6 @@
 {
   "name": "cloth_drape",
+  "category": "modeling",
   "runtime": "blender",
   "status": "builtin",
   "script": "cloth_drape.py",

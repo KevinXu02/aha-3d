@@ -1,4 +1,4 @@
-"""Video reconstruction stage orchestration: geometry (agent_geometry) -> appearance (compact_materials)."""
+"""Prepare observations for Minimum Mode or the geometry and appearance stages."""
 from pathlib import Path
 
 from aha3d.io import file_matches, file_record, read, write, write_frozen
@@ -7,7 +7,7 @@ from aha3d.video_input.fixed_inputs import load_inputs
 
 
 def run(config, out, root, *, stage='all'):
-    if stage not in ('geometry', 'appearance', 'all'):
+    if stage not in ('geometry', 'appearance', 'all', 'minimum'):
         raise ValueError('Unknown video pipeline stage: ' + str(stage))
     root, out = Path(root).resolve(), Path(out).resolve()
     config = dict(config, project_root=str(root))
@@ -60,6 +60,10 @@ def run(config, out, root, *, stage='all'):
     config['frames'] = str(normalized)
     config['cameras'] = str(data.cameras_path)
     result = dict(control='fixed_video', frames=len(data.frames), input_binding=data.binding)
+    if stage == 'minimum':
+        from aha3d.video_input import minimum_mode
+        min_config = dict(config, **config.get('minimum', {}))
+        result['minimum'] = minimum_mode.run(min_config, out / 'minimum', root)
     if stage in ('geometry', 'all'):
         geometry_config = dict(config, **config.get('geometry', {}))
         from aha3d.video_input import agent_geometry

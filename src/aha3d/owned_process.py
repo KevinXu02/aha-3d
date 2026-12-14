@@ -17,8 +17,11 @@ cancel_event = ContextVar('aha3d_owned_process_cancel_event', default=None)
 
 
 def capped(timeout):
-    """TIMEOUT (seconds or None), shortened to the context's per-process time limit."""
+    """TIMEOUT (seconds or None), limited by both the process budget and the inherited deadline."""
     limit = time_limit.get()
+    if deadline := os.environ.get('AHA3D_DEADLINE_UNIX'):
+        remaining = max(0., float(deadline) - time.time())
+        limit = remaining if limit is None else min(limit, remaining)
     if limit is None:
         return timeout
     return limit if timeout is None else min(timeout, limit)

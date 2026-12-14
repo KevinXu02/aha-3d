@@ -146,7 +146,7 @@ def _cmd_check_config(args, root: Path) -> int:
             except (OSError, json.JSONDecodeError) as exc:
                 errors.append(f'Failed to read run config: {exc}')
             else:
-                run_cfg, r_errs, r_warns = cfg.validate_run_config(raw_run, root, check_exists=True)
+                run_cfg, r_errs, r_warns = cfg.validate_run_config(raw_run, root, check_exists=True, stage=args.stage)
                 errors.extend(r_errs)
                 warnings.extend(r_warns)
                 if runtime_spec is None:
@@ -196,18 +196,29 @@ def _cmd_check_config(args, root: Path) -> int:
             if runtime_cfg.get('sam3'):
                 rows.append(('SAM3', str(runtime_cfg['sam3'].get('python'))))
 
+    stage = args.stage or (cfg.default_stage(run_cfg) if run_cfg else None)
     if run_cfg and runtime_cfg:
+        minimum = run_cfg.get('minimum', {})
+        if minimum.get('enabled') or stage == 'minimum':
+            rows.append(('Minimum', f'enabled={minimum["enabled"]} model={minimum["model"]}'))
         geom = run_cfg.get('geometry', {})
         app = run_cfg.get('appearance', {})
         shell = geom.get('shell_stage')
         inp = run_cfg.get('input', {})
+        geometry = stage in ('geometry', 'all') and geom.get('enabled')
+        appearance = stage in ('appearance', 'all') and app.get('enabled')
         if not runtime_cfg.get('sam3'):
-            if app.get('enabled') or (geom.get('enabled') and (shell or {}).get('enabled')):
+            if stage == 'minimum':
+                warnings.append('sam3_measure and window_screens (when window/blind masks are needed) require runtime.sam3')
+            elif appearance or (geometry and (shell or {}).get('enabled')):
                 errors.append('runtime.sam3 is required for shell patches and appearance window glazing')
-            elif geom.get('enabled'):
+            elif geometry:
                 warnings.append('Configure runtime.sam3 for geometry object measurement and masks')
-        if geom.get('enabled') and isinstance(shell, dict) and shell.get('enabled') and not (inp.get('reference') or inp.get('pi3x')):
-            errors.append('geometry.shell_stage.enabled=true requires input.reference or input.pi3x')
+        if not (inp.get('reference') or inp.get('pi3x')):
+            if stage == 'minimum':
+                warnings.append('Photos and cameras only. reference_views and depth_compare are unavailable.')
+            elif geometry and (shell or {}).get('enabled'):
+                errors.append('geometry.shell_stage.enabled=true requires input.reference or input.pi3x')
 
     print('AHA-3D Configuration Check')
     _print_table(rows)
@@ -340,7 +351,7 @@ def _cmd_export_browser(args, root: Path) -> int:
 
 
 def _cmd_run(args, root: Path) -> int:
-    run_cfg = cfg.load_run_config(args.config, root, check_exists=False)
+    run_cfg = cfg.load_run_config(args.config, root, check_exists=False, stage=args.stage)
     runtime_spec = args.runtime if args.runtime is not None else run_cfg.get('runtime')
     runtime_cfg = cfg.load_runtime(runtime_spec, root, check_exists=not args.dry_run)
     runtime_cfg, note = cfg.resolve_devices(runtime_cfg, args.gpus)
@@ -354,6 +365,7 @@ def _cmd_run(args, root: Path) -> int:
         dict(run_cfg, out=str(out_dir)),
         runtime_cfg,
         root,
+        stage=stage,
         model_override=args.model,
         rounds_override=args.rounds,
         coverage_mode_override=args.coverage_mode,
@@ -393,7 +405,8 @@ def _cmd_run(args, root: Path) -> int:
 
         if export_cfg.get('enabled'):
             final_scene = (
-                (result.get('appearance') or {}).get('scene')
+                (result.get('minimum') or {}).get('scene')
+                or (result.get('appearance') or {}).get('scene')
                 or (result.get('geometry') or {}).get('scene')
             )
             if not final_scene:
@@ -441,8 +454,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument('--scaffold-run', default=None, help='Also write a starter run config JSON to this path')
     p_init.add_argument('--force', action='store_true', help='Overwrite existing config files')
 
+    stages = ('geometry', 'appearance', 'all', 'minimum')
     # check-config
     p_check = subs.add_parser('check-config', help='Validate run and runtime configs and verify executables/paths')
+    p_check.add_argument('--stage', choices=stages, help='Override pipeline stage')
     p_check.add_argument('--config', type=Path, default=None, help='Path to run.json')
     p_check.add_argument('--runtime', default=None, help='Override runtime profile path or name')
 
@@ -462,15 +477,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument('--dry-run', action='store_true', help='Print resolved Pi3X command without running')
 
     # run
-    p_run = subs.add_parser('run', help='Run geometry and/or appearance reconstruction from a run.json config')
+    p_run = subs.add_parser('run', help='Run reconstruction from a run.json config')
     p_run.add_argument('--config', type=Path, required=True, help='Path to run.json')
     p_run.add_argument('--out', type=Path, default=None, help='Override output directory from run.json')
     p_run.add_argument('--runtime', default=None, help='Override runtime profile path or name')
     p_run.add_argument('--gpus', default=None,
                        help="GPUs of this run: one index (e.g. 2), a comma list (1,3) or 'cpu'; default the runtime "
                             "profile's gpus, else its single gpu. Without a usable GPU the run uses the CPU.")
-    p_run.add_argument('--stage', choices=('geometry', 'appearance', 'all'), default=None, help='Override pipeline stage')
-    p_run.add_argument('--model', default=None, help='Override model ID for geometry/appearance')
+    p_run.add_argument('--stage', choices=stages, default=None, help='Override pipeline stage')
+    p_run.add_argument('--model', default=None, help='Override model ID for the selected stages')
 
     def parse_appearance_mode(value: str) -> str:
         deprecation = cfg.appearance_mode_deprecation(value)

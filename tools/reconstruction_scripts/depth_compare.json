@@ -1,0 +1,16 @@
+{
+  "name": "depth_compare",
+  "category": "inspection",
+  "runtime": "python",
+  "status": "builtin",
+  "script": "depth_compare.py",
+  "description": "Compare a scene with paired Pi3X depth and inspect residual panels.",
+  "spec_keys": [
+    "config",
+    "scene",
+    "slots",
+    "max_views",
+    "roi_xyxy"
+  ],
+  "usage": "run --python PYTHON --script SCRIPT --spec SPEC.json --out NEW_OUTPUT. See docs/minimum_tools/inspection_and_verification.md for config scene slots max_views roi_xyxy."
+}

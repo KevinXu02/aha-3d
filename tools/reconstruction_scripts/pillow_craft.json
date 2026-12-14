@@ -1,5 +1,6 @@
 {
   "name": "pillow_craft",
+  "category": "modeling",
   "runtime": "blender",
   "status": "builtin",
   "script": "pillow_craft.py",

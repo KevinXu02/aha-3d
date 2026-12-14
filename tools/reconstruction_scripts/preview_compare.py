@@ -964,8 +964,8 @@ def run(spec, out):
             raise ValueError('preview is exclusive with candidate, scene, blend, script and xray=true')
         if not spec.get('crops') or not spec.get('config'):
             raise ValueError('Saved preview requires config and non-empty crops')
-    elif bool(spec.get('candidate')) == bool(spec.get('scene')) or not (roots or spec.get('crops')):
-        raise ValueError('Supply one candidate or scene and at least one root or crop')
+    elif bool(spec.get('candidate')) == bool(spec.get('scene')) or not (roots or spec.get('crops') or spec.get('slots')):
+        raise ValueError('Supply one candidate or scene and at least one root, crop or slot')
     if ('blend' in spec or 'script' in spec) and ('candidate' not in spec or 'blend' in spec and 'script' in spec):
         raise ValueError('A single blend or script variant requires a parent candidate')
     config = read(spec['config'])
@@ -998,6 +998,8 @@ def run(spec, out):
         built = agent_tools.build(config, native, edit, scratch, Path(context['project_root']), previous=record)
         after = read(built['candidate'])['scene']
     selected = _slots(spec, native) if roots or 'slots' in spec else []
+    if not roots and not crops and 'slots' in spec:
+        crops = _crop_rows([dict(slot=s, bbox_xyxy=[0, 0, *data.size], id=f'slot_{s}') for s in selected], data)
     slots = list(dict.fromkeys([*selected, *crops]))
     scenes = {}
     xray = bool(roots) and spec.get('xray', False)

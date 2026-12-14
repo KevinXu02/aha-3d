@@ -1,5 +1,6 @@
 {
   "name": "delight",
+  "category": "appearance",
   "runtime": "python",
   "status": "builtin",
   "script": "delight.py",

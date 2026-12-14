@@ -16,6 +16,8 @@ Turn an ordinary room video or set of photos into an **editable 3D Blender scene
 
 ## How It Works
 
+**[Minimum Mode](docs/CONFIG.md#minimum-mode)** starts one autonomous `gpt-6.3-astra` session from calibrated photos and an editable camera scene. Start with [the preset](configs/run.minimum.example.json) or pass `--stage minimum` to both `check-config` and `run` with a fresh output directory. The agent uses [reconstruction tools](docs/minimum_tools/INDEX.md) on demand. This mode runs Codex with full local access.
+
 > [!TIP]
 > **First try vs. paper / experiment vs. GPT-Astra 6.3 settings**
 > - **Recommended for your first try (`main` mode)**: Pass `--object-coverage main` (or set `"object_coverage": "main"` in `run.json`) so geometry reconstructs the room shell and major furniture/appliances first. This runs much faster and uses far fewer tokens than reconstructing every small prop (`"all"`). To lower API cost further on an initial test, pair it with `--coverage-mode agent` (single geometry controller) and the default `1` refinement round.

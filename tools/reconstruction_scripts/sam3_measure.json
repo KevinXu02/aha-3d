@@ -1,0 +1,15 @@
+{
+  "name": "sam3_measure",
+  "category": "reference",
+  "runtime": "python",
+  "status": "builtin",
+  "script": "sam3_measure.py",
+  "description": "Lift SAM3 text masks to visible world points and report bounds and overlays. Requires CUDA and runtime.sam3.",
+  "spec_keys": [
+    "config",
+    "items",
+    "slots",
+    "confidence"
+  ],
+  "usage": "run --python PYTHON --script SCRIPT --spec SPEC.json --out NEW_OUTPUT. See docs/minimum_tools/reference_and_measurement.md for config items slots confidence."
+}

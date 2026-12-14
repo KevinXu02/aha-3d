@@ -1,0 +1,14 @@
+{
+  "name": "shell_build",
+  "category": "modeling",
+  "runtime": "blender",
+  "status": "builtin",
+  "script": "shell_build.py",
+  "description": "Build editable walls, floor and ceiling slabs with optional openings. Use --scene to retain starter cameras.",
+  "spec_keys": [
+    "parts",
+    "openings",
+    "structural_frame"
+  ],
+  "usage": "run --blender BLENDER --script SCRIPT --spec SPEC.json --out NEW_OUTPUT. See docs/minimum_tools/modeling_and_shell.md for parts openings structural_frame."
+}

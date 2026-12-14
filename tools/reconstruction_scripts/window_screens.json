@@ -1,0 +1,13 @@
+{
+  "name": "window_screens",
+  "category": "appearance",
+  "runtime": "python",
+  "status": "builtin",
+  "script": "window_screens.py",
+  "description": "Apply photographed glass and blind screens. Mask extraction requires CUDA SAM3.",
+  "spec_keys": [
+    "config",
+    "scene"
+  ],
+  "usage": "run --python PYTHON --script SCRIPT --spec SPEC.json --out NEW_OUTPUT. See docs/minimum_tools/appearance_and_scoring.md for config scene."
+}

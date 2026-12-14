@@ -14,6 +14,7 @@ from . import runtime as runtime_helpers
 
 SCHEMA_VERSION = 1
 DEFAULT_RUNTIME_REL = 'configs/runtime.local.json'
+DEFAULT_MINIMUM_MODEL = 'gpt-6.3-astra'
 DEFAULT_GEOMETRY_MODEL = 'gpt-6.2-astra'
 DEFAULT_SHELL_MODEL = 'gpt-6.2-sol'
 DEFAULT_APPEARANCE_MODEL = 'gpt-6.2-sol'
@@ -70,8 +71,9 @@ _METRICS_KEYS = frozenset({'python', 'HF_HOME', 'TORCH_HOME'})
 
 _RUN_KEYS = frozenset({
     'schema_version', 'name', 'out', 'runtime', 'input',
-    'geometry', 'appearance', 'export_browser',
+    'geometry', 'appearance', 'minimum', 'export_browser',
 })
+_MINIMUM_KEYS = frozenset({'enabled', 'model', 'reasoning_effort', 'task_instructions', 'timeout_seconds'})
 _INPUT_KEYS = frozenset({'video', 'frames', 'cameras', 'pi3x', 'reference', 'source_scene'})
 _GEOMETRY_KEYS = frozenset({
     *GEOMETRY_FEEDBACK_DEFAULTS,
@@ -381,7 +383,8 @@ def load_runtime(path_or_name: str | Path | None, root: Path, *, check_exists: b
     return resolved
 
 
-def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False) -> tuple[dict, list[str], list[str]]:
+def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False,
+                        stage: str | None = None) -> tuple[dict, list[str], list[str]]:
     """Validate and resolve a run configuration. Returns ``(resolved, errors, warnings)``."""
     root = Path(root).resolve()
     errors: list[str] = []
@@ -441,10 +444,34 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
         if not (has_frames_cams or has_pi3x):
             errors.append('run.input: provide either (frames + cameras) or a prepared pi3x bundle directory')
 
+    raw_min = run_cfg.get('minimum', {})
+    if not isinstance(raw_min, dict):
+        errors.append('run.minimum: must be an object')
+        raw_min = {}
+    _check_unknown_keys(raw_min, _MINIMUM_KEYS, 'run.minimum', errors)
+    minimum = dict(enabled=False, model=None, reasoning_effort='high', task_instructions=None, timeout_seconds=None)
+    minimum.update(raw_min)
+    min_on = minimum['enabled'] is True
+    if type(minimum['enabled']) is not bool:
+        errors.append('run.minimum.enabled: must be a boolean')
+    if minimum['model'] is None:
+        minimum['model'] = DEFAULT_MINIMUM_MODEL
+    elif not _is_nonempty_str(minimum['model']):
+        errors.append('run.minimum.model: must be null or a nonempty string')
+    else:
+        minimum['model'] = minimum['model'].strip()
+    if minimum['reasoning_effort'] not in REASONING_EFFORTS:
+        errors.append(f'run.minimum.reasoning_effort: must be one of {", ".join(REASONING_EFFORTS)}')
+    if minimum['task_instructions'] is not None and not isinstance(minimum['task_instructions'], str):
+        errors.append('run.minimum.task_instructions: must be a string or null')
+    timeout = minimum['timeout_seconds']
+    if timeout is not None and (not _is_int(timeout) or timeout < 1):
+        errors.append('run.minimum.timeout_seconds: must be a positive integer or null')
+
     # geometry block
     raw_geom = run_cfg.get('geometry')
     resolved_geom: dict = {
-        'enabled': True,
+        'enabled': not min_on,
         'model': DEFAULT_GEOMETRY_MODEL,
         'reasoning_effort': 'high',
         'source_inventory_reasoning_effort': 'medium',
@@ -608,13 +635,10 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
                 if extra in raw_geom and raw_geom[extra] is not None:
                     resolved_geom[extra] = raw_geom[extra]
 
-    if resolved_geom.get('enabled') and resolved_geom.get('coverage_mode') == 'parallel':
-        warnings.append(parallel_mode_warning(resolved_geom.get('model')))
-
     # appearance block
     raw_app = run_cfg.get('appearance')
     resolved_app: dict = {
-        'enabled': True,
+        'enabled': not min_on,
         'mode': 'full',
         'model': DEFAULT_APPEARANCE_MODEL,
         'reasoning_effort': 'high',
@@ -673,9 +697,18 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
                 else:
                     errors.append('run.appearance.lighting_fit_views: must be a positive integer or null')
 
+    if stage is None:
+        try:
+            stage = default_stage(dict(minimum=minimum, geometry=resolved_geom, appearance=resolved_app))
+        except ValueError:
+            pass  # An explicit stage can still resolve an ambiguous selection.
+    geometry_active = stage in (None, 'geometry', 'all') and resolved_geom['enabled']
+    if geometry_active and resolved_geom['coverage_mode'] == 'parallel':
+        warnings.append(parallel_mode_warning(resolved_geom['model']))
+
     if check_exists and resolved_input.get('pi3x'):
         bundle = Path(resolved_input['pi3x'])
-        shell_enabled = (resolved_geom.get('shell_stage') or {}).get('enabled')
+        shell_enabled = geometry_active and (resolved_geom.get('shell_stage') or {}).get('enabled')
         for key, filename in [('frames', 'inputs.json'), ('cameras', 'cameras.json'),
                               ('reference', 'reference_samples.npz')]:
             if resolved_input.get(key) or (key == 'reference' and not shell_enabled):
@@ -693,7 +726,7 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
                     errors.append(f'run.input.pi3x: {bundle / "inputs.json"} is missing source path')
                 elif not Path(src_media).is_file():
                     errors.append(f'run.input.pi3x: source media not found at {src_media}')
-        if resolved_app.get('enabled') and not (bundle / 'predictions.npz').is_file():
+        if stage in (None, 'appearance', 'all') and resolved_app['enabled'] and not (bundle / 'predictions.npz').is_file():
             errors.append(f'run.input.pi3x: missing {bundle / "predictions.npz"} (required by appearance keyframes)')
 
     # export_browser block
@@ -734,34 +767,40 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
         'input': resolved_input,
         'geometry': resolved_geom,
         'appearance': resolved_app,
+        'minimum': minimum,
         'export_browser': resolved_export,
     }
     return resolved, errors, warnings
 
 
-def load_run_config(path: str | Path, root: Path, *, check_exists: bool = False) -> dict:
+def load_run_config(path: str | Path, root: Path, *, check_exists: bool = False, stage: str | None = None) -> dict:
     """Load, validate, and resolve a run configuration JSON file."""
     source = Path(path).resolve()
     if not source.is_file():
         raise ValueError(f'Run config not found: {source}')
     data = read(source)
-    resolved, errors, _ = validate_run_config(data, root, check_exists=check_exists)
+    resolved, errors, _ = validate_run_config(data, root, check_exists=check_exists, stage=stage)
     if errors:
         raise ValueError(f'Invalid run config ({source}):\n  - ' + '\n  - '.join(errors))
     return resolved
 
 
 def default_stage(run_cfg: dict) -> str:
-    """Determine default pipeline stage from ``geometry.enabled`` and ``appearance.enabled``."""
-    g = bool(run_cfg.get('geometry', {}).get('enabled', True))
-    a = bool(run_cfg.get('appearance', {}).get('enabled', True))
+    """Select enabled stages unless the caller explicitly overrides them."""
+    minimum = (run_cfg.get('minimum') or {}).get('enabled')
+    g = (run_cfg.get('geometry') or {}).get('enabled', not minimum)
+    a = (run_cfg.get('appearance') or {}).get('enabled', not minimum)
+    if minimum:
+        if g or a:
+            raise ValueError('Enable either minimum or geometry/appearance, or pass --stage explicitly')
+        return 'minimum'
     if g and a:
         return 'all'
     if g:
         return 'geometry'
     if a:
         return 'appearance'
-    raise ValueError('Both geometry.enabled and appearance.enabled are false; pass --stage explicitly or enable a stage')
+    raise ValueError('All stages are disabled; pass --stage explicitly or enable a stage')
 
 
 def resolve_devices(runtime_cfg: dict, gpus: str | None = None, detected: list[int] | None = None) -> tuple[dict, str | None]:
@@ -797,6 +836,7 @@ def compile_pipeline_config(
     runtime_cfg: dict,
     root: Path,
     *,
+    stage: str | None = None,
     model_override: str | None = None,
     rounds_override: int | None = None,
     coverage_mode_override: str | None = None,
@@ -806,6 +846,8 @@ def compile_pipeline_config(
     """Compile a validated ``run.json`` + ``runtime.json`` into the exact dict for ``fixed_pipeline.run``
     (RUNTIME_CFG with the run's devices: resolve_devices)."""
     root = Path(root).resolve()
+    stage = stage or default_stage(run_cfg)
+    minimum = dict(run_cfg.get('minimum', {}))
     inp = run_cfg.get('input', {})
     geom = dict(run_cfg.get('geometry', {}))
     app = dict(run_cfg.get('appearance', {}))
@@ -813,8 +855,11 @@ def compile_pipeline_config(
     if model_override is not None:
         if not _is_nonempty_str(model_override):
             raise ValueError('--model must be a nonempty model ID')
-        geom['model'] = model_override.strip()
-        app['model'] = model_override.strip()
+        if stage == 'minimum':
+            minimum['model'] = model_override.strip()
+        else:
+            geom['model'] = model_override.strip()
+            app['model'] = model_override.strip()
     if rounds_override is not None:
         if not _is_int(rounds_override) or rounds_override < 0:
             raise ValueError('--rounds must be a nonnegative integer')
@@ -851,12 +896,16 @@ def compile_pipeline_config(
     if 'cameras' not in compiled and compiled.get('pi3x'):
         compiled['cameras'] = str(Path(compiled['pi3x']) / 'cameras.json')
     shell = geom.get('shell_stage')
-    if 'reference' not in compiled and compiled.get('pi3x') and isinstance(shell, dict) and shell.get('enabled'):
-        compiled['reference'] = str(Path(compiled['pi3x']) / 'reference_samples.npz')
+    if stage == 'minimum' or minimum.get('enabled'):
+        compiled['minimum'] = minimum
+    if 'reference' not in compiled and compiled.get('pi3x') and (stage == 'minimum' or (shell or {}).get('enabled')):
+        reference = Path(compiled['pi3x']) / 'reference_samples.npz'
+        if reference.is_file():
+            compiled['reference'] = str(reference)
 
     # Geometry section (merged over top-level by fixed_pipeline.run)
     workbench_default = 'gpu' if runtime_cfg.get('device') != 'cpu' and runtime_cfg.get('gpus') else 'cpu'
-    if geom.get('workbench_device') == 'gpu' and workbench_default == 'cpu':
+    if stage != 'minimum' and geom.get('workbench_device') == 'gpu' and workbench_default == 'cpu':
         raise ValueError("geometry.workbench_device='gpu' requires a GPU in the resolved runtime")
     geom_effort = geom.get('reasoning_effort', 'high')
     geom_sub_default = 'low' if geom_effort == 'low' else 'medium'
