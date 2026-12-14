@@ -556,7 +556,8 @@ class Thread:
             attempt['context_compactions'] = len(items)
             self.state.setdefault('context_compactions', []).append(
                 dict(call=record['name'], attempt=len(record['attempts']), items=items, at=now()))
-            self.state['tool_instructions_due'] = 'after_compaction'
+            if self.state.get('tool_instructions_policy'):
+                self.state['tool_instructions_due'] = 'after_compaction'
 
     @property
     def workdir(self):
@@ -899,8 +900,7 @@ class Thread:
                        completed=self.pending is not None, transport='tool', model_requests=sum(
                            m.get('method') == 'thread/tokenUsage/updated' for m in found), at=now())
         record['attempts'].append(attempt)
-        if self.state.get('tool_instructions_policy'):
-            self._note_compactions(record, attempt, found)
+        self._note_compactions(record, attempt, found)
         self._save()
         if self.pending is None:
             raise DecisionError('The model ended the decision turn without calling submit_decision; see %s' % log)
@@ -1023,8 +1023,7 @@ class Thread:
                                usage_status=progress.value.get('usage_status'), turn_id=progress.value['turn_id'],
                                model=record.get('model', self.state['model']),
                                images=len(images), completed=status == 'completed', transport='app-server', at=now())
-                if self.state.get('tool_instructions_policy'):
-                    self._note_compactions(record, attempt, found)
+                self._note_compactions(record, attempt, found)
                 if self.budget:
                     completed = next((m['params']['turn']['id'] for m in reversed(found)
                                       if m.get('method') == 'turn/completed'), None)

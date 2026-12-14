@@ -24,8 +24,8 @@
     "view_candidates_per_object": 5,
     "diagnostic_views_per_object": 3,
     "auto_image_limit": 8,
-    "context_rotate_tokens": 180000,
-    "episode_rotate_tokens": 100000,
+    "context_rotate_tokens": 272000,
+    "episode_rotate_tokens": 272000,
     "shell_stage": {
       "enabled": true,
       "record": null,

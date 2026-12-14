@@ -7,8 +7,8 @@ from .reconstruction_scripts import native_render_entry
 from aha3d.oss_config import geometry_feedback
 
 # The last native response's input includes its context, unlike cumulative billing.
-ROTATE_AT_INPUT_TOKENS = 180_000
-EPISODE_ROTATE_AT_INPUT_TOKENS = 100_000
+ROTATE_AT_INPUT_TOKENS = 272_000
+EPISODE_ROTATE_AT_INPUT_TOKENS = 272_000
 
 WORKER_FINISH = (
     'After completing all required visual and diagnostic review, disposition every assigned ID. '

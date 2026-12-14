@@ -1096,6 +1096,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                         context_resync_required = True
                     if inventory_delta and inventory_delta not in prompt:
                         inventory_snapshot = None
+                compactions_before = len((getattr(reviewer, 'state', None) or {}).get('context_compactions', ()))
                 try:
                     try:
                         action = reviewer.ask(decision_name,prompt,schema,images=attached,validate=validate_action,corrections=1,model=model,
@@ -1131,6 +1132,8 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     if context_checkpoint['mode'] == 'snapshot':
                         context_resync_required = False
                     checkpoint()
+                if len((getattr(reviewer, 'state', None) or {}).get('context_compactions', ())) > compactions_before:
+                    context_resync_required = True
                 if source_images:
                     if delivered_conversation != conversation:
                         delivered = []

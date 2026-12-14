@@ -26,8 +26,8 @@ GEOMETRY_FEEDBACK_DEFAULTS = {
     'auto_image_limit': 8,
 }
 GEOMETRY_ROTATE_DEFAULTS = {
-    'context_rotate_tokens': 180_000,
-    'episode_rotate_tokens': 100_000,
+    'context_rotate_tokens': 272_000,
+    'episode_rotate_tokens': 272_000,
 }
 DEFAULT_OBJECT_COVERAGE = 'all'
 REASONING_EFFORTS = ('low', 'medium', 'high', 'xhigh')
