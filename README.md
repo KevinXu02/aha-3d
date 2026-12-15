@@ -7,6 +7,9 @@
   <a href="configs/run.example.json"><img alt="Example config" src="https://img.shields.io/badge/Example_config-run.example.json-teal?style=for-the-badge"></a>
 </p>
 
+> [!WARNING]
+> **Please stick to [Minimum Mode](docs/CONFIG.md#minimum-mode) ([`configs/run.minimum.example.json`](configs/run.minimum.example.json)) for now.** We found that by tuning the **GPT-Astra 6.3** (`gpt-6.3-astra`) prompt, Minimum Mode can achieve results close to our full pipeline.
+
 Turn an ordinary room video or set of photos into an **editable 3D Blender scene** — complete with refined furniture geometry, photo-textured materials, fitted lighting, and an optional standalone interactive web viewer.
 
 ## News
