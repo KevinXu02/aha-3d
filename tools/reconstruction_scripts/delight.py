@@ -2,8 +2,7 @@
 import numpy as np
 from PIL import Image
 
-from aha3d.appearance.delight import default_radius, delight
-from aha3d.workflow.appearance_fit import delight_gate
+from aha3d.appearance.delight import default_radius, delight, delight_gate
 
 
 def run(spec, out):

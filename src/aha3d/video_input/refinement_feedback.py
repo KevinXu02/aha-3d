@@ -286,3 +286,27 @@ def observation(receipt, path):
                            evidence_receipt=path, fields=['images'], view_mode='zoom', kinds=['comparison'],
                            slots=result.get('slots', [])[:5]),
                 available_fields=['summary','images','metrics','transforms','icp','catalog'])
+
+
+def matched(row, out):
+    """Plain RGB crops share a frozen raster and ROI across revisions."""
+    from aha3d.engine.evidence import display
+    rgb = row['producers']['rgb']
+    old = {f['slot']: f for f in rgb.get('before', {}).get('frames', [])}
+    for frame in rgb['after'].get('frames', []):
+        slot = frame['slot']
+        paths = [('Source', frame['source'])]
+        if slot in old:
+            paths.append(('Before', old[slot]['render']))
+        paths.append(('Current', frame['render']))
+        image = Image.new('RGB', (420*len(paths), 400), '#161b22')
+        for j, (label, path) in enumerate(paths):
+            with Image.open(path) as src:
+                tile = src.crop(frame['roi']['bbox_xyxy'])
+            tile.thumbnail((416, 368), Image.Resampling.LANCZOS)
+            image.paste(tile, (j*420+(420-tile.width)//2, 30+(368-tile.height)//2))
+            ImageDraw.Draw(image).text((j*420+8, 6), f'{label}  /  slot {slot}', fill='white')
+        path = display(image, out/f'{slot}.jpg')
+        row['images'].append(path)
+        row['evidence_catalog'].append(dict(id=f'render:{slot}', kind='render', view_mode='zoom',
+                                             slot=slot, path=path))

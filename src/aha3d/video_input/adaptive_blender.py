@@ -436,6 +436,9 @@ def main():
     spec, out = read(spec_file), Path(destination)
     scene = bpy.context.scene
     operation = spec['operation']
+    if operation == 'room_probe':
+        from aha3d.blender.room_probe import probe
+        return probe(scene, spec, out)
     if operation == 'inventory_support':
         from aha3d.blender.placement_check import inventory_support
         previous = read(spec['previous']) if spec.get('previous') else None

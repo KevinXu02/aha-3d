@@ -239,6 +239,8 @@ def compare_depth(config, data, records, slots, out, source_spec, roi=None, rank
         raise ValueError('No depth sampling rays fall inside roi_xyxy')
     total_pixels = len(slots) * roi_pixels
     unavailable = []
+    from .quick_review import SIGN, stats as signed_stats, _groups
+    signed = {name: {} for name in samples}
     residuals = out / 'residuals'
     residuals.mkdir()
     for slot in slots:
@@ -271,6 +273,10 @@ def compare_depth(config, data, records, slots, out, source_spec, roi=None, rank
                                                   out=np.full(depth.shape, np.nan))
                   for name, depth in depths.items()}
         np.savez_compressed(residual_path, source_z=ref[0], joint_valid=common, **deltas)
+        for name, series in samples.items():
+            errors = deltas[name + '_delta_z'][common]*1000
+            for index, idx in _groups(series[slot]['owner'][common]):
+                signed[name].setdefault(roots[name][index]['id'], []).append(errors[idx])
         stats = depth_losses(ref[0], depths, common)
         for name, values in stats.items():
             totals[name] += values
@@ -296,7 +302,9 @@ def compare_depth(config, data, records, slots, out, source_spec, roi=None, rank
     report = dict(status='available' if totals['after'][0] else 'unavailable',
                   depth_units='metres' if metric else 'scene units (metric scale unverified)',
                   source_mode=source_spec['mode'], requested_slots=slots, unavailable_slots=unavailable,
-                  roi_xyxy=roi,
+                  roi_xyxy=roi, sign=SIGN,
+                  signed_rows={name: sorted((dict(root=k, **signed_stats(np.concatenate(v)))
+                      for k, v in series.items()), key=lambda r: -r['rays']) for name, series in signed.items()},
                   loss_domain='jointly valid optical-Z pixels on the same calibrated rays; pooled by pixel',
                   residual='candidate minus source', region_threshold='max(0.08 scene units, 0.08 * source_z)',
                   exclusions='invalid depth, unowned first hits, glass/windows and flagged uncertain surfaces',
@@ -373,6 +381,26 @@ def _mask_bbox(mask, size):
     scale = np.asarray(size) / np.asarray(mask.shape[::-1])
     return [int(np.floor(x.min()*scale[0])), int(np.floor(y.min()*scale[1])),
             int(np.ceil((x.max()+1)*scale[0])), int(np.ceil((y.max()+1)*scale[1]))]
+
+
+def room_review(config, data, record, out, before=None):
+    """One active pair per run. Immutable candidates share the on-disk exports."""
+    if not config.get('runtime', {}).get('blender'):
+        return None
+    from .quick_review import Review
+    cache = Path(config.get('_diagnostic_frames') or out) / 'review'
+    context = dict(config, frames=str(data.frames_path), cameras=str(data.cameras_path))
+    from . import shell_fit
+    frame = record.get('authoring_frame') or {}
+    if record.get('shell_layout'):
+        frame = shell_fit.load(record['shell_layout'])
+    context['_review_frame'] = (frame.get('structural_frame') or {}).get('world_from_parts', np.eye(4).tolist())
+    key = (cache, record['candidate_id'], before and before['candidate_id'])
+    if getattr(data, '_review_key', None) != key:
+        data._review = Review(context, record['scene'], out, before=before and before['scene'], cache=cache)
+        data._review_key = key
+    data._review.out = Path(out).resolve()
+    return data._review
 
 
 def inspect_xray(config, data, record, request, out):

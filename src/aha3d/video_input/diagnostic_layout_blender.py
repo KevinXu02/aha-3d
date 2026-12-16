@@ -1,11 +1,7 @@
 """Read evaluated semantic-root extents once; never render or save the scene."""
-import sys
-from pathlib import Path
 import numpy as np
 import bpy
 from mathutils import Vector
-sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
-from aha3d.io import read, write
 from aha3d.video_input import review_runner
 
 
@@ -31,12 +27,3 @@ def extract(frame_from_world):
         bounds[identity] = dict(min=low.tolist(), max=high.tolist(),
             bbox_volume=float(np.prod(np.maximum(high-low, 0))))
     return bounds
-
-
-if __name__ == '__main__':
-    request, output = sys.argv[sys.argv.index('--')+1:]
-    spec = read(request)
-    write(output, dict(policy=spec['policy'], candidate_id=spec['candidate_id'],
-        world_from_frame=spec['world_from_frame'],
-        objects=extract(np.linalg.inv(np.asarray(spec['world_from_frame'], dtype=float))),
-        source_unchanged=True, scene_saved=False, rendered=False, GPU_used=False))

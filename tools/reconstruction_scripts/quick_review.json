@@ -1,0 +1,25 @@
+{
+  "name": "quick_review",
+  "category": "inspection",
+  "runtime": "python",
+  "status": "builtin",
+  "script": "quick_review.py",
+  "description": "Visible contours, plan/elevation sections, signed optical depth and read-only suggest_fit pose and scale hints.",
+  "spec_keys": [
+    "config",
+    "scene",
+    "before",
+    "action",
+    "stride",
+    "slots",
+    "roots",
+    "part_name",
+    "ground",
+    "max_rays",
+    "crop",
+    "bbox",
+    "k"
+  ],
+  "usage": "run --python PYTHON --script SCRIPT --spec SPEC.json --out NEW_OUTPUT. See docs/minimum_tools/inspection_and_verification.md.",
+  "quick_reference": "config, scene, before?, action: depth_table (stride?), xray_view (slots, roots?, crop?), inspect_objects (roots or world bbox, k?) or suggest_fit (roots, part_name?, ground?, stride?, max_rays?). + farther / − nearer."
+}

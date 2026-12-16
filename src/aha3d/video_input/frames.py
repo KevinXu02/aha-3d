@@ -92,11 +92,13 @@ def _decode(meta, out):
     return manifest
 
 
-def overview(manifest, out, count=16, columns=4, width=1600):
-    """Evenly spaced keyframes labelled with slot, native frame and time."""
+def overview(manifest, out, count=16, columns=4, width=1600, *, slots=None):
+    """Selected or evenly spaced keyframes labelled with slot, native frame and time."""
     from PIL import Image, ImageDraw
     frames = manifest['frames']
-    picks = [frames[i] for i in spread(manifest, min(count, len(frames)))]
+    if slots is None:
+        slots = spread(manifest, min(count, len(frames)))
+    picks = [frames[i] for i in slots]
     columns = min(columns, len(picks))
     rows = (len(picks) + columns - 1) // columns
     w, h = manifest['size_wh']
@@ -109,8 +111,10 @@ def overview(manifest, out, count=16, columns=4, width=1600):
         with Image.open(frame['path']) as image:
             image.draft('RGB', (cell_w, cell_h))
             sheet.paste(image.resize((cell_w, cell_h), Image.Resampling.LANCZOS, reducing_gap=2), (x, y + 20))
-        draw.text((x + 4, y + 4), 'slot %d  frame %d  %.1fs' % (frame['slot'], frame['source_frame'],
-                                                                   frame['timestamp_seconds']), fill='white')
+        label = f"slot {frame['slot']}  frame {frame['source_frame']}"
+        if frame.get('timestamp_seconds') is not None:
+            label += f"  {frame['timestamp_seconds']:.1f}s"
+        draw.text((x + 4, y + 4), label, fill='white')
     sheet.save(out, quality=88)
     return str(Path(out).resolve())
 

@@ -2,22 +2,27 @@
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
 
 from aha3d.io import read
+
+
+def prediction_transform(path, cameras):
+    alignment = path / 'capture_alignment.json'
+    return np.asarray(read(alignment)['transform'] if alignment.is_file()
+                      else cameras.get('world_transform', np.eye(4)))
 
 
 def predictions(config, data, slots):
     """Return processed XYZ and confidence rasters indexed by observation slot."""
     path = Path(config['pi3x'])
     meta = read(path / 'inputs.json')
-    alignment = path / 'capture_alignment.json'
-    transform = np.asarray(read(alignment)['transform'] if alignment.is_file()
-                           else data.cameras.get('world_transform', np.eye(4)))
+    transform = prediction_transform(path, data.cameras)
     with np.load(path / 'predictions.npz') as archive:
         points, logits = archive['points'], archive['conf'][..., 0]
     result = {}
     for slot in set(slots):
+        if not 0 <= slot < len(data.frames):
+            raise ValueError('Invalid observation slot')
         i = meta['frame_indices'].index(data.frames[slot]['source_frame'])
         if list(points[i].shape[1::-1]) != meta['processed_size_wh']:
             raise ValueError('Pi3X prediction and processed rasters differ')
@@ -28,6 +33,7 @@ def predictions(config, data, slots):
 
 def mask_lifter(config, data, slots):
     """Sample only points observed in the masked frame, never a reprojected cloud."""
+    from PIL import Image
     if config.get('pi3x') and (Path(config['pi3x']) / 'predictions.npz').is_file():
         rasters = predictions(config, data, slots)
 

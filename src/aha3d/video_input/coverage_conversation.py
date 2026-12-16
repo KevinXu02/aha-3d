@@ -1,14 +1,13 @@
 """Native conversation handoff at a completed coverage group boundary."""
 from pathlib import Path
 
-from . import coverage_queue, inventory_placement, source_inventory
-from .fixed_inputs import diagnostic_inputs
-from .reconstruction_scripts import native_render_entry
-from aha3d.oss_config import geometry_feedback
+from . import coverage_queue, inventory_placement, repair_priorities, source_inventory
+from aha3d.engine.evidence import pages
+from aha3d.io import file_key
+from aha3d.oss_config import GEOMETRY_ROTATE_DEFAULTS, geometry_feedback
 
 # The last native response's input includes its context, unlike cumulative billing.
-ROTATE_AT_INPUT_TOKENS = 272_000
-EPISODE_ROTATE_AT_INPUT_TOKENS = 272_000
+ROTATE_AT_INPUT_TOKENS = GEOMETRY_ROTATE_DEFAULTS['context_rotate_tokens']
 
 WORKER_FINISH = (
     'After completing all required visual and diagnostic review, disposition every assigned ID. '
@@ -36,7 +35,7 @@ def switch(state, directory, reviewer=None):
     if previous != 'decisions' and reviewer is not None:
         state.setdefault('coverage_usage', {})[previous] = reviewer.usage()
     saved = state.setdefault('conversation_delivery', {})
-    keys = ('delivered_receipts', 'workflow_context_delivered', 'source_inventory_delivered',
+    keys = ('display_queue', 'delivered_receipts', 'workflow_context_delivered', 'source_inventory_delivered',
             'operation_rules_version', 'workflow_prompt_policy')
     saved[previous] = {k: state.pop(k) for k in keys if k in state}
     state.update(saved.pop(directory, {}))
@@ -47,10 +46,9 @@ def switch(state, directory, reviewer=None):
 def rotate(state, reviewer, number, boundary, config=None):
     """A new controller owns its next receipt and snapshot, never earlier deliveries."""
     cfg = config or {}
-    limit = (cfg.get('episode_rotate_tokens', EPISODE_ROTATE_AT_INPUT_TOKENS)
-             if boundary == 'episode'
-             else cfg.get('context_rotate_tokens', ROTATE_AT_INPUT_TOKENS))
-    if state.get('coverage_assignment') or not large_history(reviewer, limit):
+    key = 'episode_rotate_tokens' if boundary == 'episode' else 'context_rotate_tokens'
+    limit = cfg.get(key) or GEOMETRY_ROTATE_DEFAULTS[key]
+    if state.get('coverage_assignment') or state.get('display_queue') or not large_history(reviewer, limit):
         return
     directory = f'coverage_decisions/{boundary}_{number:05d}'
     if boundary != 'group':
@@ -122,30 +120,64 @@ def assignment_source_slots(config, state, data, record):
 
 def assignment_photos(data, config, slots):
     """Keep native slot selection and camera bindings, resize only the attached RGB."""
-    photos = diagnostic_inputs(data, config['_diagnostic_frames'])
-    return [photos.frames[s]['path'] for s in slots]
+    from PIL import Image
+    from aha3d.engine.evidence import display
+    images = []
+    for slot in slots:
+        source = data.frames[slot]['path']
+        path = Path(config['_diagnostic_frames']) / f'slot_{slot}_{file_key(source)}.jpg'
+        if path.exists():
+            images.append(str(path.resolve()))
+            continue
+        with Image.open(source) as im:
+            im.thumbnail((1120, 710), Image.Resampling.LANCZOS)
+            images.append(display(im, path))
+    return images
+
+
+def _priorities(state, candidate):
+    """Keep urgent evidence and read-only neighbors visible even in snapshot-only prompts."""
+    ids = set(state['coverage_assignment'])
+    queue = state['coverage_queues'][candidate]
+    issues, depths = [], []
+    for i, row in state['parent_findings'].items():
+        for item in row.get('deferred', []):
+            issues.append((i, 'deferred', item['issue'][:80], item['reason'][:100]))
+        if row.get('status') in ('issue', 'uncertain'):
+            issues.append((i, row['status'], (row.get('reason') or '')[:120]))
+        depths.extend((i, d) for d in row.get('depth_priorities', []))
+    depths.sort(key=lambda pair: repair_priorities.rank_key(pair[1]))
+    contacts, boundary = [], []
+    for code, a, b, value in queue['measurements']:
+        if a in ids or b in ids:
+            group = contacts if a in ids and b in ids else boundary
+            group.append((code, a, b, round(value, 4) if value is not None else None))
+    for i, (_, status, target, gap) in queue['support'].items():
+        if target and (i in ids) != (target in ids) and status == 'contact_observed':
+            boundary.append(('support', i, target, gap))
+
+    def priority(row):
+        return row[0] != 'penetration', row[0] in ('support_gap', 'support_unknown', 'support_missing'), -abs(row[3] or 0)
+
+    limit = 12 if any('best_slots' in d for _, d in depths) else 2
+    depth = [dict(id=i, p50_signed_mm=d['p50_signed_mm'], mae_mm=d['mae_mm'], best_slots=d['best_slots'])
+             if 'best_slots' in d else dict(id=i, slot=d['slot'], direction=d['direction'], score=d['score'])
+             for i, d in depths[:limit]]
+    return dict(issues=sorted(issues, key=lambda row: row[1])[:3], depth=depth,
+                contacts_m=sorted(contacts, key=priority)[:3], read_only_boundary_m=sorted(boundary, key=priority)[:5])
 
 
 def startup(state, data, config, out, candidate, record):
-    source_slots, slots = assignment_source_slots(config, state, data, record)
-    packet = dict(candidate=candidate, scene=record['scene'], scripts_latest_first=state['assignment_scripts'],
-                  script_note='Open scene for the merged or adopted geometry. Base and edit scripts describe recorded contributions.',
-                  adopted_from=record.get('native_submission', {}).get('path'),
-                  shell_layout=(record.get('shell_layout') or config.get('_agent_shell') or {}).get('path'),
+    _, slots = assignment_source_slots(config, state, data, record)
+    images = next(pages(assignment_photos(data, config, slots)), [])
+    packet = dict(candidate=candidate, scene=record['scene'], assigned=state['coverage_assignment'],
                   authoring_contract=str(out/'preparation/authoring_contract.json'),
-                  native_render_entry=native_render_entry(config, config.get('project_root', out)),
-                  source_slots=source_slots, image_order=slots, source_views=str(out/'source_views.json'),
-                  parent_instructions=state['parent_instructions'], parent_diagnostics=state['parent_diagnostics'], parent_findings=state['parent_findings'],
-                  reference_policy='Parent diagnostics are read-only references. No inherited receipt authority or visual review. Run diagnose for your own receipt.',
-                  completion=WORKER_FINISH,
-                  calls=dict(edit_scene={'candidate':candidate, 'instructions':'describe edit', 'script_path':'absolute build(ctx) file',
-                                         'edit_scope':{'targets':['assigned ID']}},
-                             adopt_scene={'candidate':candidate, 'scene':'new saved .blend', 'edit_scope':{'targets':['assigned ID']}},
-                             update_coverage={'candidate':candidate, 'dispositions':[{'id':'assigned ID','status':'accepted',
-                                              'issue':'specific issue','reason':'source basis'}], 'close':True,
-                                              'finish':True, 'reason':'review complete, ready for selection'},
-                             end_refinement={'candidate':candidate,'reason':'assigned group closed'}))
-    return packet, assignment_photos(data, config, slots)
+                  source_views=str(out/'source_views.json'), image_order=slots[:len(images)],
+                  parent_instructions=state['parent_instructions'],
+                  parent_findings=_priorities(state, candidate),
+                  full_state=str(out/'agent_state.json'),
+                  reference_policy='Parent observations are references only. Use your own evidence for review.')
+    return packet, images
 
 
 def child_context(state, out, record, workflow, findings):
@@ -195,6 +227,7 @@ def child_context(state, out, record, workflow, findings):
     dispositions = {i: {issue: {k: d[k] for k in ('status', 'reason')} for issue, d in decisions.items()}
                     for i, decisions in queue['dispositions'].items() if i in ids}
     coverage = dict(cursor=queue['cursor'], working_parent=queue['working_parent'],
+                    read_only_cluster_ids=coverage_queue.cluster_context(queue, ids),
                     assigned=state['coverage_assignment'], needs_decision=[i for i in queue['needs_decision'] if i in ids],
                     dispositions=dispositions, cross_group_pairs=seams)
     packet = dict(candidate=candidate, session=workflow['session'], evidence=workflow['evidence'],

@@ -19,13 +19,14 @@
     "small_object_reasoning_effort": "medium",
     "merge_reasoning_effort": "medium",
     "coverage_mode": "parallel",
+    "parallel_workers": 6,
     "object_coverage": "all",
     "max_refinement_rounds": 1,
     "view_candidates_per_object": 5,
     "diagnostic_views_per_object": 3,
-    "auto_image_limit": 8,
-    "context_rotate_tokens": 272000,
-    "episode_rotate_tokens": 272000,
+    "auto_image_limit": 12,
+    "context_rotate_tokens": 200000,
+    "episode_rotate_tokens": 200000,
     "shell_stage": {
       "enabled": true,
       "record": null,
@@ -36,10 +37,10 @@
   },
   "appearance": {
     "enabled": true,
-    "mode": "full",
-    "model": "gpt-6.2-sol",
+    "model": "gpt-6.3-astra",
     "reasoning_effort": "high",
-    "lighting_fit_views": null
+    "joint_fit": "off",
+    "review_views": 6
   },
   "export_browser": {
     "enabled": false,

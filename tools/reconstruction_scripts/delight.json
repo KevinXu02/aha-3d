@@ -5,6 +5,6 @@
   "status": "builtin",
   "script": "delight.py",
   "description": "Remove broad illumination from a rectified sRGB texture crop, preserving local pattern and mean luminance.",
-  "usage": "Pass source (image path), optional mask (white selects surface), radius (blur pixels), render (aligned shaded preview for the Full shading agreement check). Read texture.png and result.json.",
+  "usage": "Pass source (image path), optional mask (white selects surface), radius (blur pixels), render (aligned shaded preview for the shading agreement check). Read texture.png and result.json.",
   "spec_keys": ["source", "mask", "radius", "render"]
 }

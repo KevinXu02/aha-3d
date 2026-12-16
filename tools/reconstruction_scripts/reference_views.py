@@ -7,6 +7,8 @@ from PIL import Image, ImageDraw
 from aha3d.io import read
 from aha3d.video_input.fixed_inputs import load_inputs
 from aha3d.video_input.reference_points import predictions
+from aha3d.video_input.frames import overview
+from aha3d.video_input.survey import Survey, mirror_quadrant
 
 
 def plot(path, xyz, colors, cameras, axes):
@@ -47,17 +49,24 @@ def measure(spec, data, config):
     for item in spec['landmarks']:
         xyz, confidence = rasters[item['slot']]
         uv = np.asarray(item['pixel_uv'])
-        if np.any(uv < 0) or np.any(uv >= data.size):
+        if uv.shape != (2,) or not np.isfinite(uv).all() or np.any(uv < 0) or np.any(uv >= data.size):
             raise ValueError('pixel_uv outside the native photo')
         x, y = (uv * xyz.shape[1::-1] / data.size).astype(int)
         patch = xyz[max(0, y-2):y+3, max(0, x-2):x+3]
-        points[item['id']] = xyz[y, x]
-        rows.append(dict(item, point=xyz[y, x].tolist(), confidence=float(confidence[y, x]),
-                         patch_span=np.ptp(patch, axis=(0, 1)).tolist()))
+        patch = patch[np.isfinite(patch).all(axis=-1)]
+        point = xyz[y, x].tolist() if np.isfinite(xyz[y, x]).all() else None
+        points[item['id']] = point
+        score = float(confidence[y, x])
+        rows.append(dict(item, point=point, confidence=score if np.isfinite(score) else None,
+                         patch_span=np.ptp(patch, axis=0).tolist() if len(patch) else None))
     measurements = []
     for request in spec.get('measurements', []):
         kind = request['kind']
-        p = np.array([points[key] for key in request['landmarks']])
+        values = [points[key] for key in request['landmarks']]
+        if not values or None in values:
+            measurements.append(dict(request, value=None))
+            continue
+        p = np.array(values)
         if kind == 'median_height':
             value = np.median(p[:, 2])
         else:
@@ -71,6 +80,29 @@ def measure(spec, data, config):
 def run(spec, out):
     config = read(spec['config'])
     result = {}
+    if any(key in spec for key in ('target', 'picks', 'ray_plane', 'peaks', 'rectify', 'overview')):
+        survey = Survey.open(spec['config'])
+        if 'target' in spec:
+            options = {k: spec[k] for k in ('k', 'radius_m', 'pad') if k in spec}
+            result['best_views'] = survey.best_views(spec['target'], **options)
+        if 'picks' in spec:
+            result['picks'] = [survey.sample(**pick) for pick in spec['picks']]
+        if 'ray_plane' in spec:
+            result['ray_plane'] = survey.ray_plane(**spec['ray_plane'])
+        if 'peaks' in spec:
+            result['peaks'] = survey.peaks(**spec['peaks'])[:20]
+        if 'rectify' in spec:
+            patch = survey.rectify(**spec['rectify'])
+            if spec.get('mirror_quadrant'):
+                patch = mirror_quadrant(patch, spec['mirror_quadrant'])
+            Image.fromarray(patch).save(out / 'patch.png')
+            result['patch'] = str(out / 'patch.png')
+        if spec.get('overview') or spec.get('overview') == {}:
+            reps = survey.representatives(**(spec['overview'] if isinstance(spec['overview'], dict) else {}))
+            result['representatives'] = reps
+            result['overview'] = overview(survey.manifest, out / 'overview.jpg', slots=[r['slot'] for r in reps])
+        if not spec.get('landmarks') and not spec.get('views'):
+            return result
     if spec.get('landmarks'):
         data = load_inputs(config['frames'], config['cameras'])
         result.update(measure(spec, data, config))
@@ -80,7 +112,7 @@ def run(spec, out):
     if not reference:
         raise ValueError('Cloud plots require a reference_samples.npz with vertices')
     with np.load(reference) as cloud:
-        xyz = cloud['vertices']
+        xyz = cloud['vertices'] if 'vertices' in cloud else cloud['points']
         colors = cloud.get('colors')
     keep = np.isfinite(xyz).all(axis=1)
     if 'z_slice' in spec:

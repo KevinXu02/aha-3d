@@ -17,8 +17,7 @@ def _bound(path, artifacts):
     return path
 
 
-def _full_frame(path, candidate, record, data, *, coverage):
-    value = agent_tools.verify_receipt(path)
+def _full_frame(path, value, candidate, record, data, *, coverage):
     request, result = value['request'], value['result']
     if value['operation'] != 'compare_depth': return None
     if (request.get('candidate') != candidate or value.get('candidate_id') != record['candidate_id']):
@@ -64,6 +63,29 @@ def _route_slot(observation, editable):
     return dict(receipt=source, available=available, roots=roots)
 
 
+def _route_table(path, value, record, editable):
+    # The receipt shows only a preview. Rank the full table by hit share and
+    # capped MAE so a few extreme first hits cannot dominate the room.
+    table = read(value['result']['details'])
+    total = table['pooled']['rays']
+    glazing = {o['id'] for o in record['objects'] if o.get('semantic_class', '').lower().strip('/').split('/')[-1]
+               in ('window', 'glass', 'glazing', 'window_glass', 'glass_pane')}
+    roots = {}
+    for order, row in enumerate(table['rows']):
+        i = row['root']
+        if i not in editable or i in glazing or row['rays'] < max(400, .001*total):
+            continue
+        if row.get('projected_only') or not row['best_slots']:
+            continue
+        signed, mae = row['p50_signed_mm'], row['mae_mm']
+        if abs(signed) < 40 and mae < 60:
+            continue
+        roots[i] = dict(rays=row['rays'], mae_mm=mae, p50_signed_mm=signed, p90_mm=row['p90_mm'],
+                        best_slots=row['best_slots'], slot=row['best_slots'][0], order=order,
+                        score=row['rays']/total * min(mae, 200)/1000, evidence_receipt=path)
+    return dict(stride=table['stride'], roots=roots)
+
+
 def ingest(state, path, value, data):
     """Register each depth receipt at its first position in the host ledger."""
     from .refinement_workflow import shell_ids
@@ -74,7 +96,7 @@ def ingest(state, path, value, data):
     record = read(candidate)
     editable = {obj['id'] for obj in record['objects']} - set(shell_ids(record))
     entry = state.get('depth_routing', {}).get(candidate, {})
-    pending_sources, pending_slots = [], {}
+    pending_sources, pending_slots, table = [], {}, None
     nested = value['operation'] == 'inspect_coarse'
     sources = value['result']['receipts'] if nested else [path]
     for source in sources:
@@ -82,7 +104,14 @@ def ingest(state, path, value, data):
             continue
         if nested:
             _bound(source, value['artifacts'])
-        observation = _full_frame(source, candidate, record, data, coverage=True)
+        receipt = agent_tools.verify_receipt(source)
+        if receipt['result'].get('room_table'):
+            if (receipt['request']['candidate'] == candidate and receipt['candidate_id'] == record['candidate_id']
+                    and receipt['result']['status'] == 'ok'):
+                table = _route_table(source, receipt, record, editable)
+                pending_sources.append(source)
+            continue
+        observation = _full_frame(source, receipt, candidate, record, data, coverage=True)
         if observation is None:
             continue
         slots, _ = observation
@@ -93,15 +122,18 @@ def ingest(state, path, value, data):
         entry = index.setdefault(candidate, dict(sources=[], slots={}))
         entry['sources'].extend(pending_sources)
         entry['slots'].update(pending_slots)
+        if table is not None:
+            entry['room_table'] = table
 
 
 def routed(state, candidate):
-    slots = state.get('depth_routing', {}).get(candidate, {}).get('slots', {})
+    entry = state.get('depth_routing', {}).get(candidate, {})
     roots = {}
-    for observation in slots.values():
+    for observation in entry.get('slots', {}).values():
         for identity, row in observation['roots'].items():
             if identity not in roots or rank_key(row) < rank_key(roots[identity]):
                 roots[identity] = row
+    roots.update(entry.get('room_table', {}).get('roots', {}))
     return roots
 
 
@@ -113,7 +145,7 @@ def build(candidate, record, data, paths):
     """Aggregate full-frame evidence, newest per slot, using the existing ranker."""
     slots, sources, artifacts = {}, [], {}
     for path in dict.fromkeys(paths):
-        observation = _full_frame(path, candidate, record, data, coverage=False)
+        observation = _full_frame(path, agent_tools.verify_receipt(path), candidate, record, data, coverage=False)
         if observation is None:
             continue
         frames, bound = observation

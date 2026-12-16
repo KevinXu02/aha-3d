@@ -4,10 +4,14 @@ The photograph contains illumination. A source texture keeps its local pattern a
 its mean color, while broad brightness variation is divided out so Cycles lighting
 does not shade it a second time. Arrays are top-left, sRGB-encoded floats in [0, 1].
 """
+import math
+
 import numpy as np
 
 LUMINANCE = np.asarray([.2126, .7152, .0722])
 RATIO_LIMITS = (.25, 4.)
+DELIGHT_MAX_DEVIATION = math.log(1.5)
+DELIGHT_MIN_PIXELS = 400
 
 
 def srgb_to_linear(values):
@@ -96,3 +100,38 @@ def delight(pixels, mask, radius):
 def default_radius(mask, fraction=.1):
     """Blur scale tied to the masked region size: broad gradients, not pattern detail."""
     return max(2., fraction * float(np.sqrt(np.asarray(mask, dtype=bool).sum())))
+
+
+def broad_luminance(srgb):
+    """Linear luminance of an sRGB raster, as delight_gate compares it."""
+    return srgb_to_linear(np.asarray(srgb, dtype=np.float64)) @ LUMINANCE
+
+
+def delight_gate(source_srgb, render_srgb, mask, threshold=DELIGHT_MAX_DEVIATION, luminance=None):
+    """Allow de-lighting only where current render shading resembles the photograph.
+
+    Global brightness is excluded: de-lit and photographed textures keep the same
+    mean. The decision uses the spatial pattern of broad luminance on the surface.
+    luminance: optional (source, render) broad_luminance of the same rasters, when
+    several surfaces of one photograph are judged.
+    """
+    mask = np.asarray(mask, dtype=bool)
+    source_srgb = np.asarray(source_srgb, dtype=np.float64)
+    render_srgb = np.asarray(render_srgb, dtype=np.float64)
+    record = dict(threshold=threshold, masked_pixels=int(mask.sum()),
+        criterion='90th percentile |log(photo/render) broad luminance| after removing the median ratio')
+    if source_srgb.shape != render_srgb.shape:
+        return dict(record, apply=False, reason='render and source rasters differ')
+    if mask.sum() < DELIGHT_MIN_PIXELS:
+        return dict(record, apply=False, reason='too few source surface pixels to judge lighting')
+    radius = default_radius(mask)
+    photo_luminance, render_luminance = luminance or (broad_luminance(source_srgb), broad_luminance(render_srgb))
+    photo = masked_blur(photo_luminance, mask, radius)[mask]
+    render = masked_blur(render_luminance, mask, radius)[mask]
+    ratio = np.log(photo + 1e-4) - np.log(render + 1e-4)
+    scale = float(np.median(ratio))
+    deviation = float(np.percentile(np.abs(ratio - scale), 90))
+    apply = deviation <= threshold
+    return dict(record, apply=bool(apply), radius=radius, deviation=deviation, global_log_ratio=scale,
+        reason='render broad shading agrees with photograph' if apply else
+               'render broad shading differs from photograph; keep photographed pixels')

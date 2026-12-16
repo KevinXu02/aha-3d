@@ -1,5 +1,9 @@
 # Export and shared helpers
 
+Export the verified final `minimum/work/scene.blend`. In two-session runs, keep
+`minimum/work_round0/` read-only. For `--out page`, the runner owns sibling `page.runner.log`
+and `page.run.json`. Redirect stdout to a separate name.
+
 Run from `<out>/minimum/work/`. Replace `<ROOT>`, `<PYTHON>` and `<BLENDER>` with absolute paths.
 The agent inherits `AHA3D_SCRIPT_LIBRARY`. For cross-worktree reuse set it to the same absolute shared
 directory before starting each run. The default library lives under the current project's `runs/_tools`.
@@ -23,7 +27,7 @@ After a successful run, `--share` registers the executed version and observed sp
 PYTHONPATH="<ROOT>/src" "<PYTHON>" -m aha3d.video_input.reconstruction_scripts run --python "<PYTHON>" --script "$PWD/my_crop.py" --spec crop.json --out crop_trial --share "Rectify panel crops and preserve the grain direction"
 ```
 
-The run receipt gives the registered path. Without `families.json`, discovery shows the latest version
+Read `shared.manifest` in the run receipt. Resolve its `script` relative to that manifest. Without `families.json`, discovery shows the latest version
 of each name. A curated library exposes only selected versions. New shares remain callable by path until
 reviewed with `$aha3d-curate-scripts`. Use that skill separately to select one helper per capability.
 

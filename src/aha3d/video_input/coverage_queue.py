@@ -1,10 +1,12 @@
 """Revision-local scheduling for geometry coverage."""
-from collections import defaultdict
+from collections import Counter, defaultdict
+from heapq import heappop, heappush
 from itertools import combinations
-from math import dist
+from math import hypot
 from pathlib import Path
 
 from aha3d.io import read
+from aha3d.oss_config import DEFAULT_PARALLEL_WORKERS
 from . import diagnostic_schedule, refinement_session as session, shell_fit
 
 
@@ -27,60 +29,44 @@ def _support_state(row):
     return [placement.get('availability'), support.get('status'), support.get('target'), support.get('gap_m')]
 
 
-def _is_shelf(obj):
-    return obj.get('semantic_class', '').lower().split('/')[-1] in ('shelf', 'shelving')
-
-
-def _fixed_support(obj):
-    label = obj.get('semantic_class', '')
-    return shell_fit.kind(label) in ('wall', 'floor') or _is_shelf(obj)
-
-
-def _needs_attention(obj, row):
-    placement = row.get('placement', {})
-    return (row.get('status') != 'supported' or (placement.get('contacts') and not _fixed_support(obj))
-            or placement.get('availability') != 'available'
-            or (placement.get('support') or {}).get('status') not in ('contact_observed', 'not_applicable'))
-
-
-def _editable_pair(objects, rows, a, b):
-    return not any(_fixed_support(objects[i]) and rows.get(i, {}).get('status') != 'issue' for i in (a, b))
-
-
-GROUP_SIZE = 30
-SMALL_FURNITURE_MAX = 3
-FURNITURE_GROUP_SIZE = 6
-MAX_FURNITURE_MERGE_DIST_M = 2.5
 REOPEN_TOLERANCE_M = 0.003
-SEAT_KINDS = frozenset(('chair', 'armchair', 'sofa', 'couch', 'bench', 'stool'))
-SEAT_SOFT_SUFFIXES = frozenset(('pad', 'cushion', 'pillow', 'throw', 'blanket', 'bolster'))
-ARCHITECTURAL_HUB_KINDS = frozenset((
-    'baseboard', 'baseboards',
-    'trim', 'architectural_trim',
-    'molding', 'crown_molding',
-    'doorframe', 'door_frame', 'door_casing', 'doorway',
-    'window', 'window_trim', 'window_frame',
-    'beam', 'soffit',
-))
+MAJOR = diagnostic_schedule.FURNITURE | diagnostic_schedule.EQUIPMENT | {
+    'cabinet_module', 'drying_rack', 'window', 'door', 'instrument', 'guitar',
+}
+LIGHTWEIGHT = diagnostic_schedule.REPEATED | {
+    'clothing', 'laundry', 'garment', 'textile', 'paper', 'photo', 'figurine',
+}
+SHARED_SURFACES = (
+    'baseboard', 'baseboards', 'trim', 'molding',
+    'door', 'doorframe', 'door_frame', 'door_casing', 'doorway', 'door_assembly',
+    'window', 'window_frame', 'window_assembly', 'sill', 'beam', 'soffit',
+    'floor', 'wall', 'ceiling', 'wall_surface', 'floor_surface',
+    'wall_finish', 'ceiling_finish', 'floor_finish', 'floor_covering', 'flooring',
+    'rug', 'carpet', 'parquet', 'parquet_finish',
+)
+SURFACE_SUFFIXES = tuple('_' + s for s in SHARED_SURFACES)
 
 
-def _is_structural_hub(obj):
-    label = obj.get('semantic_class') or ''
-    kind = label.strip('/').split('/')[-1].lower().replace(' ', '_')
-    return shell_fit.kind(label) is not None or kind in ARCHITECTURAL_HUB_KINDS
+def _shared_surface(kind, box, floors):
+    if shell_fit.kind(kind) or kind in SHARED_SURFACES or kind.endswith(SURFACE_SUFFIXES):
+        return True
+    if not box:
+        return False
+    lo, hi = box
+    area = (hi[0] - lo[0]) * (hi[1] - lo[1])
+    return area >= 1 and hi[2] - lo[2] <= 0.05 and any(abs(lo[2] - z) <= 0.05 for z in floors or [0])
 
 
-def _pair_owners(key, before, after, objects, changed):
+def _pair_owners(key, before, after, schedulable, shell, changed):
     """A current issue has two witnesses, but a residual needs only one decision."""
     if key not in after:
         return None
     code, a, b = key
-    endpoints = objects.keys() & ({a} if code.startswith('support_') else {a, b})
+    endpoints = schedulable & ({a} if code.startswith('support_') else {a, b})
+    editable = endpoints - shell
     if key not in before:
-        if code == 'surface_overlap':
-            editable = {i for i in endpoints if not shell_fit.kind(objects[i].get('semantic_class', ''))}
-            if moved := editable & changed:
-                return moved
+        if code == 'surface_overlap' and (moved := editable & changed):
+            return moved
         return endpoints
     old, new = before[key], after[key]
     if old == new:
@@ -93,7 +79,6 @@ def _pair_owners(key, before, after, objects, changed):
             return None
         if delta > 0:
             return endpoints
-    editable = {i for i in endpoints if not shell_fit.kind(objects[i].get('semantic_class', ''))}
     if not editable:
         return set()
     moved = editable & changed
@@ -106,22 +91,28 @@ def _support_trigger(before, after):
             or before[1] in ('contact_observed', 'overlap') and after[1] in ('unknown', 'missing'))
 
 
-def _centers(record, revision):
-    """World centers for spatial grouping and ordering within a container."""
+def _bounds(record, revision):
+    """Use the latest world bounds for floor-plan grouping."""
     boxes = {i: b['after'] for i, b in revision.get('change_report', {}).get('world_aabbs', {}).items() if b.get('after')}
     summary = Path(record['scene']).with_name('scene_summary.json')
-    if not boxes and summary.is_file():
+    if len(boxes) < len(record['objects']) and summary.is_file():
         for view in read(summary)['views']:
             for row in view['roots']:
                 boxes.setdefault(row['id'], [row['bbox_min'], row['bbox_max']])
-    return {i: tuple((a + b) / 2 for a, b in zip(lo, hi)) for i, (lo, hi) in boxes.items()}
+    return boxes
 
 
-def connected_components(ids, neighbors, *, key):
-    """Return connected units in deterministic root order."""
-    units = []
+def _components(ids, links):
+    """Join support chains, contacts and any unfinished assignments transitively."""
+    neighbors = defaultdict(set)
+    for link in links:
+        members = [i for i in link if i in ids]
+        for a, b in zip(members, members[1:]):
+            neighbors[a].add(b)
+            neighbors[b].add(a)
+
     unseen = set(ids)
-    for i in sorted(ids, key=key):
+    for i in sorted(ids):
         if i not in unseen:
             continue
         unit, stack = [], [i]
@@ -131,273 +122,140 @@ def connected_components(ids, neighbors, *, key):
             unit.append(root)
             adjacent = neighbors[root] & unseen
             unseen.difference_update(adjacent)
-            stack.extend(sorted(adjacent))
-        units.append(sorted(unit, key=key))
-    return units
+            stack.extend(adjacent)
+        yield sorted(unit)
 
 
-def _longest_floor_axis(points):
-    return max((0, 1), key=lambda k: max(p[k] for p in points) - min(p[k] for p in points))
-
-
-def split_large(unit, centers=None):
-    """Balanced floor-axis slices of a component larger than GROUP_SIZE."""
-    if len(unit) <= GROUP_SIZE:
-        return [list(unit)]
-    known = [centers[i] for i in unit if centers and i in centers]
-    if len(known) > 1:
-        axis = _longest_floor_axis(known)
-        unit = sorted(unit, key=lambda i: (i not in centers, centers.get(i, (0, 0))[axis], i))
-    count = -(-len(unit) // GROUP_SIZE)
-    size = -(-len(unit) // count)
-    return [list(unit[k:k + size]) for k in range(0, len(unit), size)]
-
-
-def _penetrations(ids, objects, rows, pairs):
-    neighbors = defaultdict(set)
-    for code, a, b in pairs:
-        if code == 'penetration' and a in ids and b in ids and _editable_pair(objects, rows, a, b):
-            neighbors[a].add(b)
-            neighbors[b].add(a)
-    return neighbors
-
-
-def penetration_roots(objects, rows, pairs):
-    editable = {i for i in objects if not shell_fit.kind(objects[i].get('semantic_class', ''))}
-    return set(_penetrations(editable, objects, rows, pairs))
-
-
-def furniture_units(objects, rows, pairs):
-    kinds = {i: diagnostic_schedule.kind(obj) for i, obj in objects.items()
-             if not _is_structural_hub(obj)}
-    major = {i for i, kind in kinds.items() if kind in diagnostic_schedule.FURNITURE}
-    if not major:
-        return []
-    neighbors = _penetrations(kinds, objects, rows, pairs)
-    seats = {i for i in major if kinds[i] in SEAT_KINDS}
-    soft = {i for i, kind in kinds.items() if kind.split('_')[-1] in SEAT_SOFT_SUFFIXES}
-    seat_furnishings = seats | soft
-    soft_links = defaultdict(set)
-    seat_supports = {}
-    for i in seat_furnishings:
+def _clusters(ids, kinds, rows, boxes):
+    floors = [boxes[i][1][2] for i, kind in kinds.items() if i in boxes and shell_fit.kind(kind) == 'floor']
+    local = {i for i in ids if not _shared_surface(kinds[i], boxes.get(i), floors)}
+    links = []
+    for i in local:
         placement = rows.get(i, {}).get('placement', {})
-        support = (placement.get('support') or {}).get('target')
-        if i in soft and support in seats:
-            seat_supports[i] = support
-        partners = {c['partner'] for c in placement.get('contacts', [])}
-        partners.add(support)
-        partners.discard(i)
-        for partner in partners & (soft if i in seats else seat_furnishings):
-            soft_links[i].add(partner)
-            soft_links[partner].add(i)
-
-    frontier = sorted(seats)
-    owner = {seat: seat for seat in seats}
-    while frontier:
-        next_frontier = []
-        for node in frontier:
-            for partner in sorted(soft_links[node] & soft):
-                # Reserve directly supported items for their seat in the first wave.
-                if partner in owner or seat_supports.get(partner, node) != node:
-                    continue
-                owner[partner] = owner[node]
-                neighbors[node].add(partner)
-                neighbors[partner].add(node)
-                next_frontier.append(partner)
-        frontier = sorted(next_frontier, key=lambda node: (node, owner[node]))
-
-    return [unit for unit in connected_components(major | neighbors.keys(), neighbors, key=str)
-            if not major.isdisjoint(unit)]
+        support = placement.get('support') or {}
+        if support.get('status') in ('contact_observed', 'overlap') and support.get('target') in local:
+            links.append((i, support['target']))
+        for contact in placement.get('contacts', []):
+            if contact['code'] == 'penetration' and contact['partner'] in local:
+                links.append((i, contact['partner']))
+    return list(_components(ids, links))
 
 
-def _floor_center(unit, centers):
-    known = [center for i in unit if (center := centers.get(i)) is not None]
-    return tuple(sum(c[k] for c in known) / len(known) for k in (0, 1)) if known else None
+def expand_units(ids, clusters):
+    """Reopen a local assembly together when a repair touches a member."""
+    for unit in clusters:
+        if not ids.isdisjoint(unit):
+            ids.update(unit)
 
 
-def _pack_furniture(units, centers, penetrations, full_units, kinds=None):
-    """Pack small same-tier non-seat furniture units with bounded floor distances."""
-    seats = {i for i, kind in (kinds or {}).items() if kind in SEAT_KINDS}
-    sizes = {i: len(unit) for unit in full_units for i in unit}
-    original_units = {i: index for index, unit in enumerate(full_units) for i in unit}
-    focused, packed, positions, cluster_centers, owners = [], {}, {}, {}, {}
-    tiers = defaultdict(list)
-    for unit in sorted(map(sorted, units)):
-        # Keep seats, fragments of large units and mixed repair assignments focused.
-        if (not seats.isdisjoint(unit) or len(unit) > SMALL_FURNITURE_MAX
-                or any(i not in sizes or sizes[i] > SMALL_FURNITURE_MAX for i in unit)
-                or len({original_units[i] for i in unit}) > 1
-                or (center := _floor_center(unit, centers)) is None):
-            focused.append(unit)
+def _effort(kind):
+    if kind in MAJOR:
+        return 4
+    return 0.5 if kind in LIGHTWEIGHT else 1
+
+
+def _zones(units, boxes, q):
+    """Merge nearby units by effort-weighted average linkage, penalizing overload."""
+    effort = q['effort']
+    loads = {tuple(unit): sum(effort[i] for i in unit) for unit in units}
+    total = sum(loads.values())
+    count = min(q['max_zones'], len(units), max(1, round(total / 60)))
+    if count == len(units):
+        return units
+    if count == 1:
+        return [sorted(i for unit in units for i in unit)]
+    target = total / count
+    regions = q['regions']
+    overlaps = {(a, b) for code, a, b, _ in q['measurements'] if code == 'surface_overlap'}
+    centers = {i: tuple((a + b) / 2 for a, b in zip(lo, hi)) for i, (lo, hi) in boxes.items()}
+
+    def distance(i, j):
+        x, y, z = centers.get(i, (0, 0, 0))
+        u, v, w = centers.get(j, (0, 0, 0))
+        affinity = 1
+        if regions.get(i) and regions[i] == regions.get(j):
+            affinity = 0.25
+        elif (i, j) in overlaps or (j, i) in overlaps:
+            affinity = 0.5
+        return (0.15 + hypot(x - u, y - v, 0.25 * (z - w))) * affinity
+
+    distances = defaultdict(dict)
+    heap = []
+
+    def link(a, b, d):
+        distances[a][b] = distances[b][a] = d
+        cost = d * (1 + ((loads[a] + loads[b]) / target) ** 2)
+        # Ignore rotation roundoff and break ties by stable member IDs.
+        heappush(heap, (round(cost, 12), min(a, b), max(a, b)))
+
+    for a, b in combinations(loads, 2):
+        link(a, b, min(distance(i, j) for i in a for j in b))
+    while len(loads) > count:
+        _, a, b = heappop(heap)
+        if a not in loads or b not in loads:
             continue
-        anchor = unit[0]
-        tiers[not penetrations.isdisjoint(unit)].append(anchor)
-        packed[anchor] = unit
-        positions[anchor] = center
-        cluster_centers[anchor] = [center]
-        owners.update(dict.fromkeys(unit, anchor))
-
-    # Try nearest pairs first, breaking ties by root IDs.
-    for anchors in tiers.values():
-        for distance, a, b in sorted((dist(positions[a], positions[b]), a, b) for a, b in combinations(anchors, 2)):
-            if distance > MAX_FURNITURE_MERGE_DIST_M:
-                break
-            left, right = owners[a], owners[b]
-            if (left != right and len(packed[left]) + len(packed[right]) <= FURNITURE_GROUP_SIZE
-                    and all(dist(p, q) <= MAX_FURNITURE_MERGE_DIST_M
-                            for p in cluster_centers[left] for q in cluster_centers[right])):
-                merged = packed.pop(right)
-                packed[left].extend(merged)
-                cluster_centers[left].extend(cluster_centers.pop(right))
-                owners.update(dict.fromkeys(merged, left))
-    return sorted([*focused, *packed.values()], key=min)
+        ea, eb = loads.pop(a), loads.pop(b)
+        merged = tuple(sorted(a + b))
+        loads[merged] = ea + eb
+        for other in loads:
+            if other != merged:
+                d = (ea * distances[other].pop(a) + eb * distances[other].pop(b)) / (ea + eb)
+                link(merged, other, d)
+        del distances[a], distances[b]
+    return [list(group) for group in sorted(loads)]
 
 
-def order_groups(groups, units, penetrations, depths):
+def order_groups(groups, q, depths):
     from .repair_priorities import rank_key
-    furniture = {i for unit in units for i in unit}
+    furniture = {i for unit in q['furniture_units'] for i in unit}
+    penetrating = {i for code, a, b, _ in q['measurements'] if code == 'penetration' for i in (a, b)}
 
     def priority(group):
         members = furniture.intersection(group)
-        tier = 0 if not penetrations.isdisjoint(members) else 1 if members else 2
+        tier = 0 if not penetrating.isdisjoint(members) else 1 if members else 2
         return tier, min((rank_key(depths[i]) for i in group if i in depths), default=(float('inf'),))
 
     return sorted(groups, key=priority)
 
 
-def _draft(ids, objects, rows, centers, pairs, prior_groups, *, furniture=None, depths=None):
-    """Split editable units into focused furniture groups and compact clutter regions."""
-    if furniture is None:
-        furniture = furniture_units(objects, rows, pairs)
-    penetrating = penetration_roots(objects, rows, pairs)
-    pending_units = [members for unit in furniture if (members := [i for i in unit if i in ids])]
-    kinds = {i: diagnostic_schedule.kind(objects[i]) for unit in pending_units for i in unit}
-    focused = [piece for unit in _pack_furniture(pending_units, centers, penetrating, furniture, kinds)
-               for piece in split_large(unit, centers)]
-    ids = set(ids).difference(i for group in focused for i in group)
-    neighbors = _penetrations(ids, objects, rows, pairs)
-    last = max(prior_groups.values(), default=-1) + 1
+def draft(ids, q, boxes, *, depths, open_groups=()):
+    q.pop('repartitioned', None)
+    units = list(_components(ids, [*q['clusters'], *open_groups]))
+    return order_groups(_zones(units, boxes, q), q, depths)
 
-    clutter_penetrations = set(neighbors)
 
-    def priority(i):
-        return (prior_groups.get(i, last), i not in clutter_penetrations, rows.get(i, {}).get('status') != 'issue',
-                objects[i].get('semantic_class', ''), i)
-
-    supports = {i: (row.get('placement', {}).get('support') or {}).get('target') for i, row in rows.items()}
-
-    def container(i):
-        seen = {i}
-        root = i
-        while (target := supports.get(root)) in objects and not shell_fit.kind(objects[target].get('semantic_class', '')):
-            if target in seen:
-                return None
-            seen.add(target)
-            root = target
-            if _is_shelf(objects[root]):
-                break
-        return root if root != i else None
-
-    roots = {i: container(i) for i in ids}
-
-    # Keep editable penetration components atomic (only splitting if a component itself exceeds GROUP_SIZE).
-    units = [piece for unit in connected_components(ids, neighbors, key=priority)
-             for piece in split_large(unit, centers)]
-
-    # Couple editable clutter across containers without treating fixed supports as shared links.
-    unit_of = {i: idx for idx, unit in enumerate(units) for i in unit}
-    coupled = defaultdict(set)
-    for i, idx in unit_of.items():
-        if _fixed_support(objects[i]):
+def preview(q):
+    effort, regions = q['effort'], q['regions']
+    tail = q['groups'][q['cursor']:]
+    lines = [f"PROPOSED COVERAGE — {sum(map(len, tail))} editable roots, {sum(map(bool, tail))} zones "
+             f"(limit {q['max_zones']}, coordinator owns shell)"]
+    for index, group in enumerate(tail, q['cursor']):
+        if not group:
             continue
-        sup = supports.get(i)
-        if sup in unit_of and unit_of[sup] != idx and not _fixed_support(objects[sup]):
-            coupled[idx].add(unit_of[sup])
-            coupled[unit_of[sup]].add(idx)
-        for contact in rows.get(i, {}).get('placement', {}).get('contacts', ()):
-            partner = contact.get('partner')
-            if partner in unit_of and unit_of[partner] != idx and not _fixed_support(objects[partner]):
-                coupled[idx].add(unit_of[partner])
-                coupled[unit_of[partner]].add(idx)
-    coupled_units = []
-    for idxs in connected_components(range(len(units)), coupled, key=lambda idx: priority(units[idx][0])):
-        if len(idxs) > 1 and sum(len(units[idx]) for idx in idxs) <= GROUP_SIZE:
-            coupled_units.append(sorted((i for idx in idxs for i in units[idx]), key=priority))
-        else:
-            coupled_units.extend(units[idx] for idx in idxs)
-
-    # Keep cross-container units in the spatial draft.
-    containers = defaultdict(list)
-    spatial = []
-    for unit in coupled_units:
-        targets = {roots[i] for i in unit}
-        target = next(iter(targets)) if len(targets) == 1 else None
-        if target is not None:
-            containers[target].append(unit)
-        else:
-            spatial.append(unit)
-    container_groups = []
-    for target, components in containers.items():
-        if sum(map(len, components)) <= GROUP_SIZE:
-            spatial.append([i for unit in components for i in unit])
-            continue
-        # Keep small multi-hop sub-stacks together, while unpacking oversized stacks back to atomic penetration units.
-        unit_of = {i: idx for idx, unit in enumerate(components) for i in unit}
-        stack_neighbors = defaultdict(set)
-        for i, idx in unit_of.items():
-            sup = supports.get(i)
-            if sup != target and sup in unit_of and unit_of[sup] != idx:
-                stack_neighbors[idx].add(unit_of[sup])
-                stack_neighbors[unit_of[sup]].add(idx)
-        packable = []
-        for idxs in connected_components(range(len(components)), stack_neighbors, key=lambda idx: priority(components[idx][0])):
-            merged = sorted((i for idx in idxs for i in components[idx]), key=priority)
-            if len(merged) <= GROUP_SIZE:
-                packable.append(merged)
-            else:
-                packable.extend(components[idx] for idx in idxs)
-        group = []
-        positions = [(unit, _floor_center(unit, centers)) for unit in packable]
-        known = [p for _, p in positions if p is not None]
-        axis = _longest_floor_axis(known) if known else 0
-        positions.sort(key=lambda row: (row[1][axis] if row[1] is not None else float('inf'), row[0]))
-        for unit, _ in positions:
-            if group and len(group) + len(unit) > GROUP_SIZE:
-                container_groups.append(group)
-                group = []
-            group.extend(unit)
-        container_groups.append(group)
-    units = spatial
-
-    def split(part):
-        # Recursive proportional cut along the longer floor axis into ceil(n/GROUP_SIZE) regions.
-        total = sum(len(u) for u, _ in part)
-        if len(part) == 1 or total <= GROUP_SIZE:
-            return [part]
-        regions = -(-total // GROUP_SIZE)
-        axis = _longest_floor_axis([p for _, p in part])
-        part = sorted(part, key=lambda row: (row[1][axis], row[0]))
-        half, count, cut = total * (regions // 2) / regions, 0, 1
-        for n, (unit, _) in enumerate(part[:-1], 1):
-            count += len(unit)
-            cut = n
-            if count >= half:
+        counts = Counter(regions[i] for i in group if regions.get(i))
+        labels = ', '.join(region[:30] for region, _ in counts.most_common(2))
+        anchors = {}
+        for i in sorted(group, key=lambda i: (-effort[i], len(i), i)):
+            anchors.setdefault(regions.get(i) or i, i)
+            if len(anchors) == 3:
                 break
-        return split(part[:cut]) + split(part[cut:])
+        load = sum(effort[i] for i in group)
+        lines.append(f"{index}  {labels}  {len(group)} roots  effort {load:g}  {', '.join(anchors.values())}")
+    lines.append(f"Choose 1..{q['max_zones']} zones. Dispatch up to {q['max_zones']} with dispatch_coverage "
+                 "or merge/repartition with update_coverage(groups=...). Keep coupled targets together. "
+                 "For a small room or light tail, handle one group directly without workers. "
+                 "See coverage_queues[candidate] in agent_state.json.")
+    return '\n' + '\n'.join(lines)
 
-    positions = [(unit, _floor_center(unit, centers)) for unit in units]
-    located = [(u, p) for u, p in positions if p is not None]
-    regions = split(located) if located else []
-    groups = [[i for u, _ in region for i in u] for region in regions]
-    loose = []
-    for unit in (u for u, p in positions if p is None):
-        if not loose or len(loose[-1]) + len(unit) > GROUP_SIZE:
-            loose.append([])
-        loose[-1].extend(unit)
-    groups += loose + container_groups
-    focused.sort(key=lambda g: min(map(priority, g)))
-    drafted = focused + sorted((sorted(g, key=priority) for g in groups if g), key=lambda g: min(map(priority, g)))
-    return order_groups(drafted, furniture, penetrating, depths or {})
+
+def cluster_context(q, ids):
+    active = set(ids)
+    return sorted(i for unit in q['clusters'] if not active.isdisjoint(unit) for i in unit if i not in active)
+
+
+def _split_clusters(groups, clusters, *, include_new=False):
+    location = {i: n for n, group in enumerate(groups) for i in group}
+    return [unit for unit in clusters if len({location.get(i) for i in unit if include_new or i in location}) > 1]
 
 
 def refresh(state, candidate, record):
@@ -407,27 +265,38 @@ def refresh(state, candidate, record):
 
 def refresh_with_owners(state, candidate, record, *, dispatch_basis=None, owner_baselines=None):
     """Return the current queue and the roots that owe a decision on this refresh."""
+    from .refinement_workflow import shell_ids
     revision = session.require_valid(state, candidate)
     queues = state.setdefault('coverage_queues', {})
     parent = revision['parent']
     existing = queues.get(candidate) if dispatch_basis is None else None
     previous = existing or queues.get(parent, {})
     basis = dispatch_basis or previous
-    objects = {o['id']: o for o in record['objects']}
+    shell = set(shell_ids(record))
+    kinds = {o['id']: diagnostic_schedule.kind(o) for o in record['objects']}
+    assignment = state.get('coverage_assignment')
+    parallel = 'parallel_workers' in state
+    ids = kinds.keys() - shell if parallel or assignment else set(kinds)
     rows = state.get('object_audit', {}).get(candidate, {}).get('objects', {})
+    boxes = _bounds(record, revision)
+    clusters = _clusters(ids, kinds, rows, boxes)
+    inventory = state.get('source_inventory', {}).get('objects', {})
+    regions = {i: (entry.get('region') or '').strip() for key, entry in inventory.items()
+               if entry.get('status') != 'excluded'
+               for i in entry.get('model_root_ids', [key]) if i in ids}
     pairs = _issues(rows)
     before = {(code, a, b): v for code, a, b, v in basis.get('measurements', [])}
     measurements = [[*key, value] for key, value in sorted(pairs.items())]
-    support = {i: _support_state(rows.get(i, {})) for i in objects}
+    support = {i: _support_state(rows.get(i, {})) for i in kinds}
     audit = {i: [row['status'], row.get('reason'), row.get('checks')] for i, row in rows.items()
              if row.get('status') in ('issue', 'uncertain')}
     concerns = {key: row for key, row in state.get('concerns', {}).items()
                 if row.get('origin') == 'user' and (row.get('status') != 'resolved'
                                                     or row.get('resolved_on') != candidate)}
     # Snapshot targeted concerns so an identical refresh does not undo their review.
-    targets = {key: [row.get('reason'), row.get('text'), sorted(set(row.get('object_ids') or [key]) & objects.keys())]
+    targets = {key: [row.get('reason'), row.get('text'), sorted(set(row.get('object_ids') or [key]) & kinds.keys())]
                for key, row in concerns.items()}
-    fresh = {i for i in audit if audit[i] != basis.get('audit', {}).get(i) and i in objects}
+    fresh = {i for i in audit if audit[i] != basis.get('audit', {}).get(i) and i in kinds}
     fresh.update(i for key, value in targets.items() if value != basis.get('concerns', {}).get(key)
                  for i in value[2])
     prior_support = dict(basis.get('support', {}))
@@ -453,54 +322,60 @@ def refresh_with_owners(state, candidate, record, *, dispatch_basis=None, owner_
             if (code == 'support_gap' and key not in baseline and a not in changed
                     and prior_support.get(a, [None, None])[1] in ('unknown', 'missing')):
                 continue
-            owners = _pair_owners(key, baseline, pairs, objects, changed)
+            owners = _pair_owners(key, baseline, pairs, ids, shell, changed)
             if owners == set():
                 residuals.add(key)
                 events.add(key)
             elif owners and (retained := owners & endpoints):
                 fresh.update(retained)
                 events.add(key)
-    assignment = state.get('coverage_assignment')
-    if assignment:
-        fresh.intersection_update(assignment)
+    fresh.intersection_update(assignment or ids)
     cursor = previous.get('cursor', 0)
-    closed = {i for group in previous.get('groups', [])[:cursor] for i in group}
-    groups = [[i for i in group if i in objects and (n >= cursor or i not in fresh)]
-              for n, group in enumerate(previous.get('groups', []))]
+    prior_groups = previous.get('groups', [])
+    splits = []
+    # Later rounds keep closed siblings as context. Only open targets need a common owner.
+    whole_units = parallel and len(session.initialize(state)['episodes']) <= 1
+    if previous.get('clusters') != clusters:
+        splits = _split_clusters(prior_groups if whole_units else prior_groups[cursor:], clusters, include_new=whole_units)
+    if whole_units:
+        # Observed support can join previously separate zones without creating an audit issue.
+        for unit in splits:
+            fresh.update(unit)
+        expand_units(fresh, clusters)
+    closed = {i for group in prior_groups[:cursor] for i in group}
+    groups = [[i for i in group if i in ids and (n >= cursor or i not in fresh)]
+              for n, group in enumerate(prior_groups)]
     dispositions = {i: decisions if existing else {
         issue: dict(d, candidate=candidate, inherited_from=parent) for issue, d in decisions.items()}
-        for i, decisions in previous.get('dispositions', {}).items() if i in objects}
-    q = dict(candidate=candidate, working_parent=previous.get('working_parent', candidate),
+        for i, decisions in previous.get('dispositions', {}).items() if i in ids}
+    q = dict(candidate=candidate, max_zones=state.get('parallel_workers', DEFAULT_PARALLEL_WORKERS),
+             clusters=clusters, regions=regions, effort={i: _effort(kinds[i]) for i in ids},
+             working_parent=previous.get('working_parent', candidate),
              last_closed_episode=previous.get('last_closed_episode'),
-             closed_episodes={i: ep for i, ep in previous.get('closed_episodes', {}).items() if i in objects},
+             closed_episodes={i: ep for i, ep in previous.get('closed_episodes', {}).items() if i in ids},
              groups=groups, cursor=cursor, dispositions=dispositions, measurements=measurements,
              support=support, audit=audit, concerns=targets, protected_residuals=sorted(map(list, residuals)),
-             needs_decision=sorted((set(previous.get('needs_decision', [])) & objects.keys()) | fresh),
-             reopened=sorted((set(previous.get('reopened', [])) & objects.keys()) | (closed & fresh)))
-    q['furniture_units'] = furniture_units(objects, rows, pairs)
-    furniture = {i for unit in q['furniture_units'] for i in unit}
-    furniture_changed = previous.get('furniture_units', []) != q['furniture_units']
+             needs_decision=sorted((set(previous.get('needs_decision', [])) & ids) | fresh),
+             reopened=sorted((set(previous.get('reopened', [])) & ids) | (closed & fresh)))
+    major = {i for i in ids if kinds[i] in diagnostic_schedule.FURNITURE}
+    q['furniture_units'] = [unit for unit in q['clusters'] if not major.isdisjoint(unit)]
     assigned = {i for group in groups for i in group}
-    new = {i for i in objects.keys() - assigned if i in fresh or i in furniture or _needs_attention(objects[i], rows.get(i, {}))}
+    new = ids - assigned
     if assignment:
         q['groups'] = [list(assignment)]
         q['cursor'] = int(bool(cursor) and all(
             i in dispositions and i not in q['needs_decision'] for i in assignment))
-    elif new or fresh or furniture_changed:
-        preferred = {i: n for n, group in enumerate(groups[cursor:]) for i in group}
-        split = any(code == 'penetration' and a in preferred and b in preferred
-                    and preferred[a] != preferred[b] and _editable_pair(objects, rows, a, b)
-                    for code, a, b in pairs)
-        if new or split or furniture_changed:
-            groups[cursor:] = _draft(set(preferred) | new, objects, rows, _centers(record, revision), pairs, preferred,
-                                     furniture=q['furniture_units'])
-
-    if not assignment:
+    else:
         from .repair_priorities import routed
         depths = routed(state, candidate)
-        if depths:
-            tail = groups[cursor:]
-            groups[cursor:] = order_groups(tail, q['furniture_units'], penetration_roots(objects, rows, pairs), depths)
+        tail = groups[cursor:]
+        changed_draft = parallel and (previous.get('regions') != regions or previous.get('max_zones') != q['max_zones'])
+        if new or changed_draft or splits:
+            groups[cursor:] = draft(new.union(*tail), q, boxes, depths=depths)
+        elif previous.get('repartitioned'):
+            q['repartitioned'] = True
+        elif depths:
+            groups[cursor:] = order_groups(tail, q, depths)
     # Keep the displayed seams across identical refreshes, including after a repartition.
     if existing and before == pairs:
         q['seams'] = existing['seams']
@@ -523,8 +398,8 @@ def refresh_with_owners(state, candidate, record, *, dispatch_basis=None, owner_
     if not assignment:
         remap_seams(q)
     _skip_empty(q)
-    q['omissions'] = [identity for identity, entry in sorted(state.get('source_inventory', {}).get('objects', {}).items())
-                      if entry.get('status') != 'excluded' and objects.keys().isdisjoint(entry.get('model_root_ids', [identity]))]
+    q['omissions'] = [identity for identity, entry in sorted(inventory.items())
+                      if entry.get('status') != 'excluded' and kinds.keys().isdisjoint(entry.get('model_root_ids', [identity]))]
     queues[candidate] = q
     return q, fresh
 
@@ -551,12 +426,24 @@ def remaining(q):
             if i not in q['dispositions'] or i in needs_decision}
 
 
-def small_tail(q):
-    return sum(bool(group) for group in q['groups'][q['cursor']:]) <= 1 or len(remaining(q)) <= 15
+def single_group(groups):
+    return sum(bool(group) for group in groups) <= 1
 
 
 def update(state, q, request, *, parallel=False):
-    assigned = current(q)
+    groups = request.get('groups')
+    if groups is not None:
+        tail = [i for group in q['groups'][q['cursor']:] for i in group]
+        if (not isinstance(groups, list) or any(not isinstance(g, list) or not g for g in groups)
+                or sorted(i for g in groups for i in g) != sorted(tail)):
+            raise ValueError('Repartition all remaining assigned IDs exactly once')
+        max_zones = q['max_zones']
+        if parallel and (len(groups) > max_zones or _split_clusters(groups, q['clusters'])):
+            raise ValueError(f'Use at most {max_zones} zones and keep coupled objects together')
+    proposed = groups if groups is not None else q['groups'][q['cursor']:]
+    if parallel and request.get('close') and not single_group(proposed):
+        raise ValueError('Merge remaining zones into one group for direct closure or dispatch coverage')
+    assigned = proposed[0] if proposed else []
     pending = {}
     for row in request.get('dispositions', []):
         i = row['id']
@@ -567,19 +454,10 @@ def update(state, q, request, *, parallel=False):
         pending.setdefault(i, {})[row['issue']] = dict(
             id=i, status=row['status'], issue=row['issue'], reason=row['reason'],
             candidate=q['candidate'], recorded_on=q['candidate'])
-    groups = request.get('groups')
-    if groups is not None:
-        tail = [i for group in q['groups'][q['cursor']:] for i in group]
-        if (not isinstance(groups, list) or any(not isinstance(g, list) or not g for g in groups)
-                or sorted(i for g in groups for i in g) != sorted(tail)):
-            raise ValueError('Repartition all remaining assigned IDs exactly once')
-        if parallel and any(len(g) > GROUP_SIZE for g in groups):
-            raise ValueError(f'Parallel coverage groups may contain at most {GROUP_SIZE} roots')
-    proposed = dict(q, groups=q['groups'][:q['cursor']] + groups) if groups is not None else q
-    if parallel and request.get('close') and not small_tail(proposed):
-        raise ValueError('Dispatch coverage until one open group or at most 15 unprocessed roots remain')
     if groups is not None:
         q['groups'][q['cursor']:] = groups
+        if parallel:
+            q['repartitioned'] = True
         if not state.get('coverage_assignment'):
             remap_seams(q)
     for i, decisions in pending.items():
@@ -621,7 +499,8 @@ def packet(q, rows, *, parallel=False):
     if parallel:
         remaining_ids = remaining(q)
         return dict(cursor=q['cursor'], group_count=len(q['groups']), assigned=ids,
-                    remaining_root_count=len(remaining_ids), direct_close=small_tail(q),
+                    remaining_root_count=len(remaining_ids), direct_close=single_group(q['groups'][q['cursor']:]),
+                    read_only_cluster_ids=cluster_context(q, ids),
                     working_parent=q['working_parent'], cross_group_pairs=q['seams'],
                     reopened_ids=sorted(remaining_ids.intersection(q.get('reopened', []))))
     details = {}

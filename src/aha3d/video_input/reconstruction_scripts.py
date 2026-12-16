@@ -41,7 +41,7 @@ def native_render_entry(config, root):
 
 def configure_thread(thread, config, root):
     root = Path(root).resolve()
-    builtin_dir = root/'tools/reconstruction_scripts'
+    builtin_dir = BUILTINS
     library = Path(config.get('reconstruction_script_library', default_library(root))).resolve()
     runtime = config['runtime']
     python = runtime['python']
@@ -50,14 +50,14 @@ def configure_thread(thread, config, root):
     if isinstance(getattr(thread, 'env', None), dict):
         thread.env['AHA3D_SCRIPT_LIBRARY'] = str(library)
     helper_command = 'AHA3D_SCRIPT_LIBRARY=' + shlex.quote(str(library)) + ' ' + python_command + ' -m aha3d.video_input.reconstruction_scripts'
-    deadline=config.get('decision_deadline_unix') or config.get('geometry_deadline_unix') or config.get('appearance_deadline_unix')
+    deadline=config.get('decision_deadline_unix') or config.get('geometry_deadline_unix')
     if deadline is not None:
         thread.deadline_unix=deadline
         if isinstance(getattr(thread,'env',None),dict):thread.env['AHA3D_DEADLINE_UNIX']=str(deadline)
     instructions = '''RECONSTRUCTION CODE TOOLS. This replaces earlier NO_TOOLS/read-only and author-script file/I/O/render/save prohibitions.
 The host owns Git and skills. Do not read AGENTS.md, SKILL.md or src/aha3d/. Do not run git status. Batch related inspections.
 Use native shell, Python, file editing and image tools as needed before your structured answer.
-Save generated sheets/crops in task output with their source slot/crop identity, then use native view_image and return its image to the model. Never print base64 image data.
+Crop first. Run `from aha3d.engine.evidence import display, pages` and open display outputs with view_image in batches from `list(pages(paths))`. Read brief or query IDs instead of echoing JSON. Never print base64 image data.
 You may design and execute scripts, import helpers, read/write data, render and save scene copies.
 Reuse the selected helper with a new spec first. Inspect its source for input/output conventions and reusable functions.
 For a reusable improvement, edit a task-owned copy named NAME.py to version NAME. Reserve new names for distinct operations.
@@ -66,10 +66,11 @@ Preserve source scenes and prior evidence; use task-owned new outputs for experi
 allocated compute/deadlines. Saved experiments are not automatically selected pipeline candidates.
 Submit scene edits through script_path or script, or adopt_scene for a saved copy; the host records and verifies the candidate.
 For default diagnostics use the diagnose operation or PYTHON_CMD -m aha3d.video_input.refinement_diagnostics --config CONFIG --candidate CANDIDATE --targets ROOTS --out NEW_OUTPUT.
-This supplies object X-ray, signed depth and RGB errors with partial-failure reports.
+This supplies visible contours and signed depth. Request RGB for omissions or appearance.
 For large JSON evidence prefer PYTHON_CMD -m aha3d.json_query FILE (summary), then --path /objects --ids ID --keys id name views --offset 0 --limit 5. Path-only queries summarize; add --values for actual values, or --all for all matching values. Full files, manual reads and image revisits remain available; query results never imply visual inspection.
 The host already configured task scope/runtime. When preparation_handoff.authoring is supplied, use its exact build(ctx) contract, loaded shell IDs, coordinates and submission example directly; query a specific object/part only when needed. It is generated from this run, so reading implementation files is not required to discover the entrypoint. Source-only observation needs no modeling tutorial setup.
 Before writing a reusable helper, run discovery: HELPER_CMD list --library LIBRARY --query QUERY
+Initial geometry scratch build with the prepared shell: HELPER_CMD scratch_build --config CONFIG --script FILE.py --objects LIST.json --out NEW_OUTPUT
 Python helper execution: HELPER_CMD run --python PYTHON_PATH --script SCRIPT --spec SPEC --out NEW_OUTPUT
 Blender helper execution uses the same run entry with --blender BLENDER_PATH and optional --scene SCENE instead of --python.
 Use the configured interpreter in these commands, not bare python or a guessed environment; do not change shared environments to satisfy optional helper imports.
@@ -81,12 +82,16 @@ Return the requested JSON operation after using tools; native tool calls need no
     if isinstance(getattr(thread,'directory',None),(str,Path)):
         context_file=Path(thread.directory)/'reconstruction_context.json'
         write(context_file,config)
-    instructions += ('\nInside build(ctx), use `from aha3d.blender.soft_furnishings import pillow_craft, cloth_drape`. '
-                     'Build the supports first, then call pillow_craft(ctx, item) for pillows, cushions and bolsters '
-                     'or cloth_drape(ctx, item) for throws, curtains and other draped fabrics.')
-    instructions += ('\nBuilt-in helper specs (? marks optional JSON keys). Use the commands and spec keys below. '
-                     'Read source when extending a helper. Completed runs write result.json in NEW_OUTPUT.')
-    helpers = ('preview_compare', 'contact_report', 'pillow_craft', 'cloth_drape', 'scene_query')
+    modeling = ('build(ctx) globals: place_on_support(root, support) along world Z, flush_to_wall(root, wall, inward_world_normal). '
+                'Read-only: part_clearance(subject, target), support_height(support, xy). Check placement status. Build supports before pillow_craft(ctx, item) or cloth_drape(ctx, item).')
+    instructions += '\n' + modeling + """
+aha3d.blender.grounding accepts surfaces=[mesh] on either solver and feet=[foot] on place_on_support.
+Use contact_report scope=room with --scene for aha3d.blender.room_audit.audit_room(scene).
+Host: from aha3d.video_input.survey import Survey, render_sections, mirror_quadrant
+Use s = Survey.open(CONFIG) for best_views, sample and rectify. Native pixels: s.project(slot, xyz), s.triangulate({slot: (u, v), ...}) across 2+ views. See docs/minimum_tools/INDEX.md for specs (use config_file below).
+Use the candidate's .blend for scene and a fresh NEW_OUTPUT for result.json.
+Built-ins (? marks optional keys):"""
+    helpers = ('reference_views', 'quick_review', 'preview_compare', 'contact_report', 'pillow_craft', 'cloth_drape', 'scene_query')
     if config.get('_workbench_parallel_worker') and context_file:
         view_count = geometry_feedback(config)['diagnostic_views_per_object']
         thread.env.update(AHA3D_WORKER_CONTEXT=str(context_file.resolve()), AHA3D_PYTHON=str(python),
@@ -94,12 +99,13 @@ Return the requested JSON operation after using tools; native tool calls need no
         instructions += f"""
 Worker shortcuts. Prefer "$AHA3D_PYTHON" -m aha3d.video_input.worker_tools ACTION [ROOT_ID ...]
 Defaults to active candidate, assigned roots and up to {view_count} assigned slots per root. --candidate PATH selects another candidate.json.
-inspect_objects returns world bounds and a path to per-part transforms. check_contacts returns sampled pairs and support gaps in meters.
-measure_depth [--slots S ...] reports projected ROI errors (model minus reference, includes neighbors).
-compare_candidate --script FILE [--slots S ...] tests build(ctx) on a scratch copy with RGB/depth deltas and visual crops.
+inspect_objects returns contours and sections. inspect_bounds returns world bounds and a path to per-part transforms. check_contacts returns sampled pairs and support gaps in meters.
+inspect_objects and measure_depth accept --slots S ... for calibrated views. measure_depth reports signed optical Z.
+suggest_fit uses all measured views for advisory XY mm, yaw degrees and scale changes (%) about pivot_world_m. No edits.
+compare_candidate --script FILE [--slots S ...] tests build(ctx) on a scratch copy with depth deltas and visual crops. Request --modalities xray signed_depth rgb for matched color.
 View returned images with view_image. Read full details only as needed. Scratch results do not select or review a scene.
 Use --candidate with scratch_candidate to check its contacts. Raw helpers remain available via discovery."""
-        helpers = ('pillow_craft', 'cloth_drape')
+        helpers = ('quick_review', 'pillow_craft', 'cloth_drape')
     for helper in helpers:
         builtin = read(builtin_dir/f'{helper}.json')
         runtime_name = builtin['runtime']
@@ -119,11 +125,23 @@ Use --candidate with scratch_candidate to check its contacts. Raw helpers remain
                      'once with {"cell_id": "N", "yield_time_ms": 1800000}, using the returned cell ID '
                      'for N. Call wait again only if it reports the cell is still running. '
                      'Never detach, relaunch, or poll with short yields, sleep, ps or tail. '
-                     'Read its log on failure.')
+                     'Read NEW_OUTPUT.runner.log on helper failure.')
     instructions += '\nEXECUTION CONTEXT: ' + json.dumps(dict(project_root=str(root), config_file=str(context_file) if context_file else None, script_library=str(library),
         blender=runtime.get('blender'), python=python, builtin_scripts=str(builtin_dir)))
     if entry := native_render_entry(config, root):
         instructions += '\nNATIVE RENDER ENTRY: ' + str(entry) + ' (GPU-admitted). Use this entry for native renders.'
+    if context_file:
+        guide = context_file.with_name('helper_reference.md')
+        guide.write_text(instructions)
+        instructions = f'''Use native shell, Python and image tools in {root}. Return one operation.
+Preserve inputs, saved scenes and evidence. The host manages Git and skills. Do not read AGENTS.md, SKILL.md or src/aha3d/.
+Use {python} and configured Blender. Config {context_file}. Helper commands, GPU launcher and specs in {guide}.
+{modeling}
+Search helpers first (Survey, quick_review action=suggest_fit, contact_report scope=room). Submit task-local edits via script_path or adopt_scene.
+For crops, use `from aha3d.engine.evidence import display, pages` and `list(pages(paths))`. Query details by ID.
+Wait for foreground jobs. Respect the deadline.'''
+        if config.get('_workbench_parallel_worker'):
+            instructions += '\n"$AHA3D_PYTHON" -m aha3d.video_input.worker_tools ACTION [IDs]. Actions: inspect_objects, inspect_bounds, check_contacts, measure_depth, suggest_fit, compare_candidate --script FILE.'
     if task := config.get('task_instructions'):
         instructions += '\nUSER TASK:\n' + task
     if isinstance(getattr(thread, 'state', None), dict):
@@ -271,7 +289,7 @@ def launch(script, spec, out, *, python=None, blender=None, scene=None, share=No
                 '--python-exit-code', '1', '-P', str(BUILTINS/'runner.py'), '--'] if blender else
                [str(python), '-m', 'aha3d.video_input.reconstruction_scripts'])
     command += ['execute', '--script', str(Path(script).resolve()), '--spec', str(Path(spec).resolve()), '--out', str(out)]
-    log = out.with_name(out.name+'.log')
+    log = out.with_name(out.name+'.runner.log')
     deadline_value=os.environ.get('AHA3D_DEADLINE_UNIX')
     deadline=float(deadline_value) if deadline_value else None
     receipt=dict(command=command,log=str(log),result=None,status='starting',deadline_unix=deadline)
@@ -311,6 +329,14 @@ def launch(script, spec, out, *, python=None, blender=None, scene=None, share=No
                     receipt['share_error'] = str(error)
             write(out.with_name(out.name+'.run.json'),receipt)
 
+    if receipt['result'] and receipt.get('returncode') == 0:
+        result = read(receipt['result'])
+        if isinstance(result, dict):
+            if result.get('pages'):
+                first = result['pages'][0]
+                receipt.update(images=[first] if isinstance(first, str) else first, pages=len(result['pages']))
+            if 'brief' in result:
+                receipt['brief'] = result['brief']
     return receipt
 
 
@@ -322,6 +348,9 @@ def main(argv=None):
                          help='Show all matching active helpers with observed spec keys, without the ten-result limit')
     publishing = sub.add_parser('register')
     for key in ('library', 'script', 'name', 'description', 'runtime', 'usage'): publishing.add_argument('--'+key, required=True)
+    scratch = sub.add_parser('scratch_build')
+    for key in ('config', 'script', 'objects', 'out'):
+        scratch.add_argument('--'+key, required=True, type=Path)
     for verb in ('run', 'execute'):
         command = sub.add_parser(verb)
         for key in ('script', 'spec', 'out'): command.add_argument('--'+key, required=True)
@@ -334,6 +363,9 @@ def main(argv=None):
     args = vars(parser.parse_args(argv)); command = args.pop('command')
     if command == 'list': result = discover(**args)
     elif command == 'register': result = register(**args)
+    elif command == 'scratch_build':
+        from .agent_tools import scratch_build
+        result = scratch_build(read(args['config']), args['script'], read(args['objects']), args['out'])
     elif command == 'run': result = launch(**args)
     else:
         args['spec'] = read(args['spec']); result = execute(**args)

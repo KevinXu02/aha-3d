@@ -3,16 +3,15 @@
 Snapshots and per-decision packets are immutable. Full findings remain queryable;
 unchanged state adds no new text to the persistent conversation.
 """
-import copy
 from difflib import SequenceMatcher
 import json
 import sys
+from aha3d.json_query import command
 from pathlib import Path
 
 from aha3d.io import read, signature, write_frozen
-from aha3d.json_query import command as query_command
 
-FORMAT = 'refinement_context_v1'
+FORMAT = 'refinement_context_v2'
 
 
 def _row_ids(rows):
@@ -105,7 +104,22 @@ def prepare(state, out, decision, workflow, findings, *, conversation, reset=Fal
         if _load(checkpoint, binding) is None:
             raise ValueError('Prepared workflow context changed or belongs to another conversation')
         return saved['text'], dict(checkpoint, conversation=conversation)
-    snapshot = dict(format=FORMAT, workflow=copy.deepcopy(workflow), findings=copy.deepcopy(findings))
+    # Store complete role-scoped evidence separately. Only diff the delivered projection.
+    detail = packet_path.with_suffix('.full.json')
+    write_frozen(detail, dict(workflow=workflow, findings=findings))
+    coverage = workflow.get('coverage') or {}
+    if coverage:
+        assigned = list(coverage.get('assigned', []))
+        coverage = dict(assigned=assigned, **{k:coverage[k] for k in
+            ('cursor','group_count','remaining_root_count','direct_close','needs_decision') if k in coverage})
+        workflow = dict(coverage=coverage, **{k: workflow[k] for k in
+            ('candidate','session','evidence','configured_rounds','finding_counts','full_state') if k in workflow})
+    if isinstance(workflow.get('session'), dict):
+        workflow = dict(workflow, session={k:v for k,v in workflow['session'].items()
+            if k not in ('working','selected','last_valid') or v != workflow.get('candidate')})
+    workflow = {k:v for k,v in workflow.items() if k in ('coverage','candidate','session') or len(json.dumps(v))<700}
+    findings = [{k:r[k] for k in ('id','kind','status','reason','count') if k in r} for r in findings]
+    snapshot = dict(format=FORMAT, workflow=workflow, findings=findings)
     version = signature(snapshot)
     snapshot_path = folder / 'snapshots' / (version + '.json')
     write_frozen(snapshot_path, snapshot)
@@ -120,20 +134,16 @@ def prepare(state, out, decision, workflow, findings, *, conversation, reset=Fal
     if full:
         packet['workflow'] = workflow
         packet['findings'] = _finding_changes([], findings)
-        packet['detail_query'] = query_command(snapshot_path, '/findings',
-            ['kind','id','status','reason'], python=python or sys.executable)+' --all'
-        packet['reading'] = ('Pending means not reviewed. For the findings projected for this role, '
-            'use detail_query with the configured Python. Add --ids ID --id-key id for a root. '
-            'A concern and object may share an ID: read the full array in that case. '
-            'Apply deltas only to base_version; request sync_workflow if context is missing. '
-            'Apply workflow_patch operations in order; interpret a numeric pointer token as an index when its parent is an array. '
-            'No new packet means unchanged workflow, never visual acceptance.')
-        if 'placement_provenance' in workflow:
-            packet['reading'] += (' Placement provenance defaults apply to measurement rows; '
-                                  'exceptions map artifact paths to root IDs (empty path means null).')
+        packet['detail_query'] = command(snapshot_path, '/findings', ['kind','id','status','reason'],
+                                         python=python or sys.executable)+' --all'
     else:
         packet['workflow_patch'] = _patch(before['workflow'], workflow)
         packet['findings'] = _finding_changes(before['findings'], findings)
+    packet['details'] = str(detail)
+    if len(json.dumps(packet).encode()) > (2400 if coverage else 5400):
+        # A replacement points to the complete new projection, never a truncated patch.
+        packet = dict(mode='snapshot', version=version, snapshot=str(snapshot_path), details=str(detail),
+                      candidate=workflow.get('candidate'), assigned=coverage.get('assigned', []), concerns=[r['id'] for r in findings if r['kind']=='concern'])
     text = '\nWORKFLOW STATE: ' + json.dumps(packet, separators=(',', ':'))
     checkpoint = dict(format=FORMAT, conversation=conversation, version=version,
                       snapshot=str(snapshot_path), mode=packet['mode'])

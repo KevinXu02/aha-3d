@@ -1,0 +1,207 @@
+{
+  "_notes": "Replace all example identifiers and measurements. World positions are Y-up metres, floor polygons are XZ, angles are radians. Only collection, objects, lights, emitters, plaster, bulb and shade refer to source names.",
+  "_size": "Atlas side and gutter in pixels. Share the same linear range between encoding and playback.",
+  "size": 2048,
+  "gutter": 4,
+  "range": 4,
+  "aoDistance": 0.32,
+  "samples": {
+    "base": 1,
+    "day": 256,
+    "ao": 64,
+    "fixtures": 128,
+    "spill": 128,
+    "probe": 64
+  },
+  "day": {
+    "lights": [],
+    "emitters": [],
+    "azimuth": 0.5,
+    "sweep": 1.8
+  },
+  "start": [0, 1.62, 1],
+  "eye": 1.62,
+  "time": 0.3,
+  "pixelBudget": 5000000,
+  "_rooms": "Walk polygons already include player clearance. Only geometry receives each room transform.",
+  "rooms": [
+    {
+      "id": "room_a",
+      "collection": "RoomA",
+      "offset": [0, 0, 0],
+      "yaw": 0,
+      "walk": [
+        [
+          [-2, -2],
+          [1.8, -2],
+          [1.8, 2],
+          [-2, 2]
+        ]
+      ],
+      "windows": [
+        {
+          "center": [0, 1.5, -2.2],
+          "normal": [0, 0, -1],
+          "size": [2, 1.6]
+        }
+      ],
+      "plaster": ["FinishA"],
+      "irSends": [0.08, 0.11],
+      "surface": "hard",
+      "zones": [
+        {
+          "surface": "soft",
+          "polygon": [
+            [-1, -1],
+            [1, -1],
+            [1, 1],
+            [-1, 1]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "room_b",
+      "collection": "RoomB",
+      "offset": [4, 0, 0],
+      "yaw": 0,
+      "walk": [
+        [
+          [2.2, -2],
+          [6, -2],
+          [6, 2],
+          [2.2, 2]
+        ]
+      ],
+      "windows": [],
+      "irSends": [0.14, 0.15],
+      "surface": "hard",
+      "spill": {
+        "f1": "d1"
+      }
+    }
+  ],
+  "_fixtures": "Use unique emitter materials for every independently controlled fixture group.",
+  "fixtures": [
+    {
+      "id": "f1",
+      "room": "room_a",
+      "lights": ["LightA"],
+      "emitters": ["GlassA"],
+      "position": [0, 2.4, 0],
+      "color": "#ffcc99",
+      "intensity": 0.3,
+      "bulbs": [
+        {
+          "bulb": "EmitterA",
+          "shade": "ShellA",
+          "socket": [0, 2.6, 0],
+          "rim": [0, 2.25, 0]
+        }
+      ]
+    }
+  ],
+  "_props": "Objects move together. A closed leaf vector points from its pivot to the free edge in XZ.",
+  "props": [
+    {
+      "id": "d1",
+      "room": "room_a",
+      "kind": "door",
+      "objects": ["LeafA"],
+      "pivot": [2, 0, -0.5],
+      "angle": 1.57,
+      "leaf": [0, 1],
+      "rooms": ["room_a", "room_b"],
+      "corridor": [
+        [1.6, -0.32],
+        [2.4, -0.32],
+        [2.4, 0.32],
+        [1.6, 0.32]
+      ],
+      "clip": "move"
+    },
+    {
+      "id": "s1",
+      "room": "room_a",
+      "kind": "switch",
+      "objects": ["ButtonA"],
+      "pivot": [1, 1, 0],
+      "displacement": [0, -0.01, 0],
+      "fixture": "f1",
+      "clip": "click"
+    },
+    {
+      "id": "m1",
+      "room": "room_a",
+      "kind": "motor",
+      "objects": ["RotorA"],
+      "pivot": [0, 2, 0],
+      "speed": 5,
+      "loop": "spin"
+    },
+    {
+      "id": "deck",
+      "room": "room_a",
+      "kind": "player",
+      "objects": ["PlayerA"],
+      "pivot": [-1, 0.9, -1.5]
+    }
+  ],
+  "_seats": "Both eye and exitPos are camera positions. Reserve an exit outside every sweep disk.",
+  "seats": [
+    {
+      "id": "seat1",
+      "room": "room_a",
+      "objects": ["SeatA"],
+      "eye": [-1, 1.1, 0],
+      "yaw": 0,
+      "exitPos": [-1, 1.62, -0.8],
+      "clip": "move"
+    }
+  ],
+  "_audio": "Supply real local recordings in media/. Surface names refer to clip keys.",
+  "audio": {
+    "playlist": [
+      {"title": "Track 1", "url": "assets/audio/track1.mp3"},
+      {"title": "Track 2", "url": "assets/audio/track2.mp3"}
+    ],
+    "player": {"room": "room_a", "position": [-1, 0.9, -1.5], "motor": "detail"},
+    "musicVolume": 0.8,
+    "ir": "assets/audio/ir.wav",
+    "stride": 0.64,
+    "clips": {
+      "hard": ["assets/audio/h1.wav", "assets/audio/h2.wav"],
+      "soft": ["assets/audio/s1.wav", "assets/audio/s2.wav"],
+      "move": ["assets/audio/move.wav"],
+      "click": ["assets/audio/click.wav"],
+      "room_tone": ["assets/audio/room.wav"],
+      "exterior_day": ["assets/audio/day.wav"],
+      "exterior_night": ["assets/audio/night.wav"],
+      "detail": ["assets/audio/detail.wav"],
+      "spin": ["assets/audio/spin.wav"]
+    }
+  },
+  "_qa": "Provide one route per door and a visible lit view per fixture. Put the audio listener across the tested door.",
+  "qa": {
+    "routes": [
+      {
+        "door": "d1",
+        "from": [1.4, 1.62, 0],
+        "to": [2.6, 1.62, 0]
+      }
+    ],
+    "views": {
+      "f1": {
+        "position": [0, 1.62, 1],
+        "yaw": 0,
+        "pitch": -0.4
+      }
+    },
+    "audio": {
+      "clip": "hard",
+      "position": [0, 0, 0],
+      "door": "d1",
+      "listener": [3, 1.62, 0]
+    }
+  }
+}

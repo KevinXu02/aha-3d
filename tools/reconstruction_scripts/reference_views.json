@@ -4,14 +4,25 @@
   "runtime": "python",
   "status": "builtin",
   "script": "reference_views.py",
-  "description": "Plot orthographic views of a reference cloud and measure Pi3X landmarks from native pixels.",
+  "quick_reference": "config, target? (XYZ or bounds), picks?, ray_plane?, peaks?, overview?, rectify? {slot, quad, size, world?}, mirror_quadrant?, views?, landmarks?, measurements?.",
+  "description": "Survey: search calibrated views, sample measured pixels, intersect planes, rectify patches, plot clouds and measure exact landmarks.",
   "spec_keys": [
     "config",
     "reference",
     "views",
     "z_slice",
     "landmarks",
-    "measurements"
+    "measurements",
+    "target",
+    "k",
+    "radius_m",
+    "pad",
+    "picks",
+    "ray_plane",
+    "peaks",
+    "rectify",
+    "mirror_quadrant",
+    "overview"
   ],
   "usage": "run --python PYTHON --script SCRIPT --spec SPEC.json --out NEW_OUTPUT. See docs/minimum_tools/reference_and_measurement.md for config reference views z_slice landmarks measurements."
 }

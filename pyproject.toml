@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aha3d"
-version = "0.1.0"
+version = "1.1.0"
 description = "Editable indoor 3D scene reconstruction from video (geometry, materials, lighting, and browser export)"
 readme = "README.md"
 license = "Apache-2.0"
@@ -26,6 +26,3 @@ aha3d = "aha3d.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.setuptools.package-data]
-"aha3d.video_input" = ["assets/lighting_ref_chart.jpg", "assets/material_ref_chart.jpg"]

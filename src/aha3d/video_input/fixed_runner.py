@@ -19,6 +19,7 @@ from aha3d.blender.semantics import tag_root, tag_surface
 from aha3d.video_input import camera
 from aha3d.video_input.fixed_glazing import apply_glazing
 from aha3d.blender.furniture_symmetry import furniture_frame, finish as finish_furniture
+from aha3d.blender.grounding import flush_to_wall, part_clearance, place_on_support, support_height
 from aha3d.blender.soft_furnishings import cloth_drape, pillow_craft
 from aha3d.video_input.fixed_scene_helpers import BoxFactory,attach,cutaway
 from aha3d.video_input.review_runner import diagnostic_views, neutral, placement, owner
@@ -122,7 +123,9 @@ def build(script, spec, out):
                  ctx=ctx, root=root, attach=attach, box=BoxFactory(), make_material=make_material,
                  clear_seed=clear_seed,remove_seed=remove_seed,
                  area_light=roomkit.area_light, place_asset=place_asset, tag_root=tag_root, tag_surface=tag_surface,
-                 furniture_frame=furniture_frame, pillow_craft=pillow_craft, cloth_drape=cloth_drape)
+                 furniture_frame=furniture_frame, pillow_craft=pillow_craft, cloth_drape=cloth_drape,
+                 place_on_support=place_on_support, flush_to_wall=flush_to_wall,
+                 part_clearance=part_clearance, support_height=support_height)
     if shell:
         names.update(shell_opening=shell.opening, shell_material=shell.material)
     exec(compile(Path(script).read_text(), str(script), 'exec'), names)

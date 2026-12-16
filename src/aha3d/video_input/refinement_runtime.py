@@ -39,9 +39,12 @@ def boundary_depth(config, data, state, candidate, out, root):
     ancestor = candidate
     while ancestor and ancestor not in index:
         ancestor = revisions[ancestor]['parent']
-    if ancestor and ancestor != candidate:
-        slots = sorted(map(int, index[ancestor]['slots']))
-        request = dict(candidate=candidate, slots=slots, ranked=True)
+    if ancestor != candidate and (ancestor or config.get('reference') or config.get('pi3x')):
+        source = index.get(ancestor, {})
+        if source and 'room_table' not in source:
+            request = dict(candidate=candidate, slots=sorted(map(int, source['slots'])), ranked=True)
+        else:
+            request = dict(candidate=candidate, stride=source.get('room_table', {}).get('stride', 2))
         folder = out.with_name(out.name + '_boundary_depth')
         receipt = agent_tools.run('compare_depth', config, data, request, folder, root)
         path = str(folder/'receipt.json')
@@ -76,7 +79,7 @@ def remember(state,receipt,path):
         feedback = result
     elif receipt['operation'] in ('end_refinement','retry_candidate_verification'):
         feedback = result.get('feedback', {})
-    if isinstance(feedback, dict) and 'changes' in feedback:
+    if isinstance(feedback, dict) and 'changes' in feedback and 'sign' not in feedback:
         # Keep the full metrics and every object on disk, including context-only views.
         origin = path if feedback is result else result['child_receipts'][0]
         result = dict(candidate=feedback['candidate'],
@@ -97,12 +100,13 @@ def remember(state,receipt,path):
     outer = receipt['result']
     metadata = outer.get('feedback') or (outer.get('diagnostics') or {}).get('result') or outer
     result = dict(result)
-    for key in ('impact_scope', 'diagnostic_decision', 'requested_bundle', 'requested_checks', 'check_scope', 'selected_evidence', 'changed_objects', 'evidence_receipt', 'edit_feedback'):
+    for key in ('rows','sign','impact_scope', 'diagnostic_decision', 'requested_bundle', 'requested_checks', 'check_scope', 'selected_evidence', 'changed_objects', 'evidence_receipt', 'edit_feedback'):
         if key in metadata: result[key] = metadata[key]
         elif key in outer: result[key] = outer[key]
     child = metadata.get('diagnostics', {}).get('result', {})
-    if 'changed_objects' in child:
-        result['changed_objects'] = child['changed_objects']
+    for key in ('rows', 'sign', 'changed_objects'):
+        if key in child:
+            result[key] = child[key]
     state['observation']=dict(receipt=path,operation=receipt['operation'],result=result)
 
 
@@ -146,7 +150,7 @@ def selected_diagnostics(config, data, state, candidate, parent, request, out, r
             **({'changed':selected_changed} if selected_changed else {}))
         path = str(out/'selected/receipt.json')
         result.update(diagnostics=state['observation'], evidence_receipt=path, child_receipts=[path], images=agent_tools.images(child),
-                      requested_bundle=child['result'].get('requested_bundle', ['xray','signed_depth','rgb']),
+                      requested_bundle=child['result'].get('requested_bundle', list(diagnostic_choice.DEFAULT)),
                       check_scope='Checks describe the review questions. Requested modalities and actual producer status are recorded per root.')
         artifacts[path] = file_record(path)
         pose_ids, pose_slots = diagnostic_choice.pose_selection(choice)
@@ -160,7 +164,7 @@ def selected_diagnostics(config, data, state, candidate, parent, request, out, r
             remember(state, child, path)
             result['diagnostics'] = state['observation']
             artifacts[path] = file_record(path)
-        for key in ('changed_objects','selected_evidence'):
+        for key in ('rows','sign','changed_objects','selected_evidence'):
             if key in state['observation']['result']: result[key] = state['observation']['result'][key]
     receipt = dict(operation='diagnostic_choice', request=dict(candidate=candidate, before=parent, phase=phase),
                    candidate_id=read(candidate)['candidate_id'], result=result, artifacts=artifacts)
@@ -209,7 +213,7 @@ def before_edit(config,data,state,request,out,root):
 def comparison_rois(config, state, parent, candidate, data):
     """Keep frozen comparisons and rank new ones by the in-frame footprint across all source views."""
     s=session.initialize(state)
-    baseline={i:r for i,r in s['evidence'].get(parent,{}).get('baseline_rois',{}).items() if r}
+    baseline=dict(s['evidence'].get(parent,{}).get('baseline_rois',{}))
     if s['active_episode'] is not None:
         baseline=diagnostics.merge_rois(s['episodes'][s['active_episode']].get('baseline_rois',{}),baseline)
     revision = s['revisions'].get(candidate, {})
@@ -247,7 +251,7 @@ def after_edit(config, data, state, parent, candidate, request, out, root):
                                           affected_ids=affected_ids)
         write(fb_path, fb)
         receipt['artifacts'][str(fb_path)] = file_record(fb_path)
-        receipt['result']['edit_feedback'] = edit_feedback.compact_feedback(fb, report_path=str(fb_path))
+        receipt['result']['edit_feedback'] = edit_feedback.compact_feedback(fb, report_path=str(fb_path), max_total_items=sum(fb['summary'].values()))
     except BudgetStop:
         raise
     except Exception as error:
@@ -388,11 +392,11 @@ def run(operation,config,data,state,request,out,root, *, checkpoint=None):
     choice = diagnostic_choice.validate(request.get('diagnostic_decision'))
     if operation=='diagnose':
         request = diagnostic_choice.selection(request, slot_count=len(data.frames) if data is not None else None)
-        selectors = [key for key in ('object_ids', 'group_ids') if key in request]
+        selectors = [key for key in ('object_ids', 'group_ids', 'bbox') if key in request]
         full = request.get('scope') == 'full'
         if request.get('scope', 'requested') not in ('requested', 'full') or len(selectors) + int(full) != 1:
-            raise ValueError('Choose exactly one of object_ids, group_ids or scope:full')
-        if selectors:
+            raise ValueError('Choose exactly one of object_ids, group_ids, bbox or scope:full')
+        if selectors and selectors[0] != "bbox":
             ids = request[selectors[0]]
             if not isinstance(ids, list) or not ids or any(not isinstance(i, str) or not i for i in ids) or len(ids) != len(set(ids)):
                 raise ValueError('Diagnostic selectors require distinct nonempty IDs')
@@ -539,10 +543,13 @@ def delivered_images(declared, attached):
 
 def delivered(state,path,images):
     receipt=read(path)
+    if receipt['operation'] == 'render_views':
+        state['delivered_receipts'][path]['render_candidate'] = receipt['request']['candidate']
     for child in receipt.get('result',{}).get('child_receipts',[]):
         if child not in state['receipts'] or state['receipt_files'][child]!=file_record(child):
             raise ValueError('Forwarded evidence receipt changed')
         forwarded=delivered_images(agent_tools.images(read(child)), images)
+        forwarded=list(dict.fromkeys(state['delivered_receipts'].get(child,{}).get('images',[])+forwarded))
         state['delivered_receipts'][child]=dict(turn=state['next_turn'],images=forwarded,via=path)
         delivered(state,child,forwarded)
     for ev in session.initialize(state)['evidence'].values():

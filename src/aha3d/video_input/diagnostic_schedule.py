@@ -5,17 +5,15 @@ or metric truth. Grouping/sorting are advisory hypotheses, never edit restrictio
 or per-member quality judgments. Explicit targets and expansions have no quota.
 """
 from pathlib import Path
-import os
 import numpy as np
 
 from aha3d.io import read, write, file_record, signature
 from aha3d.engine.budget import BudgetStop
-from . import agent_tools, shell_fit
+from . import agent_tools
 from .bounds_projection import project
-from .geometry_review import process
+from .adaptive_tools import room_review
 
 POLICY = 'hierarchical_diagnostics_v1'
-LAYOUT_MODULE = 'aha3d.video_input.diagnostic_layout_blender'
 REPEATED = {'book', 'books', 'magazine', 'magazines', 'record', 'cd', 'dvd', 'file', 'binder'}
 STRUCTURE = {'wall','floor','ceiling','window','door','light','area_light'}
 FURNITURE = {'cabinet','bookcase','bookshelf','shelf','shelving','mattress','sideboard','desk','table','chair','armchair',
@@ -47,31 +45,22 @@ def _layout(config, data, state, candidate, record, out):
         except OSError:
             pass
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
-    frame = record.get('authoring_frame') or {}
-    if record.get('shell_layout'):
-        frame = shell_fit.load(record['shell_layout'])
-    world = (frame.get('structural_frame') or {}).get('world_from_parts', np.eye(4).tolist())
-    worker = Path(__file__).with_name('diagnostic_layout_blender.py')
-    request, output = out/'request.json', out/'layout.json'
-    write(request, dict(policy=POLICY, candidate_id=record['candidate_id'], world_from_frame=world))
-    before = file_record(record['scene'])
     try:
-        process([str(config['runtime']['blender']), '-b', record['scene'], '--disable-autoexec',
-                 '--python-exit-code','1','-P',str(worker),'--',str(request),str(output)],
-            out/'blender.log', timeout=config.get('blender_timeout',2400),
-            env=dict(os.environ, CUDA_VISIBLE_DEVICES='', PYTHONPATH=str(worker.parents[2])))
-        value = read(output)
-        if (value['policy'] != POLICY or value['candidate_id'] != record['candidate_id']
-                or value.get('scene_saved') is not False or value.get('rendered') is not False
-                or value.get('GPU_used') is not False or file_record(record['scene']) != before):
-            raise ValueError('Diagnostic layout source/policy/preservation differs')
-        artifacts = {str(p):file_record(p) for p in (candidate, record['scene'], worker, __file__, output)}
-        state['diagnostic_layouts'][record['candidate_id']] = dict(path=str(output), artifacts=artifacts)
+        review = room_review(config, data, record, out)
+        side = review.current
+        value = dict(objects=side.meta['layout'], world_from_frame=review.frame.tolist())
+        output = side.path/'worker.json'
+        artifacts = {str(p): file_record(p) for p in (candidate, record['scene'], output, side.mesh,
+            Path(__file__).with_name('diagnostic_layout_blender.py'))}
+        path = out/'layout.json'
+        write(path, value)
+        artifacts[str(path)] = file_record(path)
+        state['diagnostic_layouts'][record['candidate_id']] = dict(path=str(path), artifacts=artifacts)
         return value
     except BudgetStop:
         raise
     except Exception as error:
-        return dict(objects={}, world_from_frame=world, status='unavailable', reason=str(error))
+        return dict(objects={}, world_from_frame=np.eye(4).tolist(), status='unavailable', reason=str(error))
 
 
 def _box(bounds, ids):

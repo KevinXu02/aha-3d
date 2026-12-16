@@ -75,7 +75,7 @@ def _cmd_init(args, root: Path) -> int:
         if pi3x_python:
             pi3x_repo = _prompt('Pi3X repo directory', pi3x_repo or '') or None
             pi3x_ckpt = _prompt('Pi3X checkpoint path (required for prep)', pi3x_ckpt or '') or None
-        sam3_python = _prompt('SAM3 Python (used for object measurement, shell patches, and window panes)', sam3_python or '') or None
+        sam3_python = _prompt('SAM3 Python (used for object measurement, shell patches, and optional Minimum Mode window masks)', sam3_python or '') or None
         if sam3_python:
             sam3_ckpt = _prompt('SAM3 checkpoint path', sam3_ckpt or '') or None
 
@@ -162,7 +162,7 @@ def _cmd_check_config(args, root: Path) -> int:
                 shell_info = f'shell={shell_state}(optional)' + (f' shell_model={shell_model}' if shell_model else '')
                 rows.append((
                     'Geometry',
-                    f'enabled={geom.get("enabled")} mode={geom.get("coverage_mode")} '
+                    f'enabled={geom.get("enabled")} mode={geom.get("coverage_mode")} parallel_workers={geom.get("parallel_workers")} '
                     f'objects={geom.get("object_coverage", cfg.DEFAULT_OBJECT_COVERAGE)} '
                     f'{shell_info} rounds={geom.get("max_refinement_rounds")} '
                     f'model={geom.get("model") or cfg.DEFAULT_GEOMETRY_MODEL}',
@@ -200,23 +200,21 @@ def _cmd_check_config(args, root: Path) -> int:
     if run_cfg and runtime_cfg:
         minimum = run_cfg.get('minimum', {})
         if minimum.get('enabled') or stage == 'minimum':
-            rows.append(('Minimum', f'enabled={minimum["enabled"]} model={minimum["model"]}'))
+            rows.append(('Minimum', f'enabled={minimum["enabled"]} model={minimum["model"]} rounds={minimum["rounds"]}'))
         geom = run_cfg.get('geometry', {})
-        app = run_cfg.get('appearance', {})
         shell = geom.get('shell_stage')
         inp = run_cfg.get('input', {})
         geometry = stage in ('geometry', 'all') and geom.get('enabled')
-        appearance = stage in ('appearance', 'all') and app.get('enabled')
         if not runtime_cfg.get('sam3'):
             if stage == 'minimum':
                 warnings.append('sam3_measure and window_screens (when window/blind masks are needed) require runtime.sam3')
-            elif appearance or (geometry and (shell or {}).get('enabled')):
-                errors.append('runtime.sam3 is required for shell patches and appearance window glazing')
+            elif geometry and (shell or {}).get('enabled'):
+                errors.append('runtime.sam3 is required for shell patches')
             elif geometry:
                 warnings.append('Configure runtime.sam3 for geometry object measurement and masks')
         if not (inp.get('reference') or inp.get('pi3x')):
             if stage == 'minimum':
-                warnings.append('Photos and cameras only. reference_views and depth_compare are unavailable.')
+                warnings.append('Photos and cameras only. View search, overviews and plane picks work. Measured depth and Pi3X landmarks are unavailable.')
             elif geometry and (shell or {}).get('enabled'):
                 errors.append('geometry.shell_stage.enabled=true requires input.reference or input.pi3x')
 
@@ -369,8 +367,8 @@ def _cmd_run(args, root: Path) -> int:
         model_override=args.model,
         rounds_override=args.rounds,
         coverage_mode_override=args.coverage_mode,
+        parallel_workers_override=args.parallel_workers,
         object_coverage_override=args.object_coverage,
-        appearance_mode_override=args.appearance_mode,
     )
 
     geom_compiled = pipeline_cfg.get('geometry', {})
@@ -449,7 +447,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument('--pi3x-python', default=None, help='Optional Pi3X Python executable')
     p_init.add_argument('--pi3x-repo', default=None, help='Optional Pi3X repository directory')
     p_init.add_argument('--pi3x-checkpoint', default=None, help='Pi3X checkpoint path (required for prep unless supplied with --checkpoint)')
-    p_init.add_argument('--sam3-python', default=None, help='SAM3 Python executable (object measurement, shell patches, window glazing)')
+    p_init.add_argument('--sam3-python', default=None, help='SAM3 Python executable (object measurement, shell patches, optional Minimum Mode window masks)')
     p_init.add_argument('--sam3-checkpoint', default=None, help='SAM3 checkpoint path')
     p_init.add_argument('--scaffold-run', default=None, help='Also write a starter run config JSON to this path')
     p_init.add_argument('--force', action='store_true', help='Overwrite existing config files')
@@ -486,20 +484,12 @@ def build_parser() -> argparse.ArgumentParser:
                             "profile's gpus, else its single gpu. Without a usable GPU the run uses the CPU.")
     p_run.add_argument('--stage', choices=stages, default=None, help='Override pipeline stage')
     p_run.add_argument('--model', default=None, help='Override model ID for the selected stages')
-
-    def parse_appearance_mode(value: str) -> str:
-        deprecation = cfg.appearance_mode_deprecation(value)
-        if deprecation:
-            raise argparse.ArgumentTypeError(deprecation)
-        return value
-
-    p_run.add_argument('--appearance-mode', type=parse_appearance_mode, choices=cfg.APPEARANCE_MODES,
-                       help='Override appearance.mode')
-    p_run.add_argument('--rounds', type=int, default=None, help='Override geometry.max_refinement_rounds')
+    p_run.add_argument('--rounds', type=int, default=None, help='Minimum Mode total sessions (1 or 2), or geometry refinement rounds (0 or more)')
     p_run.add_argument(
         '--coverage-mode', choices=cfg.COVERAGE_MODES, default=None,
         help='Override geometry.coverage_mode (default: parallel; parallel workers can incur high API costs)',
     )
+    p_run.add_argument('--parallel-workers', type=int, help='Maximum spatial zones and concurrent geometry workers')
     p_run.add_argument(
         '--object-coverage', choices=cfg.OBJECT_COVERAGE_LEVELS, default=None,
         help='Override geometry.object_coverage (all: include all visible small objects [default]; main: major/obvious furniture only)',

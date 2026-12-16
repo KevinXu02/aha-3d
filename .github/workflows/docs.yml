@@ -3,7 +3,8 @@ name: Deploy Documentation
 on:
   push:
     branches:
-      - "1.0"
+      - main
+      - oss/minimal
     paths:
       - "docs/**"
       - "mkdocs.yml"

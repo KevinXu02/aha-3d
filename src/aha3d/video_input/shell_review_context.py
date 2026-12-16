@@ -72,6 +72,7 @@ def page(values, count=12):
 
 def source_summary(evidence, path, *, python):
     return dict(parts=len(evidence), kinds=dict(Counter(r['kind'] for r in evidence)),
+        rejected_patches={r['id']: r['rejected_patches'] for r in evidence if r.get('rejected_patches')},
         confirmed_predictions=sum(any((r.get(k) or {}).get('confirmed') for k in ('plane', 'curve')) for r in evidence),
         ids=page([r['id'] for r in evidence]), complete_evidence=str(Path(path).resolve()),
         query=command(path, '/source_structure', ['id', 'kind', 'bounds', 'plane', 'curve', 'source_slots'], python=python),

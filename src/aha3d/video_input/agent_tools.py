@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import uuid
 
 import numpy as np
@@ -190,6 +191,18 @@ def adopt(config,data,request,out,root):
     return dict(status='saved',candidate=saved)
 
 
+def scratch_build(config, script, objects, out, *, shell=None):
+    """Build from Python source or a Path, without registering a scene operation."""
+    from .reconstruction_scripts import ROOT
+    if shell is not None:
+        config = dict(config, _agent_shell=shell)
+    data = fixed_inputs.load_inputs(config['frames'], config['cameras'])
+    source = dict(script_path=script) if isinstance(script, Path) else dict(script=script)
+    out = Path(out).resolve()
+    out.mkdir(parents=True)
+    return build(config, data, dict(objects=objects, **source), out, config.get('project_root', ROOT))
+
+
 def build(config, data, request, out, root, previous=None):
     out=Path(out);out.mkdir(parents=True,exist_ok=True)
     # A reviewed structural revision belongs to this candidate, not the older
@@ -291,7 +304,7 @@ def contact_evidence(request, constraints, candidate_id, *, diagnostics=None):
 
 
 def run(operation, config, data, request, out, root):
-    """No model calls or candidate selection; X-ray/ICP include source-image errors."""
+    """Run a single requested operation without selecting a candidate."""
     if operation not in OPERATIONS or operation == 'finish':
         raise ValueError('Unknown host operation')
     shell_options = agent_policy.shell_options(config)
@@ -304,7 +317,7 @@ def run(operation, config, data, request, out, root):
             raise ValueError('Operation output belongs to a different request')
         if operation == 'read_context' and receipt.get('context_binding_policy') != 'selected_outputs_v1':
             raise ValueError('Legacy context receipt lacks selected-output binding; requery into a new output')
-        if (operation=='propose_pose_fit' or operation=='inspect_xray' and request.get('include_rgb_errors', True)) and receipt['result'].get('image_errors', {}).get('policy') != image_errors.POLICY:
+        if (operation=='propose_pose_fit' or operation=='inspect_xray' and request.get('include_rgb_errors', False)) and receipt['result'].get('image_errors', {}).get('policy') != image_errors.POLICY:
             raise ValueError('Legacy diagnostic receipt lacks source-image errors; use a new output')
         if operation == 'render_views':
             renderer = receipt.get('result', {}).get('renderer', {})
@@ -336,8 +349,12 @@ def run(operation, config, data, request, out, root):
                                      request.get('percent', 100), request.get('diagnostic_mode'), request.get('engine'))
         result['source_images'] = [dict(slot=s, path=diagnostic.frames[s]['path']) for s in request['slots']]
     elif operation == 'inspect_xray':
-        result = atomic.inspect_xray(config, data, bound, request, out)
-        if request.get('include_rgb_errors', True):
+        review = None if request.get('mode') else atomic.room_review(config, data, record, out)
+        if review and review.current.meta['static']:
+            result = review.xray_view(request['slots'], roots=request.get('object_ids'), crop=request.get('crop', False))
+        else:
+            result = atomic.inspect_xray(config, data, bound, request, out)
+        if request.get('include_rgb_errors', False):
             result['image_errors'] = image_errors.reference(image_errors.render, config, data, bound,
                 atomic.selected_slots(data, request['slots']), out / 'image_errors', request.get('roi_boxes', []))
         else:
@@ -345,12 +362,20 @@ def run(operation, config, data, request, out, root):
     elif operation == 'suggest_views':
         result = atomic.suggest_views(config, data, bound, request, out)
     elif operation == 'compare_depth':
-        records = dict(after=bound)
-        if request.get('before'): records['before'] = _legacy(candidate(request['before'], data))
-        source_depth = depth_review.source_spec(config)
-        result = atomic.compare_depth(config, data, records, atomic.selected_slots(data, request['slots']),
-                                      out, source_depth, request.get('roi_xyxy'),
-                                      ranked=request.get('ranked', True))
+        before = candidate(request['before'], data) if request.get('before') else None
+        review = None if 'slots' in request else atomic.room_review(config, data, record, out, before)
+        if review and all(side.meta['static'] for side in review.sides):
+            result = dict(review.depth_table(request.get('stride', 2)), room_table=True)
+        else:
+            records = dict(after=bound)
+            if before:
+                records['before'] = _legacy(before)
+            source_depth = depth_review.source_spec(config)
+            slots = request['slots'] if 'slots' in request else list(range(len(data.frames)))
+            result = atomic.compare_depth(config, data, records, atomic.selected_slots(data, slots),
+                                          out, source_depth, request.get('roi_xyxy'),
+                                          ranked=request.get('ranked', True))
+            result['visual'] = request.get('visual', request.get('ranked', False))
     elif operation == 'check_placement':
         atomic.blender(config, record['scene'], out / 'placement', 'check_placement',
                        placement={'physics': 'off', **request.get('options', {})})
@@ -483,7 +508,18 @@ def run(operation, config, data, request, out, root):
         saved=read(result['candidate']);saved.setdefault('dependencies',record['dependencies']);write(result['candidate'],saved)
     if record: candidate(request['candidate'], data)  # Input remains unchanged after the operation.
     from . import receipt_dependencies
-    paths = [out/'request.json', *images(dict(operation=operation, result=result))]
+    from aha3d.engine.evidence import display, pair
+    raw = images(dict(operation=operation, result=result))
+    if operation == 'render_views':
+        source = {v['slot']:v['path'] for v in result['source_images']}
+        label = 'Neutral Workbench' if atomic.geometry_render(result) else 'Material preview'
+        result['displays'] = [dict(slot=v['slot'], role='pair', source=source[v['slot']], render=v['path'],
+            path=pair(source[v['slot']], v['path'], v['slot'], out/f"pair_{v['slot']}.jpg", label))
+            for v in result['images']]
+    elif raw and operation != 'read_context':
+        result['displays'] = [dict(original=p, path=display(p, out/f'preview_{i}.jpg',
+            overlay=operation in ('inspect_xray','compare_depth'))) for i,p in enumerate(raw)]
+    paths = [out/'request.json', *raw, *images(dict(operation=operation, result=result))]
     artifacts = {}
     if record:
         artifacts.update(receipt_dependencies.candidate_files(request['candidate']))
@@ -491,7 +527,11 @@ def run(operation, config, data, request, out, root):
         artifacts.update(receipt_dependencies.candidate_files(result['candidate']))
     if operation in ('create_scene', 'edit_scene'):
         paths.extend([out/'author.py', out/'context.json'])
-    if operation == 'compare_depth':
+    if operation in ('compare_depth', 'inspect_xray') and result.get('details'):
+        paths.extend(receipt_dependencies.review_paths(result['details'], data))
+        if request.get('before'):
+            artifacts.update(receipt_dependencies.candidate_files(request['before']))
+    if operation == 'compare_depth' and not result.get('room_table'):
         paths.extend([data.frames_path, data.cameras_path, HERE/'depth_review.py'])
         for name, stamp in source_depth.get('files', {}).items():
             artifacts[str(Path(source_depth['path'])/name)] = stamp
@@ -499,7 +539,7 @@ def run(operation, config, data, request, out, root):
         for side in ('after', 'before') if request.get('before') else ('after',):
             if (out/side/'worker.json').is_file():
                 paths.append(out/side/'worker.json')
-                paths.extend(out/side/('slot_%06d.npz' % slot) for slot in request['slots'])
+                paths.extend(out/side/('slot_%06d.npz' % slot) for slot in slots)
         if request.get('before'):
             artifacts.update(receipt_dependencies.candidate_files(request['before']))
     if operation == 'inspect_xray':
@@ -617,11 +657,16 @@ def images(receipt):
         elif isinstance(value, list):
             for item in value: append(item)
         elif isinstance(value, str) and Path(value).suffix.lower() in ('.png', '.jpg', '.jpeg'):
-            if not Path(value).is_file():
-                raise ValueError('Declared evidence image is missing: ' + value)
+            if not stat.S_ISREG(Path(value).stat().st_mode):
+                raise ValueError('Declared evidence image is not a file: ' + value)
             if value not in found: found.append(value)
     result = receipt['result']
     operation = receipt.get('operation')
+    if 'displays' in result:
+        append(result['displays'])
+        return found
+    if operation == 'compare_depth' and result.get('visual') is False:
+        return []
     if operation == 'compare_depth' and 'roi_images' in result:
         append(result['roi_images'])
         return found  # ROI requests must not accidentally attach old full-frame diagnostics.

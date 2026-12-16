@@ -9,6 +9,7 @@ import numpy as np
 
 
 from aha3d.io import file_record, read, write, now
+from aha3d.engine.evidence import MAX_IMAGES, display, pages as image_pages
 from aha3d.engine.decision import BOOLEAN, INTEGER, STRING, array, strict_object, NO_TOOLS
 from aha3d.engine.geometry import FINDING
 from aha3d.engine.improved import CheckedThread
@@ -39,10 +40,10 @@ def decision_directory(directory, name, attempts=3):
     raise ValueError('Decision failed after retained attempts: ' + str(directory))
 
 
-def _call(config, directory, name, prompt, schema, images, validate, *, max_images=4):
+def _call(config, directory, name, prompt, schema, images, validate):
     """One bounded evidence context; completed page decisions can resume independently."""
     directory = Path(directory)
-    if not 1 <= max_images <= 8 or len(images) > max_images or sum(Path(p).stat().st_size for p in images) > 6_000_000:
+    if len(next(image_pages(images), [])) != len(images):
         raise ValueError('Review call exceeds page attachment limits: ' + name)
     thread = CheckedThread(decision_directory(directory, name), model=config.get('review_model', 'gpt-6-astra'),
                            effort=config.get('review_reasoning_effort', 'high'), transport='app-server')
@@ -198,7 +199,9 @@ def page_review(stage, current, name, *, final=False):
             by_slot.update({r['slot']: r['path'] for r in geometry_review.repair_view_pairs(
                 stage.config, stage.data, evidence, extra, out / 'repair_focus')})
         focus = [by_slot[slot] for slot in triggers[:2]]
-        decision = _call(stage.config, out / 'consolidated', 'repair', prompt, schema, (focus or room)[:2], validate)
+        previews = [display(path, out / f'focus_{i}.jpg') for i, path in enumerate((focus or room)[:2])]
+        decision = _call(stage.config, out / 'consolidated', 'repair', prompt, schema,
+                         next(image_pages(previews), []), validate)
         review.update(decision)
         review['limitations'] = list(dict.fromkeys(limits + decision['limitations']))
     write(out / 'review.json', review)
@@ -230,13 +233,17 @@ def refresh_pose(stage, current, name):
         current['scene'], out / 'fit')
     fits = proposals.get('proposals', [])
     selected = []
-    for number, start in enumerate(range(0, len(fits), 4)):
-        cohort = fits[start:start+4]
-        images = [p['image'] for p in cohort if p.get('image')]
-        # Individual fit images can exceed a delivery budget. Keep each candidate
-        # in its own decision when the four-image group is large.
-        groups = [[p] for p in cohort] if sum(Path(p).stat().st_size for p in images) > 6_000_000 else [cohort]
-        for group_index, group in enumerate(groups):
+    for number, start in enumerate(range(0, len(fits), MAX_IMAGES)):
+        cohort = fits[start:start + MAX_IMAGES]
+        cards = [dict(index=i, path=display(p['image'], out / f'pose_{start+i}.jpg', overlay=True))
+                 for i, p in enumerate(cohort) if p.get('image')]
+        # Keep proposals without cards in order alongside their illustrated neighbors.
+        batches = list(image_pages(cards)) or [[]]
+        first = 0
+        for group_index, batch in enumerate(batches):
+            end = batches[group_index+1][0]['index'] if group_index+1 < len(batches) else len(cohort)
+            group = cohort[first:end]
+            first = end
             ids = [p['id'] for p in group]
             eligible = {p['id'] for p in group if p['selectable']}
             brief = [{k:p[k] for k in ('id','fit_frames','held_out','yaw_deg','translation_xy',
@@ -251,7 +258,7 @@ def refresh_pose(stage, current, name):
                 'pose', 'Compare original/fitted source silhouettes and multiview point-to-mesh errors. '
                 'Select supported pose improvements from eligible IDs; ambiguous facing remains uncertain. '
                 'This decision applies only a current-mesh floor-supported translation/yaw. No script edits.\n' +
-                json.dumps(brief), POSE_SCHEMA, [p['image'] for p in group if p.get('image')], validate)
+                json.dumps(brief), POSE_SCHEMA, [card['path'] for card in batch], validate)
             selected.extend(answer['selected_ids'])
     write(out / 'selection.json', dict(selected_ids=selected, proposal_ids=[p['id'] for p in fits],
                                       input_scene=current['scene']))

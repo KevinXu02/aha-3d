@@ -33,22 +33,25 @@ def author(config, out):
 Open {config['source_scene']} in background Blender as a read-only source. Save a distinct, fully packed authored.blend in your current directory.
 Frames with native photo paths and timeline_frame values: {config['frames']}
 Calibrated cameras: {config['cameras']}
-Use {rt['blender']} -b -noaudio -t {runtime.threads(rt)} and {rt['python']}. Keep all work in this directory.
+Use {shlex.quote(str(rt['blender']))} -b -noaudio -t {runtime.threads(rt)} and {python}. Add {scripts.ROOT / 'src'} to Blender sys.path. Keep all work here.
 Preserve all geometry, stable object names, transforms, visibility, camera calibration, resolution and timing.
 Only edit materials, UVs, lighting, World and color management. Use one physical lighting setup for all views.
+For mesh traversal use if obj.type != "MESH": continue
 Build source-matched textures from high-resolution photo crops, rectification and procedural shaders. Pay attention to distinctive patterns, grain direction, reflections and daylight.
 Do not project whole photographs onto the room, composite source pixels into renders, or use camera-dependent cheats.
 Inspect paired source and rendered views at different angles including close-ups and wide shots. Iterate on visible defects.
+Wait for preview scripts to exit successfully and confirm the image files exist before viewing them.
 Use roughly {config['review_views']} representative views for review. Small preview renders are fine. Reopen the packed file, check the result and report limitations.
-Use the project script library and supplied inputs. Search for reusable crop, rectification and appearance helpers before writing new ones.
+Helper config: context.json. Specs: {scripts.ROOT / 'docs/minimum_tools/appearance_and_scoring.md'} (use context.json here).
+Host or Blender: from aha3d.video_input.survey import Survey, mirror_quadrant
+s = Survey.open("context.json")  # best_views, rectify
+Blender: `from aha3d.video_input import direct_joint_blender`. Reuse direct_joint_blender.preview_pairs(scene, [s.frames[i] for i in slots], out) and direct_joint_blender.verify(scene, s.frames, original) with original = direct_joint_blender.geometry(scene, s.frames) before edits.
+Use aha3d.procedural.floor_measure for grain, window_screens for panes and aha3d.video_input.score_views.score directly for RGB on the host. Host handles final review and optional selective_fit.
 List: {helper} list --library {shlex.quote(str(library))} --query 'texture crop rectify delight'
 Run: {helper} run --python {python} --script SCRIPT_PATH --spec SPEC.json --out NEW_DIR
 For Blender helpers replace --python and its value with --blender {shlex.quote(str(rt['blender']))} --scene SCENE.
 Treat library code as read-only. Inspect a matching helper's source before running it. Write results only in your directory.
-For wood or fabric crops with broad lighting gradients, use the built-in delight helper where appropriate.
-Spec: {{"source":"crop.png","mask":"surface.png","render":"aligned.png"}}. Only source is required.
-Optional white mask isolates the surface. Optional matching render enables the Full shading check.
-Use texture.png from the output directory. Avoid double correction, preserve intentional patterns and report which crops were treated.
+delight: {{"source":"crop.png","mask":"surface.png","render":"aligned.png"}} → texture.png. Mask and aligned render optional. Avoid double correction.
 Treat camera white balance separately from lighting. Compare unclipped neutral surfaces in several matched views, preserving the photo's actual warmth.
 If whites and grays share a cast across different lighting zones, first test one global scene.view_settings white balance
 (use_white_balance, white_balance_temperature, white_balance_tint) and exposure. Check the same views again.
@@ -66,8 +69,13 @@ Use your own scripts for remaining work. No external assets, prior reconstructio
            '--output-last-message', str(out / 'report.md'), '-']
     started = time.monotonic()
     with runtime.gpu_slot(config.get('gpu_lock'), runtime.gpu_choices(rt)) as gpu, log.open('w') as stream:
+        # The author already holds this GPU for the session. Helpers must not reacquire its lock.
+        helper_runtime = dict(rt) if gpu is None else dict(rt, gpus=[gpu], gpu=gpu)
+        helper_runtime.pop('gpu_lock', None)
+        write(work / 'context.json', dict(runtime=helper_runtime, frames=config['frames'], cameras=config['cameras'],
+                                         gpu_lock=None, pi3x=config.get('pi3x'), reference=config.get('reference')))
         env = dict(os.environ, **runtime.gpu_env(gpu))
-        env.update(AHA3D_SCRIPT_LIBRARY=str(library), PYTHONPATH=str(scripts.ROOT / 'src'))
+        env.update(AHA3D_SCRIPT_LIBRARY=str(library), AHA3D_PYTHON=str(rt['python']), PYTHONPATH=str(scripts.ROOT / 'src'))
         subprocess.run(cmd, cwd=work, input=prompt, text=True, stdout=stream, env=env, check=True)
     result = dict(scene=str(scene), scene_file=file_record(scene), usage=turn_usage(events(log)),
                   seconds=time.monotonic() - started, trace=str(log))

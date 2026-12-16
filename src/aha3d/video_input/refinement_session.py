@@ -12,42 +12,12 @@ OPERATIONS = ('begin_refinement', 'end_refinement', 'select_candidate', 'abort_r
               'adopt_scene', 'diagnose', 'retry_candidate_verification')
 MUTATIONS = ('create_scene', 'edit_scene', 'apply_pose_fit', 'adopt_scene')
 
-PROMPT = '''AUTONOMOUS REFINEMENT. This replaces previous mandatory per-object workflow,
-read-ACK, whole-root ICP prerequisites and one-save/one-round rules for new episode budgets.
-Use native scripts freely within the authorized resources. Submit build(ctx) via script_path,
-or adopt_scene {candidate,scene,edit_scope,objects?} for an already saved scene copy.
-Saved experiments are not selected results. The host checks each submitted revision.
-edit_scope: {targets:[existing roots],neighbors?:[],add?:[new IDs],remove?:[IDs],
-reclassify?:[IDs],components?:{root:[names]},structural?:true}.
-Declare structural intent to revise walls/floor; no gravity/fit-confidence quota.
-A repair episode permits multiple edits, diagnostics, retries and rollbacks.
-begin_refinement {candidate,reason}; end_refinement {candidate,reason};
-abort_refinement {reason}; select_candidate {candidate,reason} restores any valid saved revision.
-The first edit opens an episode automatically. end/abort records the episode, including failures.
-On the initial geometry run, complete all configured refinement episodes, including empty rounds.
-Each episode may include multiple mutation attempts. Real time/token/cost budgets apply throughout.
-diagnose {candidate,object_ids?:[roots],group_ids?:[diagnostic group IDs],
-granularity?:"overview"|"local"|"object",concern?:"geometry"|"contact"|"missing"|"appearance",
-slots?:[prepared slots],context_scale?:number,view_mode?:"full"|"zoom"} returns compact evidence.
-Dense repeated roots default to one shelf/row union diagnostic; expand local groups and then
-objects when suspicious. Furniture/supports and volume lead normal scheduling, followed by
-desktop equipment then small objects; severe/coherent support or collision defects override.
-Group evidence never accepts all members. Read diagnostic_schedule.plan for the complete queue.
-Selected geometry diagnostics return source/render/object X-ray plus signed-depth and RGB summaries. Missing
-objects use source/render regions. Use query_object_evidence for details; source/render alone
-cannot resolve all depth/occlusion ambiguities. ICP is optional advice for authored changes;
-apply_pose_fit must reference an exact current proposal. No automatic pose application.
-After editing, read impact_scope to see changed roots and nearby objects. Request diagnostics
-for exact object_ids, or skip them. The host runs ICP only when you request pose:true.
-For evidence before an edit, use baseline_diagnostics and inspect the images before resubmitting.
-Unaffected judgments retain their original provenance; images/proposals remain bound to
-their actual revisions. Unavailable evidence is reported,
-never zero or permission denied. Continue correcting, change views, or roll back when appropriate.
-retry_candidate_verification {candidate,edit_scope?} retries failed host checks with a fresh attempt.
-Unknown verification is different from an invalid candidate. Neither replaces the selected scene.
-Finish uses the exact selected render, records evidence gaps/remaining issues and never implies
-formal visual acceptance. Do not change frozen input cameras or evaluation alignment.
-'''
+PROMPT = '''A refinement episode permits multiple edits, diagnostics and rollback. The first edit opens one.
+Use begin_refinement or end_refinement {candidate,reason}, abort_refinement {reason}, select_candidate
+{candidate,reason} or retry_candidate_verification {candidate}. Only verified revisions can be selected.
+Edits require edit_scope {targets,neighbors?,add?,remove?,reclassify?,components?,structural?}.
+A baseline_diagnostics trigger returns evidence before editing. Reissue the edit after inspection.
+A closure trigger leaves the episode open. Reissue without a trigger to close.'''
 
 
 def initialize(state):

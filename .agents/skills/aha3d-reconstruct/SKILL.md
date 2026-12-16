@@ -13,30 +13,27 @@ Your job is to **handle installation, configuration, validation, and execution o
 
 Always keep these defaults and warnings clear when advising the user:
 
-- **Default models**: `geometry.model: "gpt-6.2-astra"`, `geometry.shell_stage.model: "gpt-6.2-sol"` (initial source-object inventory + room shell), `appearance.model: "gpt-6.2-sol"` (`reasoning_effort: "high"`).
-- The default appearance controller first fits lighting, then applies inline materials and source-photo textures, then jointly refines the textured scene. Leave `appearance.lighting_fit_views` at `null` to target 3–8 lighting views adaptively.
+- Geometry uses `gpt-6.2-astra` by default. The inventory and optional shell use `gpt-6.2-sol`. Appearance uses `gpt-6.3-astra` with high reasoning effort.
+- Appearance uses one `agent_direct` Blender session for materials, textures and lighting. Use six review views by default. The standard configuration keeps the authored scene (`joint_fit: "off"`). The all-Astra 6.3 preset enables selective fitting on separate training and validation views.
 - **Object coverage (`geometry.object_coverage`)**:
-  - **`main` (recommended for the user's first try)**: reconstruct room structure and major/obvious furniture only (much faster and lower token cost). Always recommend `"main"` when a user is trying AHA-3D for the first time.
-  - `all` (**template default**, used in our experiments): reconstruct all visible objects including tabletop/shelf/wall/floor small items.
-- **Paper / experiment settings vs. starter defaults**:
-  - Starter templates default `max_refinement_rounds` to `1` to keep initial cost lower.
-  - Our experiments use **2 geometry refinement rounds (`max_refinement_rounds: 2` / `--rounds 2`)**, **full stages** (`aha3d prep`, `geometry.shell_stage.enabled: true`, `--stage all`, `object_coverage: "all"`, `coverage_mode: "parallel"`), and **`appearance.mode: "full"`**. Remind the user to use a distinct `out` directory (`--out`) whenever changing run options.
+  - `all` (**default**): reconstruct all visible objects including tabletop/shelf/wall/floor small items.
+  - `main`: reconstruct room structure and major/obvious furniture only (faster, lower detail).
 - **Geometry mode (`geometry.coverage_mode`)**:
   - `agent` runs one geometry controller.
   - `parallel` (default) dispatches multiple worker conversations per refinement round. Explain the potentially high API cost.
 - **Optional Room Shell stage (`geometry.shell_stage.enabled`, default `true`)**:
   - Room shell fitting is **optional** (enabled by default).
   - Explain this clearly to the user: leaving it `true` (requires a Pi3X `reference_samples.npz`) fits and locks the architectural room envelope (walls/floor/ceiling) before furniture authoring; setting it `false` skips the separate shell stage and authors the room directly.
-- **SAM3 (`runtime.sam3`)**: enabled by default for geometry object measurement & masks, room shell surface patches, and exterior window glazing. Configure `sam3.python` and `sam3.checkpoint` in `configs/runtime.local.json`.
+- Configure `runtime.sam3` for shell patches and geometry measurements. Minimum Mode can use it for object and window masks. Appearance alone needs no SAM3 setup.
 
 ## Step 1: Check Environment & Create `configs/runtime.local.json`
 
-1. Verify Python (`>=3.11`) and `aha3d` installation (`aha3d --help`). If not installed yet, offer to run `pip install -e ".[pipeline,metrics]"`.
+1. Verify Python (`>=3.11`) and `aha3d` installation (`aha3d --help`). If not installed yet, offer to run `pip install -e ".[pipeline]"`. Add the `metrics` extra for optional CLIP and LPIPS scoring.
 2. Check whether `configs/runtime.local.json` exists.
 3. If missing or incomplete, auto-detect local tools (`blender`, `nvidia-smi`, `codex`, `node`) and ask the user concisely only for what is missing:
    - **Blender 5.x executable path** (if not found on `PATH`)
    - **CUDA GPU index** (default `0`)
-   - **SAM3 paths** (`python`, `checkpoint`) — used by default for object measurement/masks, shell patches, and window glazing
+   - **SAM3 paths** (`python`, `checkpoint`) for shell patches, geometry measurements or optional Minimum Mode masks
    - **Optional Pi3X paths** (`python`, `repo`, `checkpoint`) — only needed if running `aha3d prep` from a raw video or photograph
    - If the user wants browser export (`aha3d export-browser`), ensure `npm ci --prefix tools/roomkit_browser` and Playwright Chromium are installed.
 4. Write `configs/runtime.local.json` (git-ignored) using:
@@ -61,9 +58,9 @@ Ask the user concisely for:
    - Existing `.blend` scene (`input.source_scene`) for appearance-only or browser export runs. Appearance-only runs also need matching observations (Pi3X or frames and cameras) and the calibrated source camera in this scene.
 2. **Stages to run**: `prep`, `geometry`, `appearance`, `all`, and/or `export-browser` (optional `--bake-lighting`).
 3. **Optional Room Shell stage**: let the user know `geometry.shell_stage.enabled` is **optional** (`true` by default to fit/lock the room shell from Pi3X reference geometry; can be set to `false` to skip).
-4. **Execution mode, coverage & rounds**:
-   - Recommend `object_coverage: "main"` (`--object-coverage main`) for a **first try**, and mention `coverage_mode: "agent"` as a lower-cost single-controller alternative to `"parallel"`.
-   - Starter templates use `max_refinement_rounds: 1`; offer `max_refinement_rounds: 2` + `object_coverage: "all"` + `appearance.mode: "full"` + all stages when reproducing full paper/experiment quality.
+4. **Execution mode & model**:
+   - Start with one parallel refinement round (`coverage_mode: "parallel"`, `max_refinement_rounds: 1`).
+   - Offer `agent` for single-controller refinement.
 5. **Output directory** (default `runs/<scene_name>`).
 
 Write `runs/<scene_name>/run.json` (starting from `configs/run.example.json` or `aha3d init --scaffold-run`):
@@ -97,9 +94,10 @@ Write `runs/<scene_name>/run.json` (starting from `configs/run.example.json` or 
   },
   "appearance": {
     "enabled": true,
-    "model": "gpt-6.2-sol",
+    "model": "gpt-6.3-astra",
     "reasoning_effort": "high",
-    "lighting_fit_views": null
+    "joint_fit": "off",
+    "review_views": 6
   },
   "export_browser": {
     "enabled": false,
@@ -131,5 +129,6 @@ Write `runs/<scene_name>/run.json` (starting from `configs/run.example.json` or 
    Handy overrides: `--stage geometry|appearance|all`, `--model <id>`, `--rounds <N>`, `--coverage-mode agent|parallel`, `--export-browser`.
 5. **Export an interactive browser demo** (if requested):
    ```bash
-   aha3d export-browser --scene runs/my_room/appearance/closed_loop/stages/material_lighting/scene.blend --out runs/my_room/browser_demo [--bake-lighting]
+   scene=$(python -c 'import json; print(json.load(open("runs/my_room/appearance/materials_result.json"))["scene"])')
+   aha3d export-browser --scene "$scene" --out runs/my_room/browser_demo [--bake-lighting]
    ```

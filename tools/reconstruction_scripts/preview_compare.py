@@ -58,9 +58,13 @@ def _verify_png_stat(recorded, stat, *, resolved=None, path=None):
     if (not isinstance(recorded, dict) or stat is None or recorded.get('ctime_ns') is None
             or (resolved is not None and recorded.get('resolved') != resolved)):
         return None
+    # Shared filesystems can have different device numbers on render and review nodes.
+    same_device = recorded.get('dev') == stat.st_dev
+    if not same_device:
+        recorded = dict(recorded, dev=stat.st_dev)
     if not _same_file_metadata(recorded, _file_identity(stat)):
         return None
-    if recorded.get('ctime_ns') == stat.st_ctime_ns:
+    if same_device and recorded.get('ctime_ns') == stat.st_ctime_ns:
         return stat
     # NFS metadata changes can update ctime without changing the PNG bytes.
     if path is None or 'sha256' not in recorded:
@@ -199,7 +203,7 @@ def _static_geometry(scene):
     return adaptive_blender.static_room(scene, include_render_handlers=False)
 
 
-def _inspect(scene, spec, folder):
+def _inspect(scene, spec):
     import numpy as np
     from aha3d.video_input import adaptive_blender, review_runner, scene_queries
 
@@ -208,8 +212,8 @@ def _inspect(scene, spec, folder):
     bounds_roots = set()
     if bound_slots:
         bounds_roots = set(adaptive_blender.roots(scene)) if spec['all_roots'] else selected
-    reuse_geometry = len(spec['views']) > 1 and bool(spec['xray'] or bounds_roots) and _static_geometry(scene)
-    world_bounds = edge_frame = None
+    reuse_geometry = len(spec['views']) > 1 and bool(bounds_roots) and _static_geometry(scene)
+    world_bounds = None
     frames = {}
     for view in spec['views']:
         k, pose = adaptive_blender.frame_camera(scene, spec['size'], view)
@@ -229,13 +233,6 @@ def _inspect(scene, spec, folder):
             for root, bounds in world_bounds.items():
                 boxes[root], _ = review_runner.projected(bounds, k, pose, spec['size'])
         frame = dict(boxes=boxes)
-        if spec['xray']:
-            if edge_frame is None or not reuse_geometry:
-                edges, geometry = adaptive_blender.feature_edges(scene, selected)
-                path = folder/f'edges_{slot}.npz'
-                np.savez_compressed(path, edges=edges)
-                edge_frame = dict(edges=str(path), geometry=geometry)
-            frame.update(edge_frame)
         frames[str(slot)] = frame
     return frames
 
@@ -261,7 +258,7 @@ def _inspect_and_render(spec, folder):
                   for obj in cameras if obj is not None and obj.get('source_calibration_json')
                   and obj.get('source_video_view_frame') is None}
         try:
-            frames = _inspect(scene, spec, folder)
+            frames = _inspect(scene, spec)
         finally:
             scene.frame_set(frame, subframe=subframe)
             scene.camera = camera
@@ -275,7 +272,7 @@ def _inspect_and_render(spec, folder):
             elif aspect_key in scene:
                 del scene[aspect_key]
     else:
-        frames = _inspect(scene, spec, folder)
+        frames = _inspect(scene, spec)
     if spec['render_slots']:
         from aha3d.video_input import adaptive_blender
 
@@ -529,14 +526,14 @@ def _store(cache_dir, binding, cached_renders, cached_bounds, images, bounds, vi
                                            views=cached_bounds.get('views', {}) | {k: views[k] for k in bounds}))
 
 
-def _prepare_scene(config, binding, roots, views, render_views, folder, xray, baseline, cache_dir):
+def _prepare_scene(config, binding, roots, views, render_views, folder, baseline, cache_dir):
     if (_dependency(binding['scene']) != binding['scene_file']
             or _dependency(binding['blender']) != binding['blender_file']):
         raise ValueError('Scene or Blender changed during preview')
     cached_renders = _manifest(cache_dir/'renders.json', binding) if cache_dir else {}
     cached_bounds = _manifest(cache_dir/'bounds.json', binding) if cache_dir else {}
     previous = _manifest(Path(baseline), binding) if baseline else {}
-    images, bounds, edge_frames = {}, {}, {}
+    images, bounds = {}, {}
     used_dependencies = []
     for manifest in (cached_renders, previous):
         for key, view in render_views.items():
@@ -581,10 +578,10 @@ def _prepare_scene(config, binding, roots, views, render_views, folder, xray, ba
     dependencies = used_dependencies[0] if used_dependencies else {}
     if any(deps != dependencies for deps in used_dependencies):
         raise ValueError('Scene or dependencies changed during preview')
-    if missing_images or missing_bounds or xray:
+    if missing_images or missing_bounds:
         with (TemporaryDirectory(dir=cache_dir) if folder is None else nullcontext(folder)) as work:
-            spec = dict(roots=roots, all_roots=bool(cache_dir), size=binding['raster'], xray=xray,
-                        views=[view for k, view in views.items() if xray or k in missing_bounds],
+            spec = dict(roots=roots, all_roots=bool(cache_dir), size=binding['raster'],
+                        views=[view for k, view in views.items() if k in missing_bounds],
                         bound_slots=[v['slot'] for k, v in views.items() if k in missing_bounds],
                         render_slots=[v['slot'] for k, v in render_views.items() if k in missing_images],
                         render_views=[v for k, v in render_views.items() if k in missing_images],
@@ -592,7 +589,6 @@ def _prepare_scene(config, binding, roots, views, render_views, folder, xray, ba
             geometry, produced = _produce(config, binding, spec, Path(work))
             dependencies = geometry['dependencies']
             new_bounds = {k: geometry['frames'][k]['boxes'] for k in views if k in missing_bounds}
-            edge_frames = geometry['frames'] if xray else {}
             if (_dependency(binding['scene']) != binding['scene_file']
                     or _dependency(binding['blender']) != binding['blender_file']
                     or any(_dependency(raw) != info for raw, info in dependencies.items())
@@ -612,7 +608,7 @@ def _prepare_scene(config, binding, roots, views, render_views, folder, xray, ba
     frames = {}
     for key in views:
         boxes = bounds[key]
-        frames[key] = dict(edge_frames.get(key, {}), boxes={r: boxes[r] for r in roots if r in boxes})
+        frames[key] = dict(boxes={r: boxes[r] for r in roots if r in boxes})
     if (_dependency(binding['scene']) != binding['scene_file']
             or _dependency(binding['blender']) != binding['blender_file']
             or any(_dependency(raw) != info for raw, info in dependencies.items())):
@@ -623,7 +619,7 @@ def _prepare_scene(config, binding, roots, views, render_views, folder, xray, ba
     return dict(images=images, frames=frames, manifest=str(manifest))
 
 
-def _scene(config, data, scene, roots, slots, folder, xray, baseline=None):
+def _scene(config, data, scene, roots, slots, folder, baseline=None):
     from aha3d import workbench_runtime
     from aha3d.video_input import adaptive_tools as atomic
 
@@ -648,7 +644,7 @@ def _scene(config, data, scene, roots, slots, folder, xray, baseline=None):
     render_views = {str(v['slot']): v for v in render_views}
     cache_root = config.get('_preview_cache')
     if not cache_root:
-        return _prepare_scene(config, binding, roots, views, render_views, folder, xray, baseline, None)
+        return _prepare_scene(config, binding, roots, views, render_views, folder, baseline, None)
     cancel = cancel_event.get()
     if cancel is not None and cancel.is_set():
         raise CancelledError()
@@ -666,7 +662,7 @@ def _scene(config, data, scene, roots, slots, folder, xray, baseline=None):
                     cancel.wait(.1)
             if cancel.is_set():
                 raise CancelledError()
-        return _prepare_scene(config, binding, roots, views, render_views, folder, xray, baseline, cache_dir)
+        return _prepare_scene(config, binding, roots, views, render_views, folder, baseline, cache_dir)
 
 
 def prefetch_candidate(config, data, candidate_path, slots, *, cancel=None):
@@ -681,7 +677,7 @@ def prefetch_candidate(config, data, candidate_path, slots, *, cancel=None):
         record = agent_tools.candidate(candidate_path, data)
         slots = adaptive_tools.selected_slots(data, slots)
         data = diagnostic_inputs(data, config.get('_diagnostic_frames') or Path(config['_preview_cache'])/'source')
-        _scene(config, data, record['scene'], [], slots, None, False)
+        _scene(config, data, record['scene'], [], slots, None)
     finally:
         cancel_event.reset(token)
 
@@ -749,13 +745,10 @@ def _decode_photo(stream, changed, expected=None, *, initial_mismatch=None):
 
 
 def _sheet(data, spec, slots, scenes, crops, out):
-    import numpy as np
     from PIL import Image, ImageDraw
-    from aha3d.video_input import mesh_xray
 
     roots = [] if 'preview' in spec else spec.get('roots', [])
-    xray = bool(roots) and spec.get('xray')
-    labels = ['source', *scenes] + (['source X-ray'] if xray else [])
+    labels = ['source', *scenes]
     width = spec.get('tile_width', 288)
     if type(width) is not int or width < 64:
         raise ValueError('tile_width must be an integer of at least 64 pixels')
@@ -840,10 +833,6 @@ def _sheet(data, spec, slots, scenes, crops, out):
             if not _png_matches(snapshot, current, resolved=resolved, path=path):
                 raise ValueError(changed)
             panels.append(panel)
-        if xray:
-            final = scenes[next(reversed(scenes))]['frames'][key]
-            with np.load(final['edges']) as archive:
-                edges = archive['edges']
         slot_rows = [_root_row(root, scenes, key) for root in roots]
         for row in slot_rows + crops.get(slot, []):
             crop = row['crop_xyxy']
@@ -851,18 +840,12 @@ def _sheet(data, spec, slots, scenes, crops, out):
             status = '  '.join(f'{k} {v}' for k, v in row.get('status', {}).items())
             y = 22 + len(rows) * (height + 24)
             draw.text((6, y + 3), f'{label}   slot {slot}   {status}')
-            row_panels = panels.copy()
-            if crop and xray and 'root' in row:
-                overlay = photo
-                if any(r['root_id'] == label for r in final['geometry']['edge_ranges']):
-                    selected = mesh_xray.root_edges(edges, final['geometry'], label)
-                    overlay, _ = mesh_xray.source_composite(photo, selected, data.K(slot), data.pose(slot))
-                row_panels.append(overlay)
+
             if crop:
                 crop_w, crop_h = crop[2] - crop[0], crop[3] - crop[1]
                 scale = min(width / crop_w, height / crop_h)
                 tile_size = max(1, round(crop_w * scale)), max(1, round(crop_h * scale))
-                for col, panel in enumerate(row_panels):
+                for col, panel in enumerate(panels):
                     area = tuple(v * panel.size[i % 2] / data.size[i % 2] for i, v in enumerate(crop))
                     tile = panel.resize(tile_size, Image.Resampling.LANCZOS, box=area)
                     sheet.paste(tile, (width * col + (width - tile.width)//2, y + 22))
@@ -870,7 +853,16 @@ def _sheet(data, spec, slots, scenes, crops, out):
                              timeline_frame=data.frames[slot]['timeline_frame'], raster=list(data.size)))
     path = out/'comparison.png'
     sheet.save(path)
-    result = dict(sheet=str(path), rows=rows, columns=labels)
+    from aha3d.engine.evidence import display, pages
+    images = []
+    step = max(1, (1280-22)//(height+24))
+    for i in range(0, count, step):
+        block = sheet.crop((0, 22+i*(height+24), sheet.width, min(sheet.height, 22+(i+step)*(height+24))))
+        page = Image.new('RGB', (sheet.width, block.height+22))
+        page.paste(sheet.crop((0, 0, sheet.width, 22)))
+        page.paste(block, (0, 22))
+        images.append(display(page, out/f'comparison_{i}.jpg'))
+    result = dict(sheet=str(path), rows=rows, columns=labels, images=images, pages=list(pages(images)))
     if roots:
         result['bounds_evidence'] = 'projected world bounds in the camera frustum'
     return result
@@ -904,8 +896,7 @@ def _saved_scenes(renders, data, slots):
                 verified = _verify_png_stat(img['identity'], current, resolved=resolved, path=img['path'])
                 if verified is None:
                     raise ValueError(changed)
-                if verified.st_ctime_ns != img['identity'].get('ctime_ns'):
-                    manifest['images'][str(slot)] = dict(img, identity=dict(img['identity'], ctime_ns=verified.st_ctime_ns))
+                img['identity'].update(dev=verified.st_dev, ctime_ns=verified.st_ctime_ns)
         scenes[side] = manifest
     return scenes
 
@@ -930,8 +921,8 @@ def run(spec, out):
         try:
             from aha3d.video_input import edit_feedback, inventory_placement
 
-            agent_tools.atomic.blender(config, str(before), out/'placement_before', 'inventory_support')
-            agent_tools.atomic.blender(config, str(Path(after).resolve()), out/'placement_after', 'inventory_support')
+            agent_tools.atomic.blender(config, str(before), out/'placement_before', 'inventory_support', changed=[])
+            agent_tools.atomic.blender(config, str(Path(after).resolve()), out/'placement_after', 'inventory_support', changed=[])
             before_p = out/'placement_before'/'placement.json'
             after_p = out/'placement_after'/'placement.json'
             before_report, after_report = read(before_p), read(after_p)
@@ -960,8 +951,8 @@ def run(spec, out):
 
     roots = spec.get('roots', [])
     if 'preview' in spec:
-        if any(k in spec for k in ('candidate', 'scene', 'blend', 'script')) or spec.get('xray'):
-            raise ValueError('preview is exclusive with candidate, scene, blend, script and xray=true')
+        if set(spec) - {'config','preview','crops','tile_width','slots','out'}:
+            raise ValueError('preview is exclusive with candidate, scene, blend, script')
         if not spec.get('crops') or not spec.get('config'):
             raise ValueError('Saved preview requires config and non-empty crops')
     elif bool(spec.get('candidate')) == bool(spec.get('scene')) or not (roots or spec.get('crops') or spec.get('slots')):
@@ -1002,11 +993,10 @@ def run(spec, out):
         crops = _crop_rows([dict(slot=s, bbox_xyxy=[0, 0, *data.size], id=f'slot_{s}') for s in selected], data)
     slots = list(dict.fromkeys([*selected, *crops]))
     scenes = {}
-    xray = bool(roots) and spec.get('xray', False)
     label = 'before' if after else 'render'
-    scenes[label] = _scene(config, data, before, roots, slots, out/label, xray and not after, spec.get('baseline'))
+    scenes[label] = _scene(config, data, before, roots, slots, out/label, spec.get('baseline'))
     if after:
-        scenes['after'] = _scene(config, data, Path(after).resolve(), roots, slots, out/'after', xray)
+        scenes['after'] = _scene(config, data, Path(after).resolve(), roots, slots, out/'after', None)
     result = _sheet(data, spec, slots, scenes, crops, out)
     if placement_feedback:
         result['edit_feedback'] = _placement_feedback(config, before, after, record, built['candidate'], roots, out)

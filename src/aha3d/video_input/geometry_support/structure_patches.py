@@ -28,15 +28,27 @@ TOLERANCE = .055  # Existing shell fitter tolerance, in the supplied scene units
 
 def patch_roi(size, box):
     w, h = size
+    if not isinstance(box, (list, tuple)) or len(box) != 4 or any(type(v) is not int for v in box):
+        raise ValueError('Structural bbox_xyxy requires four integer pixel coordinates')
     x0, y0, x1, y1 = box
     if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
-        raise ValueError('Structural patch lies outside the native source raster')
+        raise ValueError(f'Structural patch requires ordered corners inside the {w}x{h} source raster')
     margin = max(1, min(8, int(.03 * min(x1-x0, y1-y0))))
     if x1-x0 <= 2*margin or y1-y0 <= 2*margin:
         raise ValueError('Structural patch is too small after its boundary margin')
     roi = np.zeros((h, w), bool)
     roi[y0+margin:y1-margin, x0+margin:x1-margin] = True
     return roi
+
+
+def _patch_region(size, obj):
+    box = obj.get('bbox_xyxy')
+    try:
+        return patch_roi(size, box), None
+    except ValueError as error:
+        return None, dict(id=obj['id'], kind=obj['kind'], declared_bbox_xyxy=box,
+                          decision=f'rejected: {error}', raw_candidates=[],
+                          text_candidates=0, box_candidates=0, best_text_coverage=0., best_box_coverage=0.)
 
 
 def select_patch(text, boxed, roi):
@@ -131,7 +143,11 @@ def sam_batch(jobs_path):
         with torch.inference_mode(), torch.autocast('cuda', dtype=torch.bfloat16):
             state = processor.set_image(image)
             for obj in read(job['objects']):
-                roi = patch_roi((w, h), obj['bbox_xyxy'])
+                roi, rejection = _patch_region(image.size, obj)
+                if rejection:
+                    rows.append(rejection)
+                    print(json.dumps(rejection), flush=True)
+                    continue
                 text = text_by_kind.get(obj['kind'])
                 if text is None:
                     text = []
@@ -235,7 +251,11 @@ def reselect_masks(config,data,objects,out):
                         candidates[mode].append(dict(mask=mask.astype(bool),score=item['score'],phrase=item.get('phrase')))
                     actual={k for k in archive.files if k.startswith(obj['id']+'__')}
                     if actual!=expected_keys:raise ValueError('Raw candidate arrays differ from saved candidate metadata')
-                    mask,selected,_=select_patch(candidates['text'],candidates['box'],patch_roi(data.size,obj['bbox_xyxy']))
+                    roi, rejection = _patch_region(data.size, obj)
+                    if rejection:
+                        new_rows.append(dict(rejection, previous_decision=row['decision'], source_slot=slot))
+                        continue
+                    mask,selected,_=select_patch(candidates['text'],candidates['box'],roi)
                     selected.update(obj,declared_bbox_xyxy=obj['bbox_xyxy'],raw_candidates=row['raw_candidates'],
                                     previous_decision=row['decision'],source_slot=slot)
                     if mask is not None:

@@ -4,7 +4,7 @@ from pathlib import Path
 import copy
 from aha3d.io import read,write,file_record
 from . import agent_tools,refinement_session as session,refinement_diagnostics as diagnostics
-from . import coverage_queue,inventory_placement,refinement_views,repair_priorities,refinement_basis,shell_fit
+from . import coverage_queue,refinement_views,repair_priorities,refinement_basis,shell_fit
 from aha3d.video_input.geometry_support import audit
 from aha3d.video_input.geometry_support import feedback
 
@@ -43,10 +43,8 @@ def summary(config, data, state, findings=None):
     audit = state['object_audit'].get(current, {})
     queue = state.get('coverage_queues', {}).get(current)
     placement = audit.get('placement')
-    if parallel and placement:
+    if placement:
         placement = {k: placement[k] for k in ('status', 'counts', 'report', 'since_parent') if k in placement}
-    elif placement:
-        placement = dict(placement, hint_note=inventory_placement.HINT_NOTE)
     if findings is None:
         findings = quality_findings(state, current)
     base['configured_rounds'] = config.get('max_refinement_rounds')
@@ -131,10 +129,15 @@ def run(operation,config,data,state,request,out,root,*,checkpoint=None):
         concerns=copy.deepcopy(state['concerns'])
         for path in request.get('evidence_receipts',[]):received(state,path,candidate,data,('inspect_coarse','diagnose','render_views'))
         for finding in request.get('findings',[]):
-            identity=finding['id']
-            concerns[identity]=dict(finding,status='open',observed_on=candidate)
+            if not isinstance(finding, dict) or not isinstance(finding.get('id'), str) or not finding['id'].strip():
+                raise ValueError('Each finding needs a nonempty string id')
+            ids = finding.get('object_ids', [])
+            if not isinstance(ids, list) or any(not isinstance(i, str) for i in ids):
+                raise ValueError('Finding object_ids must list root IDs')
+            concerns[finding['id']] = dict(finding, status='open', observed_on=candidate)
         for finding in request.get('resolved_findings',[]):
-            if not finding.get('reason'):raise ValueError('Explain resolution')
+            if not isinstance(finding, dict) or not finding.get('reason') or finding.get('id') not in concerns:
+                raise ValueError('Each resolved finding needs an existing finding id and a reason')
             concerns[finding['id']].update(status='resolved',resolved_on=candidate,resolution=finding['reason'])
         state['concerns']=concerns
         result=dict(findings=quality_findings(state,candidate),accepted=False,images=[])
@@ -150,6 +153,15 @@ def run(operation,config,data,state,request,out,root,*,checkpoint=None):
         paths.extend(page['path'] for page in result['pages'])
     if operation == 'query_object_evidence':
         paths.extend(image['path'] for row in result['objects'] for image in row.get('catalog', []))
+    if result.get('images'):
+        from aha3d.engine.evidence import display
+        # Reuse requested JPEG cards as encoded. Chroma lost in an earlier encode cannot be restored.
+        previews = {p:display(p, out/f'preview_{i}.jpg', overlay=Path(p).suffix.lower()=='.png')
+                    for i,p in enumerate(result['images'])}
+        result['images'] = list(previews.values())
+        for image in result.get('view_evidence', []):
+            image['path'] = previews[image['path']]
+        paths.extend(previews.values())
     dependencies.update(receipt_dependencies.records(paths))
     if request.get('evidence_receipt'):dependencies[request['evidence_receipt']]=file_record(request['evidence_receipt'])
     receipt=dict(operation=operation,request=request,candidate_id=record['candidate_id'],result=result,artifacts=dependencies)
@@ -158,9 +170,17 @@ def run(operation,config,data,state,request,out,root,*,checkpoint=None):
 
 
 def quality_findings(state,candidate):
-    rows=[dict(kind='object',id=i,status=r.get('status','uncertain'),reason=r.get('reason','Not reviewed on this revision'))
-          for i,r in state.get('object_audit',{}).get(candidate,{}).get('objects',{}).items() if r.get('status')!='supported']
-    placement = state.get('object_audit', {}).get(candidate, {}).get('placement', {})
+    queue = state.get('coverage_queues', {}).get(candidate, {})
+    audit = state.get('object_audit', {}).get(candidate, {})
+    closed = {i for group in queue.get('groups', [])[:queue.get('cursor', 0)] for i in group}
+    closed.intersection_update(queue.get('dispositions', {}))
+    closed.difference_update(queue.get('needs_decision', []))
+    # A disposition closes coverage only. Keep explicit issues and uncertainty even on closed roots.
+    rows = [dict(kind='object', id=i, status=r.get('status', 'uncertain'),
+                 reason=r.get('reason', 'Not reviewed on this revision'))
+            for i, r in audit.get('objects', {}).items()
+            if r.get('status') != 'supported' and not (r.get('status') == 'pending' and i in closed)]
+    placement = audit.get('placement', {})
     for code, count in placement.get('counts', {}).items():
         if not count:
             continue
@@ -168,7 +188,7 @@ def quality_findings(state,candidate):
                          examples=placement['top_issues'][code][:3], report=placement['report']))
     rows += [dict(kind='concern',id=i,status='open',reason=r.get('reason') or r.get('text','Unresolved finding'))
              for i,r in state.get('concerns',{}).items() if r.get('status')!='resolved' or r.get('resolved_on')!=candidate]
-    return rows + coverage_queue.findings(state.get('coverage_queues', {}).get(candidate, {}))
+    return rows + coverage_queue.findings(queue)
 
 
 def finding_summary(findings):

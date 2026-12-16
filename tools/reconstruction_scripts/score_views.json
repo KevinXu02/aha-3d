@@ -13,7 +13,8 @@
     "samples",
     "max_side",
     "device",
-    "metrics"
+    "metrics",
+    "page_size"
   ],
-  "usage": "run --python PYTHON --script SCRIPT --spec SPEC.json --out NEW_OUTPUT. See docs/minimum_tools/appearance_and_scoring.md for config scene slots count samples max_side device metrics."
+  "usage": "run --python PYTHON --script SCRIPT --spec SPEC.json --out NEW_OUTPUT. See docs/minimum_tools/appearance_and_scoring.md for config scene slots count samples max_side device metrics. Use page_size for paged photo/render pairs with RGB bias."
 }

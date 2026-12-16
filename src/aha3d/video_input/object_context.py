@@ -82,7 +82,8 @@ def validate_objects(objects, data):
             w, h = data.size
             if (not isinstance(box, list) or len(box) != 4 or any(type(v) is not int for v in box)
                     or not (0 <= box[0] < box[2] <= w and 0 <= box[1] < box[3] <= h)):
-                raise ValueError('Object boxes must use original photo pixels')
+                raise ValueError(f'{identity} slot {slot}: bbox_xyxy {box!r} needs four integer pixels '
+                                 f'with 0 <= x0 < x1 <= {w} and 0 <= y0 < y1 <= {h}')
             if slot in seen:
                 if box == seen[slot]:
                     continue

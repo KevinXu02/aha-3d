@@ -36,7 +36,7 @@ occlusions and unseen regions. Do not invent objects or infer absence from missi
 Use a short region tag (1-3 words), 1-2 representative prepared source_slots, and a terse observation
 (3-8 words for small props; one short phrase for major furniture) so entries stay compact without omitting items.
 You may inspect source files with your native tools; when checking extra frames or close-up crops,
-tile 4-6 labeled images into one contact sheet per imageView call instead of viewing single crops one by one.
+crop before display and use aha3d.engine.evidence.pages for labelled previews.
 Empty/uncertain observations are valid.
 This is a revisable starting list, not a frozen exhaustive specification. No mandatory boxes,
 segmentation or geometry fitting. The host provides geometry_agent_mode: separate means this
@@ -79,6 +79,11 @@ def update(state, request):
         roots = entry.get('model_root_ids')
         if not isinstance(roots, list) or any(not isinstance(i, str) for i in roots):
             raise ValueError('model_root_ids must list authored root IDs; [] means unmodeled')
+        slots = entry.get('source_slots', [])
+        if not isinstance(slots, list) or any(type(slot) is not int for slot in slots):
+            raise ValueError(f'{identity}: source_slots must be a list of integer frame slots')
+        if not isinstance(entry.get('region', ''), str):
+            raise ValueError(f'{identity}: region must be a string')
         entries[identity] = entry
     value = dict(status='recorded', revision=old.get('revision', 0)+1, objects=entries,
                  uncertainties=request.get('uncertainties', old.get('uncertainties', [])))
@@ -110,7 +115,7 @@ def prepare(reviewer, state, out, payload, images, model, *, object_coverage=Non
         state['source_inventory']['conversation_id'] = identity if isinstance(identity, str) else None
         state['source_inventory']['source_views'] = payload.get('source_views', {})
         state['source_inventory']['supplied_slots'] = sorted(
-            {v['slot'] for v in payload.get('initial_views', [])} | set(payload.get('previously_supplied_slots', [])))
+            {v['slot'] for v in payload.get('initial_views', []) if v.get('path') in images} | set(payload.get('previously_supplied_slots', [])))
     except (DecisionError, ValueError, KeyError, TypeError) as error:
         state['source_inventory'] = dict(status='unavailable', revision=0, objects={},
             uncertainties=[str(error)], instruction='Continue modeling; use update_inventory to add/correct observations when useful.')
@@ -164,7 +169,7 @@ def refresh_views(config, data, state, record, out, *, retry=False):
             return False
         cache.pop(identity, None)
         return bool(cached)
-    if assignment is not None:
+    if assignment is not None or config.get('runtime', {}).get('blender'):
         ids = required
 
     needed = set(ids)
@@ -187,16 +192,33 @@ def refresh_views(config, data, state, record, out, *, retry=False):
             folder.mkdir(parents=True, exist_ok=True)
             attempt = Path(mkdtemp(prefix='attempt-', dir=folder))
             path, work = attempt/'selected.json', attempt/'ranking'
-        result = adaptive_tools.suggest_views(config, data, agent_tools._legacy(record),
-                                              dict(object_ids=ids, count=candidates), work)
-        selected = {}
-        for root in ids:
-            proposals = refinement_views.proposal_order(result, root, candidates)[:candidates]
-            visible = [r for r in proposals if r['visible_samples'] > 0][:views]
-            selected[root] = [dict(slot=r['slot'], source_frame=data.frames[r['slot']]['source_frame'],
-                path=data.frames[r['slot']]['path'], bbox_xyxy=r['bbox_xyxy'],
-                visible_samples=r['visible_samples']) for r in visible]
-        write(path, dict(views=selected, covered_ids=ids, unavailable=result.get('unavailable', {})))
+        review = adaptive_tools.room_review(config, data, record, work)
+        selected, unavailable = {}, {}
+        if review and review.current.meta['static']:
+            list(review._measure(range(len(data.frames)), 2))
+            counts = dict((review.names[k],v) for k,v in review.rank.items())
+            for root in ids:
+                bounds = review._bounds([root])
+                hits = counts.get(root, {})
+                slots = sorted(hits, key=lambda i: (-hits[i],i))[:views]
+                if not slots and bounds is not None:
+                    slots = [r['slot'] for r in review.s.best_views(bounds, k=views)]
+                if not slots:
+                    unavailable[root] = 'No visible or projected sample'
+                selected[root] = [dict(slot=i, source_frame=data.frames[i]['source_frame'],
+                    path=data.frames[i]['path'], bbox_xyxy=review._box(i,bounds), visible_samples=hits.get(i,0))
+                    for i in slots]
+        else:
+            result = adaptive_tools.suggest_views(config, data, agent_tools._legacy(record),
+                dict(object_ids=ids, count=candidates), work/'animated')
+            for root in ids:
+                proposals = refinement_views.proposal_order(result, root, candidates)[:candidates]
+                visible = [r for r in proposals if r['visible_samples'] > 0][:views]
+                selected[root] = [dict(slot=r['slot'], source_frame=data.frames[r['slot']]['source_frame'],
+                    path=data.frames[r['slot']]['path'], bbox_xyxy=r['bbox_xyxy'],
+                    visible_samples=r['visible_samples']) for r in visible]
+            unavailable.update(result.get('unavailable', {}))
+        write(path, dict(views=selected, covered_ids=ids, unavailable=unavailable))
         cache[identity] = dict(status='available', path=str(path), covered_ids=ids)
     except BudgetStop:
         raise

@@ -12,20 +12,22 @@ from pathlib import Path
 
 import numpy as np
 
-from aha3d.oss_config import DEFAULT_COVERAGE_MODE, DEFAULT_REFINEMENT_ROUNDS, geometry_feedback
+from aha3d.oss_config import DEFAULT_COVERAGE_MODE, DEFAULT_PARALLEL_WORKERS, DEFAULT_REFINEMENT_ROUNDS, geometry_feedback
+from aha3d.engine import evidence
 from aha3d.engine.budget import BudgetStop
-from aha3d.engine.decision import DecisionError, PendingDecision, STRING, Thread, array, strict_object
+from aha3d.engine.decision import DecisionError, PendingDecision, STRING, Thread, array, strict_object, _finite_json_float
 from aha3d.engine.improved import CheckedThread
 from aha3d.io import file_record, lock, read, write, write_frozen
 from aha3d.video_input import agent_inbox, agent_policy, agent_tools, repair_depth, source_inventory, material_geometry_feedback as feedback
 from aha3d.video_input import refinement_workflow as workflow
 from aha3d.video_input import refinement_session as session, refinement_runtime as runtime
 from aha3d.video_input import coverage_conversation, coverage_dispatch, coverage_queue, diagnostic_worker, refinement_context
-from aha3d.video_input.fixed_inputs import diagnostic_scale, load_inputs
+from aha3d.video_input.fixed_inputs import load_inputs
 from aha3d.video_input.fixed_selection import overview
 from aha3d.video_input.frames import spread
+from aha3d.video_input.survey import Survey, render_sections
 
-OPERATION_RULES_VERSION = 'atomic_tools_v24_role_context'
+OPERATION_RULES_VERSION = 'atomic_tools_v25_first_hits'
 
 OPERATIONS = (*agent_tools.OPERATIONS, *workflow.OPERATIONS, *session.OPERATIONS, 'update_inventory', 'update_coverage', 'dispatch_coverage', 'sync_workflow', 'stop_partial')
 
@@ -40,82 +42,56 @@ def operation_schema(parallel):
                               arguments_json=STRING, observations=array(STRING), findings=array(STRING)))
 
 
-RULES = '''DIRECT ROOM AUTHOR. Produce one editable static room using the attached RGB views,
-source overview and existing inferred Pi3X/camera information. The initial source-object inventory
-is prepared before modeling; the host supplies its handoff and access to original photos. Use its stable IDs when appropriate;
-correct observations and root mappings whenever new evidence changes your interpretation.
-Inventory omissions/uncertainty are advisory, never permission gates. An unavailable inventory
-does not prevent modeling. Read source_inventory/inventory.json for full observations as needed.
-Use the whole-room depth-error regions and object errors to choose repairs and revisit high-impact furniture at baseline and final review.
-For a post-edit check, start with changed roots still present. Add a neighbor when the edit affects its contact, support or
-visibility in a source view. World proximity and projected overlap suggest where to look; check the relation before selecting it.
-Leave unrelated baseline priorities for their own edit or final review. Honor explicitly requested targets at any stage.
-For begin_refinement, edits, retry_candidate_verification and end/abort choose whether to request local evidence using
-diagnostic_decision:{decision:"trigger"|"skip",object_ids:[exact roots],checks:["shape"|"placement"|"neighbors"|"source_alignment"],reason,modalities?,pose?}.
-By default select only the objects and evidence types (xray, signed_depth, rgb). Omit slots both globally and per object.
-The tool selects up to DIAGNOSTIC_VIEW_COUNT recommended visible views per object and reuses frozen views for comparisons.
-Supply slots only to revisit a specific source view identified in the evidence or requested by the user. Never guess a slot.
-For example, after moving the monitor on the desk, use per_object:{monitor:{modalities:["signed_depth"]},
-desk:{modalities:["xray"]}} if checking the changed stand-to-desk contact. per_object keys can supply the target IDs without object_ids.
-Unspecified modalities use the normal bundle. checks identifies review questions. pose:true requests optional ICP,
-also selectable per root. The same selection fields apply to explicit diagnose and baseline_diagnostics.
-When the affected roots are clear, request diagnostic_decision on the edit. When uncertain, omit it, read the returned
-impact_scope.actual_changed and relation details, then call diagnose on the selected roots of the new candidate. For pre-edit evidence use baseline_diagnostics with
-the same fields; inspect the returned images, then reissue the edit. A matching delivered baseline is reused.
-With no choice the host performs no local diagnostic rendering. A closure trigger delivers selected evidence and keeps the
-episode open. Reissue end/abort without a trigger to close. A skip records the choice and leaves judgments untouched.
-Explicit diagnose accepts object_ids, group_ids or scope:"full". Query any evidence details as useful.
-Dense repeated objects use diagnostic groups, preserving every authored root. Default checks inspect
-shelves/rows together, then expand suspicious groups to local clusters and individual items. Furniture
-and supports precede desktop equipment and small objects; approximate bbox volume, projected image
-area and multi-view impact order diagnostic generation, with serious/coherent support gaps overriding size. Group
-evidence never reviews every member. The returned diagnostic_schedule.plan lists exact membership,
-priorities and expansions. Use diagnose {candidate,group_ids:[ID],granularity:"local"|"object"}, or
-diagnose {candidate,object_ids:[ID],granularity:"object"} for any specific root without a quantity cap.
-Evidence may be unavailable; you can continue correcting or choose other tools. No ceremonial read ACKs.
-Use native shell/Python/file/image tools freely to investigate and prepare reusable scripts.
-Return one structured pipeline operation when ready; the host executes that operation.
-Use concise observations and procedural Python helpers/repeated furniture templates. Keep the ENTIRE
-JSON answer below 20-22 KB (hard guard 24k characters), including escaped arguments_json and script.
-Never dump repeated mesh coordinates. Compiler/runtime failures return here as ordinary observations.
-Every valid candidate is saved before another paid turn. Inspect source/render evidence to decide
-high-impact repairs or finish; budget exhaustion is partial, not visual acceptance.
-Use the candidate-specific shell working frame; native Z/gravity/coverage are uncertain diagnostics, not universal edit gates. Use scale1 and preserve the provided camera world. Never move cameras or tilt shelves to imitate
-2D line slopes. Pi3X is uncertain predicted reference, never GT.
-Keep one room across views, complete furniture shapes and ordinary approximate source colors/lights.
-For dressers, cabinets and bookshelves, estimate the toe-kick or base height and each drawer or shelf seam Z in the working frame from frontal calibrated source views together with depth or known floor/top surfaces.
-G authors geometry and ordinary source colors/lights; the configured appearance stage handles later fitting.
-For wall art, posters, framed pictures, computer/TV screens, book/packet covers, decals, and other flat printed or displayed surfaces, model only the physical frame/bezel and flat backing or screen plane — never sculpt 3D relief meshes or curves for depicted artwork, lines, graphics, UI, or text (appearance handles flat surface imagery).
-Use the supplied current appearance configuration for this stage; read full appearance documentation on demand.
-No camera-facing furniture billboards or projected room photos. Glass/exterior backgrounds may use
-simple source-supported textures or simplified world-fixed models; do not leave bright windows
-solid black. Preserve framing and multi-view consistency; appearance fitting follows the configured lighting policy. Record approximations.
-Every mesh/curve belongs to a stable semantic root. Use one root per independently placeable
-physical object: laptop, external keyboard, mouse, monitor and cup each get their own root,
-not a shared desk_devices/accessories root. A laptop's body, screen and built-in keys stay
-together, as do a monitor's panel/stand and a chair's seat/legs. Batch edits can span roots;
-do not merge independent objects merely to edit them together. Existing coarse groups can
-be split with declared add/remove/reclassify scope while preserving unaffected geometry.
-Declare stable roots with only id, semantic_class, name (no mandatory boxes).
-Build script: def build(ctx), globals bpy,np,math,random,Vector,Matrix,Euler,root(id,semantic_class),
-attach(obj,root),box(name,location,dimensions,material=None,edge=.008),make_material(name,parameters),
-area_light(name,position,target,energy,size),place_asset(id,...),tag_root,tag_surface,furniture_frame.
-ctx.scene,K,c2w,size,photo,frames,cameras are available. Use root() to retrieve existing roots in edits.
+RULES = '''Build one editable static room across calibrated views. Preserve camera keys and world alignment.
+Use the shell working frame, scale 1 and stable semantic IDs. One root per independently placeable object.
+Model real shapes and ordinary colors/lights. Keep artwork and screens flat. No photo billboards.
+Use source_views.json for native photos and cameras. Predicted depth and projections are uncertain.
+Return one operation with arguments_json, concise observations and unresolved findings. Stay below 24k characters.
+Use create_scene or edit_scene with a build(ctx) script_path, or adopt_scene for a saved copy.
+Reuse calibrated evidence. Avoid equivalent shell probes and repeat diagnostics only for changed or missing evidence.
+Use compare_depth {candidate,before?,stride?:2} for room triage.
+For a calibrated contour use inspect_xray {candidate,slots,object_ids?,crop?}. Slots are zero-based.
+diagnose {candidate,object_ids?|group_ids?|bbox?,before?,slots?,modalities?,per_object?} returns
+visible contours, sections and signed optical Z (+ farther / − nearer). A group or world XYZ box is context only.
+Valid modalities are xray, signed_depth and rgb. Example per_object: {"root_id": {"slots": [0], "modalities": ["xray", "rgb"]}}.
+Request rgb for omissions and color regressions. Explicit pose:true requests ICP. Never infer contact from projection.
+For edits use diagnostic_decision {decision:"trigger",reason,object_ids,modalities?} or {decision:"skip",reason}.
+Skip still reports impact and contacts.
+Inspect dense groups with close-up preview_compare and contact_report. Fix or record severe gaps and penetrations.
+update_coverage {candidate,dispositions:[{id,status:"fixed"|"accepted"|"deferred",issue,reason}],close:true}.
+Use render_views {candidate,slots} for neutral Workbench pairs, up to 12 slots per request. Finish requires
+all pages of each cited receipt delivered for the exact selected candidate. finish {candidate,render_receipts,limitations}.
+Use stop_partial {candidate?,reason} for incomplete work. Only dispatch_coverage can launch workers.'''
+
+
+REFERENCE = '''Declare stable roots with only id, semantic_class, name (no mandatory boxes).
+Build script: def build(ctx), globals bpy,np,math,random,Vector,Matrix,Euler,root(identity,semantic_class),
+attach(obj,parent),box(name,location,dimensions,material=None,target=None,edge=.008,**semantics),make_material(name,spec),
+area_light(name,position,target,energy,size),place_asset(identity,**kwargs),tag_root,tag_surface,furniture_frame,
+place_on_support(root,support,feet=[foot]),flush_to_wall(root,wall,inward_world_normal),pillow_craft(ctx,item),cloth_drape(ctx,item),
+part_clearance(subject,target),support_height(support,xy) in world meters.
+ctx.scene,K,c2w,size,photo,frames,cameras are available. Use root(identity,semantic_class) for existing roots in edits.
 Scripts may import helpers, read/write files, render and save distinct outputs. Preserve source calibration
 and saved inputs. Use script_path for reusable build(ctx) files; the host snapshots the executed source.
+When sections are supplied, read wall-to-front distances before create_scene (10 cm grid, labels every 50 cm).
+Axes are world coordinates unless marked Shell parts (use world_from_parts). For a custom world slice,
+set geometry to the Path containing operations.md and run
+from aha3d.video_input.survey import Survey, render_sections
+s = Survey.open(geometry/"decisions/reconstruction_context.json", scratch=geometry/"diagnostic_frames/review/survey")
+render_sections(s.section_points(), geometry/"custom_sections", bands=[("Z", 0.4, 0.6)])
 Operation arguments (encode an object as arguments_json; paths returned by host must be used exactly):
 dispatch_coverage (parallel coverage mode only): {candidate,groups?:integer}. During an active episode,
-dispatch consecutive groups on the current verified candidate with up to 12 concurrent workers. Omit groups to
-dispatch all remaining consecutive groups in the current phase in a sliding window on the same parent, or set
-groups to a positive integer to limit the batch. Furniture batches merge before clutter.
-Inspect the merged revision, child dispositions, failures and cross-group seams. Open groups remain at the front.
+choose 1..{parallel_workers} zones. Dispatch all remaining zones or limit the batch with groups.
+For direct work, consolidate the remaining IDs into one group with update_coverage(groups=...).
+Inspect the merged revision, child dispositions, failures and cross-group seams. Open groups stay together.
 update_coverage: {candidate,dispositions?:[{id,status:"fixed"|"accepted"|"deferred",issue,reason}],close?:true,
  finish?:true,reason?:string,groups?:[[remaining assigned IDs],...]}. Work through coverage.assigned on the current verified revision.
 Only coverage workers may opt into finish=true with close=true. The top-level reason requires finish=true.
 For accepted contacts identify the pair and source basis in issue/reason. The disposition only covers that issue.
-Explicit group closure requires a disposition per assigned ID. Finish reports untouched IDs and outstanding findings.
+Closing requires a disposition per assigned ID. Only review_objects records evidence-backed audit judgments.
 Each episode must close at least one coverage group before end_refinement/finish unless the queue is exhausted.
-Groups can be reordered, split or merged in an ordinary update. Read coverage_queues[candidate].groups in agent_state.json.
+Include each remaining ID exactly once when repartitioning. Keep active targets in each cluster together. Other cluster members are read-only context.
+Read coverage_queues[candidate].groups and .clusters in agent_state.json.
 Closing retains this revision and advances within the same episode. To undo a group's attempt, select_candidate
 with coverage.working_parent. abort_refinement rolls back the entire episode. Use stop_partial for interrupted work.
 update_inventory: {upsert?:[{id,name?,semantic_class?,region?,source_slots?,observation?,
@@ -136,19 +112,19 @@ create_scene: {script?:Python,script_path?:absolute_path,objects:[{id,semantic_c
 For create_scene, edit_scene and adopt_scene, objects_path may replace objects. Supply a JSON list in the current task output directory.
 On edit_scene and adopt_scene, omit objects to inherit parent declarations and drop edit_scope.remove roots automatically.
 Supply add_objects:[{id,semantic_class,name}] for edit_scope.add roots and update_objects:[{id,semantic_class,name}] for renamed or reclassified roots.
-edit_scene: {candidate,instructions,script?:Python,script_path?:absolute_path,objects?}. Choose concrete edit intent AND write the script yourself
-in this same conversation; submit inline source or its reusable file path. There is no separate code-author agent or model switch.
-The code defines build(ctx) applying changes to the saved scene.
+adopt_scene: {candidate,scene,edit_scope,objects?}. scene is a separate saved .blend.
+edit_scene: {candidate,edit_scope,instructions?,script?:Python,script_path?:absolute_path,objects?}. Supply one script source.
+edit_scope takes targets, neighbors?, add?, remove?, reclassify?, components?, structural?. Use structural:true for shell edits.
 After submission the host checks candidate integrity and reports the affected scope. Selected diagnostics return X-ray/depth/RGB feedback.
 Unaffected object reviews inherit original provenance through the existing sampled change report;
 changed/affected roots need fresh review. Inherited images/proposals remain historical.
 Diagnostic failures never prevent another correction or selecting a valid earlier revision.
 Depth and RGB errors are reference diagnostics, not GT or automatic rollback/acceptance.
 read_source_view: {frames:[original zero-based video indices]} returns native RGB, including outside
-prepared slots. Extra frames have no predicted depth; source camera is only interpolated there.
+prepared slots when the original bound video exists. Extra frames have no predicted depth.
 render_views: {candidate,slots:[prepared slots],style?:"clay"|"material",engine?:"workbench"|"cycles"|"eevee",diagnostic_mode?:"material"|"gray",samples?:8,percent?:100}.
 Default style=clay is the fixed Workbench geometry diagnostic, using authored base colors or optional gray;
-it does not evaluate shaders/lighting and Workbench AA is fixed. X-ray/depth/placement diagnostics remain Workbench.
+it does not evaluate shaders/lighting and Workbench AA is fixed.
 For authored textures and lighting choose style=material, engine=cycles (admitted GPU, default) or eevee (explicitly configured hardware GPU GL).
 Material previews preserve source cameras and authored color settings and include resized reference photos.
 For texture extraction and fine detail, crop native photos from source_views using native intrinsics.
@@ -163,32 +139,37 @@ read_context: {object_context,source_id,fields:["rgb","points","cameras"],slots?
 include_supported adds declared and plausible support-related objects (unverified hypotheses).
 review_all_objects additionally includes unknown/outside group members; requires include_supported.
 fit_shell: {object_context,proposal?}; measured structural evidence/proposal only, no implicit editing.
-inspect_xray: {candidate,slots,mode?:"edges"|"object",object_ids?:[],edge_angle_degrees?:25,
+For feature lines use inspect_xray {candidate,slots,mode:"edges",edge_angle_degrees?:25}. For hidden lines use
+inspect_xray: {candidate,slots,mode:"object",object_ids,edge_angle_degrees?:25,
  targets?:[{id:"tool-local target ID",root_id:"stable semantic root",object_names?:["exact evaluated names"]}],
  display?:"joint"|"single"|"focus",focus?:"target ID",roi_boxes?:[{slot,bbox_xyxy}]}.
 Omit object_names for a complete root; exact names select only those root-scoped subobjects.
 joint shows all targets together. single shows only focus (required when multiple targets).
 focus shows focus features with other targets as faint contour context only. Color identifies the target;
 solid=model-visible; dashed=model-hidden (self or other); bold=projected contour; faint gray=context only.
-inspect_xray also returns image_errors: matched plain material-color renders versus source RGB,
+include_rgb_errors:true also returns image_errors: matched plain material-color renders versus source RGB,
 MSE/RMSE/MAE/PSNR per requested view and explicit ROI. X-ray overlays themselves are never scored.
 Subobject evidence addresses the selected components; describe remaining uncertainty. Visibility is evaluated model geometry, not source GT.
 The angle is a feature-edge threshold in degrees. For smooth objects with no retained feature edges,
 request a lower angle or 0 for explicitly labeled full evaluated wireframe, including tessellation.
 suggest_views: {candidate,object_ids,slots?:[candidate slots],count?:2}; visible-area ranking and
 complementary cameras, no image attachments or geometry changes. Unavailable roots remain explicit.
-compare_depth: {candidate,slots,before?:candidate,roi_xyxy?,ranked?:true}; predicted depth consistency.
+compare_depth: {candidate,slots,before?:candidate,roi_xyxy?,ranked?:true,visual?:false}; predicted depth consistency.
 Choose pose:true on a diagnostic trigger to request ICP using source masks/depth and a labeled authored support-plane hypothesis. Default motion
 is support-plane translation+yaw, preserving current normal offset/tilt. Read before/after depth and
 RGB MSE/PSNR, proposed motion and regressions; apply_pose_fit is YOUR explicit choice, never automatic.
-Use query_object_evidence fields:["icp"] or ["transforms"] for more evidence, or supply a different plane.
 Missing points, failed fitting or worse errors are feedback, not permission gates for further edits.
+inspect_basis {candidate}. inspect_coarse {candidate,slots,before?}. review_coarse {candidate,evidence_receipts?,findings?,resolved_findings?}.
+query_repair_priorities {candidate,evidence_receipt,fields?,offset?,limit?} uses inspect_coarse.
+propose_object_views {candidate,object_ids:[one_root],offset?,limit?,ranking_receipt?}.
+query_object_evidence {candidate,evidence_receipt,object_ids?,fields?} uses diagnose. Fields include summary, metrics, catalog, images, icp, transforms.
+review_objects {candidate,objects:[{id,reason,evidence_receipts,checks}]} uses delivered individual diagnose visuals.
+Rate each of shape, placement, neighbors, source_alignment as supported, issue or uncertain.
 check_placement: {candidate,options?:{physics:"off"|"auto"},object_ids?:[distinct known IDs]}.
 Automatic placement counts pair issues once. See each audit row for partners, sampled depth and support.
 After creation and edits the source inventory coverage rows include measured support gaps by model root,
 supporting object, millimetres and source slots. projected_slots are model-visible source cameras. Gap measurements are available when evaluating contacts.
-Use check_placement when you need a static support/penetration summary.
-Use it to plan subsequent repairs; suspected collisions are not hard blockers. Read the report for detail.
+Use the report to plan repairs. Suspected collisions do not block edits.
 physics:auto runs a disposable gravity simulation and saves candidate-bound world-transform proposals
 for eligible roots; unsupported shapes stay explicitly skipped. Proposals never alter the source.
 Inspect source/X-ray before adopting any simulated pose through an ordinary declared edit and feedback.
@@ -211,10 +192,10 @@ assembly. Do not infer a floor for props/fixtures. lock_current_offset preserves
 normal offset and contact-normal angle. align_contact explicitly aligns outward face normal to
 -plane.normal and anchors that face to the selected plane before the in-plane fit.
 Default motion is in-plane translation plus yaw about the support normal (default30 degrees, at most180).
-Explicit allow_rotation:false locks yaw and requires max_rotation_deg:0. No scale fit, camera move or
+allow_rotation:false locks yaw (max_rotation_deg defaults to 0). No scale fit, camera move or
 implicit normal-axis translation. Returned proposal/preview is not applied, GT or acceptance.
 Review source/pose/contact/collision evidence; apply_pose_fit is a separate explicit action.
-apply_pose_fit: {candidate,fit_receipt,proposal_ids}; saves a new candidate needing new render review.
+apply_pose_fit: {candidate,fit_receipt,proposal_ids,edit_scope:{targets:[fitted root IDs]}}; saves a new candidate needing new render review.
 propose_pose_fit automatically returns before/after source-image errors for each selectable proposal
 on a separate preview copy. No formal candidate is changed. These are Workbench color diagnostics,
 not final lighting/shader scores. Lower error alone does not prove correct contact, geometry or visibility.
@@ -226,16 +207,84 @@ source contradictions, exhausted refinement rounds or unavailable evidence preve
 '''
 
 
-def authoring_api_prompt():
-    """Shared operation contract; callers do not parse a coordinate sentence."""
-    return RULES.split('Operation arguments (encode an object as arguments_json; paths returned by host must be used exactly):',1)[1].split('finish: {candidate,render_receipts:',1)[0]
+def _page(state, pending, limit, *, deferred=False):
+    """Plan without consuming. Only a completed decision advances the queue."""
+    queue = state.setdefault('display_queue', [])
+    notes = []
+    while True:
+        try:
+            # Keep reporting missing generated previews when a new receipt displaces a page.
+            head = queue[0] if queue else None
+            if pending and not deferred and head and head['receipt'] != pending and head['remaining']:
+                preview = Path(head['remaining'][0])
+                if preview.is_relative_to(Path(head['receipt']).parent):
+                    preview.stat()
+            images, note = _receipt_page(state, queue, pending, limit, deferred)
+            return images, ''.join(notes) + note
+        except FileNotFoundError as error:
+            # Losing a generated preview invalidates the receipt. Never credit its images.
+            if not error.filename or Path(error.filename).suffix.lower() not in ('.png', '.jpg', '.jpeg'):
+                raise
+            missing = Path(error.filename).resolve()
+            for path in (queue[0]['receipt'] if queue else None, pending):
+                if path and missing.is_relative_to(Path(path).resolve().parent):
+                    queue[:] = [item for item in queue if item['receipt'] != path]
+                    if pending == path:
+                        pending = state['pending_receipt'] = None
+                    notes.append('\n' + json.dumps(dict(status='unavailable', receipt=path,
+                        reason=f'Missing generated image {missing}. Request fresh evidence.')))
+                    break
+            else:
+                raise
+
+
+def _receipt_page(state, queue, pending, limit, deferred):
+    if pending:
+        for i, item in enumerate(queue):
+            if item['receipt'] == pending:
+                queue.insert(0, queue.pop(i))
+                break
+        else:
+            receipt = agent_tools.verify_receipt(pending)
+            prior = state['delivered_receipts'].get(pending, {}).get('images', [])
+            remaining = [p for p in agent_tools.images(receipt) if p not in prior]
+            if remaining or pending not in state['delivered_receipts']:
+                queue.insert(0, dict(receipt=pending, remaining=remaining))
+    if deferred or not queue:
+        return [], ''
+    item = queue[0]
+    receipt = agent_tools.verify_receipt(item['receipt'])
+    images = next(evidence.pages(item['remaining'], limit=limit), [])
+    total = len(agent_tools.images(receipt))
+    shown = total-len(item['remaining'])+len(images)
+    return images, f"\n{receipt['operation']} {item['receipt']} shown {shown}/{total}, queued receipts {len(queue)-1}."
+
+
+def _credit(state, attached, number, conversation):
+    queue = state.get('display_queue', [])
+    if not queue:
+        return
+    item = queue[0]
+    path = item['receipt']
+    shown = runtime.delivered_images(item['remaining'], attached)
+    if item['remaining'] and not shown:
+        return
+    prior = state['delivered_receipts'].get(path, {}).get('images', [])
+    images = list(dict.fromkeys(prior+shown))
+    state['delivered_receipts'][path] = dict(turn=number, images=images, conversation=conversation)
+    runtime.delivered(state, path, images)
+    item['remaining'] = [p for p in item['remaining'] if p not in shown]
+    if not item['remaining']:
+        queue.pop(0)
 
 
 def validate_action(value):
-    if value.get('operation') not in OPERATIONS:
+    if not isinstance(value, dict) or value.get('operation') not in OPERATIONS:
         raise ValueError('Select one known operation')
-    args = json.loads(value['arguments_json'])
+    args = json.loads(value['arguments_json'], parse_float=_finite_json_float, parse_constant=_finite_json_float)
     if not isinstance(args, dict): raise ValueError('arguments_json must encode an object')
+    if value['operation'] == 'create_scene' and 'edit_scope' in args and not isinstance(args['edit_scope'], dict):
+        raise ValueError('edit_scope must be an object')
     if any(not isinstance(value.get(k), list) or any(not isinstance(x, str) for x in value[k])
            for k in ('observations', 'findings')):
         raise ValueError('Use concise string observations and findings')
@@ -271,35 +320,48 @@ def source_view_index(config, data, out):
 
 
 def initial_evidence(config, data, out, reviewer=None):
-    slots = spread(data.manifest, int(config.get('agent_initial_views', 4)))
-    overview_slots = spread(data.manifest, int(config.get('agent_overview_views', 24)))
+    slots = spread(data.manifest, min(2,int(config.get('agent_initial_views', 2))))
+    overview_slots = spread(data.manifest, min(24,int(config.get('agent_overview_views', 24))))
     native = getattr(reviewer, 'state', {})
-    bound = {row['path'] for call in native.get('calls', []) for row in call.get('images', [])}
+    from PIL import Image
     supplied = agent_policy.supplied_images(native)
-    sheets = []
-    for i in range(0, len(overview_slots), 16):
-        path = out / ('overview_%02d.jpg' % i)
+    sheets, previews, previous = [], [], []
+    for i in range(0, len(overview_slots), 12):
+        path = out/f'locator_{i}.jpg'
+        if not path.exists():
+            with Image.open(overview(data, overview_slots[i:i+12], out/f'overview_{i}.jpg')) as im:
+                im.thumbnail((960,585), Image.Resampling.LANCZOS)
+                evidence.display(im, path)
         if str(path.resolve()) not in supplied:
-            sheets.append(str(path) if str(path.resolve()) in bound else overview(data, overview_slots[i:i+16], path))
-    previous = [s for s, frame in enumerate(data.frames) if str(Path(frame['path']).resolve()) in supplied]
-    new_slots = [s for s in slots if s not in previous]
+            sheets.append(str(path.resolve()))
+    for slot in slots:
+        path = out/f'source_preview_{slot}.jpg'
+        if not path.exists():
+            with Image.open(data.frames[slot]['path']) as im:
+                im.thumbnail((960,960), Image.Resampling.LANCZOS)
+                evidence.display(im, path)
+        if str(path.resolve()) in supplied:
+            previous.append(slot)
+        else:
+            previews.append(dict(slot=slot, path=str(path.resolve()), role='preview'))
     reference = dict(path=config.get('reference'), interpretation='Predicted approximate geometry, not GT')
-    if config.get('reference'):
+    if config.get('reference') and not hasattr(data, '_reference_bounds'):
         with np.load(config['reference'], allow_pickle=False) as archive:
             vertices = archive['vertices']
             mask = np.isfinite(vertices).all(1)
             if 'measurement_valid' in archive: mask &= archive['measurement_valid'].astype(bool)
             if 'layer' in archive: mask &= archive['layer'] == 0
-            if mask.any(): reference['bounds_percentile_2_98'] = np.percentile(vertices[mask], [2, 98], axis=0).tolist()
+            data._reference_bounds = np.percentile(vertices[mask], [2, 98], axis=0).tolist() if mask.any() else None
+    if getattr(data, '_reference_bounds', None):
+        reference['bounds_percentile_2_98'] = data._reference_bounds
     source_views = source_view_index(config, data, out)
     payload = dict(source_views=source_views, task_instructions=config.get('task_instructions'), source_video=data.manifest.get('source'), source_frame_count=data.manifest.get('source_frame_count'),
                    source_size_wh=list(data.size), reference=reference,
-                   initial_views=[dict(slot=s, source_frame=data.frames[s]['source_frame'],
-                                       K=data.K(s).tolist(), c2w=data.pose(s).tolist()) for s in slots],
-                   image_order=['overview'] * len(sheets) + ['native slot %s' % s for s in new_slots])
+                   initial_views=previews,
+                   image_order=['locator']*len(sheets)+[f"preview slot {v['slot']}" for v in previews])
     if previous:
         payload['previously_supplied_slots'] = previous
-    return payload, [*sheets, *[data.frames[s]['path'] for s in new_slots]]
+    return payload, [*sheets, *[v['path'] for v in previews]]
 
 
 def selection_findings(state, selected):
@@ -390,10 +452,12 @@ def finish(request, state, data):
         if not expected or any(p not in delivered['images'] for p in expected):
             raise ValueError('Render image evidence was not attached to the completed decision')
         slots.extend(receipt['request']['slots'])
-    quality=selection_findings(state,selected)
-    return dict(record, candidate=selected, status='partial_G' if quality else 'completed_G', accepted=False,
+    quality = selection_findings(state, selected)
+    queue = state['coverage_queues'][selected]
+    complete = not coverage_queue.current(queue) and not queue['needs_decision']
+    return dict(record, candidate=selected, status='completed_G' if complete else 'partial_G', accepted=False,
                 quality_status='partial' if quality else 'reviewed', unresolved_quality_findings=quality,
-                review_complete=True, review_slots=sorted(set(slots)), render_receipts=paths,
+                review_complete=complete, review_slots=sorted(set(slots)), render_receipts=paths,
                 limitations=request.get('limitations', []),
                 object_review_modes={i:('inherited_' if r.get('inherited_from') else '')+r.get('review_mode', 'unreviewed')
                     for i,r in state.get('object_audit',{}).get(selected,{}).get('objects',{}).items()},
@@ -491,6 +555,11 @@ def prepare_geometry(config, data, state, out, root, modeling_thread):
 
     with ExitStack() as cleanup:
         cleanup.push(_cleanup(write, out / 'agent_state.json', state, compact=True))
+        # Build the same grid used by room review while inventory and shell fitting run.
+        cloud = None
+        if need_shell and state['next_turn'] == 0 and (config.get('reference') or config.get('pi3x')):
+            survey = Survey.open(config, scratch=Path(config['_diagnostic_frames'])/'review/survey')
+            cloud = cleanup.enter_context(ThreadPoolExecutor(max_workers=1)).submit(survey.section_points)
         preparation = None if separate else modeling_thread
         if separate and (need_inventory or not independent):
             preparation = CheckedThread(out / 'preparation/decisions', model=prep_model,
@@ -529,6 +598,8 @@ def prepare_geometry(config, data, state, out, root, modeling_thread):
             source_views=state.get('source_inventory', {}).get('source_views', {}),
             inventory=source_inventory.summarize(state, out), shell=shell,
             instruction='Preparation observations and fitted shell are reference evidence, not authored geometry or visual acceptance. Query complete inventory and shell files as useful; correct hypotheses and revisit native images freely. Build in the supplied original camera/world convention.')
+        if cloud is not None:
+            handoff['sections'] = render_sections(cloud.result(), out/'sections', read(shell['path']) if shell else None)
         write(out / 'preparation/handoff.json', handoff)
         state['preparation_handoff'] = str(out / 'preparation/handoff.json')
         return shell
@@ -547,7 +618,12 @@ def initial_modeling_evidence(config, data, state, out, reviewer):
         payload = dict(payload, image_order=[], source_images='Previously supplied for source inventory in this conversation; request views again as useful.')
         images = []
     if state.get('preparation_handoff'):
-        payload = dict(payload, preparation_handoff=read(state['preparation_handoff']))
+        payload = dict(payload, preparation_handoff=state['preparation_handoff'])
+        if not state['candidates'] and (sections := read(state['preparation_handoff']).get('sections')):
+            payload['sections'] = dict(directory=str(out/'sections'),
+                guide='Read wall-to-front depths before create_scene. Pi3X plan and four elevations, 10 cm grid, 50 cm labels. Custom Survey slices in operations.md.')
+            payload['image_order'].extend(Path(p).name for p in sections)
+            images.extend(sections)
     return payload, images
 
 
@@ -568,6 +644,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
     if config['geometry_agent_mode'] not in ('separate', 'shared'):
         raise ValueError('geometry_agent_mode must be separate or shared')
     config.setdefault('coverage_mode', DEFAULT_COVERAGE_MODE)
+    config.setdefault('parallel_workers', DEFAULT_PARALLEL_WORKERS)
     config.setdefault('max_refinement_rounds', DEFAULT_REFINEMENT_ROUNDS)
     if config['coverage_mode'] not in ('agent', 'parallel'):
         raise ValueError('coverage_mode must be agent or parallel')
@@ -586,9 +663,10 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
         if set(runtime_overrides) - {'runtime', 'gpu_lock', 'blender_timeout'}:
             raise ValueError('Geometry resume may override runtime admission only')
         config = dict(config, **runtime_overrides)
-    settings = geometry_feedback(config)
-    image_limit = settings['auto_image_limit']
-    rules = RULES.replace('DIAGNOSTIC_VIEW_COUNT', str(settings['diagnostic_views_per_object']))
+    image_limit = geometry_feedback(config)['auto_image_limit']
+    reference = out/'operations.md'
+    reference.write_text(RULES+'\n'+REFERENCE.replace('{parallel_workers}', str(config['parallel_workers'])))
+    rules = RULES+'\nDetailed operation signatures and build API in '+str(reference)
     config = dict(config, _diagnostic_frames=config.get('_diagnostic_frames') or str(out / 'diagnostic_frames'))
     state_path = out / 'agent_state.json'
     execute = executor or agent_tools.run
@@ -603,6 +681,10 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
         workers = resources.enter_context(diagnostic_worker.episode_scope(out / 'diagnostic_workers'))
         state = read(state_path) if state_path.exists() else dict(control_policy=session.POLICY,decision_prefix='action_'+uuid.uuid4().hex[:12],candidates=[], delivered_receipts={},
             receipts=[], next_turn=0, findings=[], pending_receipt=None, observation=None, repairs=0)
+        parallel = config['coverage_mode'] == 'parallel' and not state.get('coverage_assignment')
+        if parallel:
+            # Refresh, merge recovery and episode reopening share the coordinator's limit.
+            state['parallel_workers'] = config['parallel_workers']
         if state.get('coverage_assignment'):
             config = dict(config, _workbench_parallel_worker=True)
         if state.get('control_policy') != session.POLICY:
@@ -660,18 +742,23 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                 if returns and not (out / returns[-1]['directory'] / 'result.json').exists():
                     raise ValueError('Resume the pending material feedback before starting another')
                 record = dict(feedback=key, file=file_record(key), directory='material_returns/%03d' % len(returns))
+                packet = dict(packet, images=[evidence.display(p, out/record['directory']/f'preview_{i}.jpg')
+                                              for i,p in enumerate(packet['images'])])
+                record['displays'] = packet['images']
                 returns.append(record)
                 # Older controllers stopped before advancing the terminal decision index.
                 calls = read(out / controller_dir / 'thread.json').get('calls', []) if (out / controller_dir / 'thread.json').exists() else []
                 used = [int(c['name'][7:]) for c in calls if c['name'].startswith('action_') and c['name'][7:].isdigit()]
                 state['next_turn'] = max(state['next_turn'], max(used, default=-1) + 1)
                 state['active_candidate']=packet['candidate']
-                state['observation'] = dict(material_feedback=packet,
+                state['observation'] = dict(material_feedback=key,
+                    issue_count=len(packet['geometry_issues']), issues=packet['geometry_issues'][:3],
                     instruction='Resume your original candidate in this same context. Inspect material evidence, repair supported geometry issues, then render/review. Existing selected materials will be rebound afterwards. Keep cumulative refinement count and capture conditions fixed.')
                 state['pending_receipt'] = None
                 write(state_path, state, compact=True)
             elif record['file'] != file_record(key):
                 raise ValueError('Material feedback changed during continuation')
+            packet = dict(packet, images=record['displays'])
             material_return = record
             feedback_dir = out / record['directory']
             if (feedback_dir / 'result.json').exists():
@@ -717,7 +804,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
 
         main = reviewer = open_conversation('decisions', thread)
         directory = 'decisions'
-        parallel = config['coverage_mode'] == 'parallel' and not state.get('coverage_assignment')
+        last_proposal = None
         schema = operation_schema(parallel)
         result = None
         failure = None
@@ -774,6 +861,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     shell = prepare_geometry(config, data, state, out, root, reviewer)
                 if shell:
                     config = dict(config, _agent_shell=shell)
+                    write(out/'decisions/reconstruction_context.json', dict(config, decision_deadline_unix=deadline))
                 if state['candidates'] and not state.get('pending_save'):
                     selected=state.get('active_candidate') or state['candidates'][-1]
                     selected_record=agent_tools.candidate(selected,data)
@@ -967,36 +1055,31 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     result=partial('Started repair episode cap reached; no paid G finalization')
                     result['resource_stop']='refinement_episode_cap'
                     break
-                receipt_images = []
+                page_note = ""
                 if number == 0:
                     payload, attached = initial_modeling_evidence(config, data, state, out, reviewer)
-                    label = 'ASSIGNED COVERAGE STARTUP' if state.get('coverage_assignment') else 'INITIAL SOURCE'
+                    label = 'ASSIGNED COVERAGE STARTUP AND PRIORITIES' if state.get('coverage_assignment') else 'INITIAL SOURCE'
                     prompt = rules + '\n' + label + ': ' + json.dumps(payload, separators=(',', ':'))
                 else:
                     attached = []
-                    from .tool_response import child_render_preview, observation as summarize_response
+                    from .tool_response import observation as summarize_response
                     observation = summarize_response(state['observation'], coverage_child=bool(state.get('coverage_assignment')))
-                    if state['pending_receipt']:
-                        receipt = agent_tools.verify_receipt(state['pending_receipt'])
-                        receipt_images = attached = agent_tools.images(receipt)
-                        if state.get('coverage_assignment') and receipt['operation'] == 'render_views' and not material_remaining:
-                            attached, preview = child_render_preview(receipt, state['pending_receipt'])
-                            observation = dict(observation, render_preview=preview)
+                    if observation and len(json.dumps(observation, separators=(',',':')).encode()) > 4096 and not observation.get('receipt'):
+                        observation = dict(status=observation.get('status'), details=str(state_path),
+                                           pointer='/observation', instruction='Read the saved observation for this turn.')
+                    attached, page_note = _page(state, state['pending_receipt'], image_limit, deferred=bool(material_remaining))
                     if observation and observation.get('status') in ('operation_failed', 'decision_failed'):
                         observation = {k:v for k,v in observation.items() if k != 'traceback'}
                         for field in ('error', 'reason'):
                             if field in observation:
                                 observation[field] = observation[field][:180]
-                    if material_remaining and observation and isinstance(observation.get('result'), dict):
-                        # This turn displays the material page instead of the normal geometry attachments.
-                        from .tool_response import without_image_indices
-                        observation = dict(observation, result=without_image_indices(observation['result']))
                     prompt = 'Use native tools as needed, then choose the next pipeline operation or finish.\n' + json.dumps(observation, separators=(',', ':'))
-                if number != 0 and state.get('operation_rules_version') != OPERATION_RULES_VERSION:
+                prompt += page_note
+                if number != 0 and (context_resync_required or state.get('operation_rules_version') != OPERATION_RULES_VERSION):
                     prompt += '\nCURRENT ATOMIC TOOL CONTRACT (replaces earlier tool signatures):\n' + rules
                 if material_remaining:
-                    attached = material_remaining[:image_limit]
-                    prompt += '\nMATERIAL RETURN EVIDENCE: ' + json.dumps(packet)
+                    attached = next(evidence.pages(material_remaining, limit=image_limit))
+                    prompt += '\nMATERIAL RETURN EVIDENCE: ' + json.dumps(dict(path=str(material_feedback), remaining=len(material_remaining)-len(attached)))
                 current=state.get('active_candidate') or (state['candidates'][-1] if state['candidates'] else None)
                 if current:
                     selected_record=agent_tools.candidate(current,data)
@@ -1006,31 +1089,26 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     source_inventory.refresh_views(config, data, state, selected_record, out)
                     if session.initialize(state)['revisions'].get(current, {}).get('integrity') == 'valid':
                         runtime.restore_depth(state, data)
-                        new_queue = current not in state.get('coverage_queues', {})
-                        coverage_queue.refresh(state, current, selected_record)
-                        if new_queue:
+                        previous = state.get('coverage_queues', {}).get(current)
+                        queue = coverage_queue.refresh(state, current, selected_record)
+                        if not previous or (parallel and queue['groups'] != previous['groups']):
                             checkpoint()
                 group_conversation = directory != state.get('controller_conversation', 'decisions')
                 inventory_delta, inventory_snapshot = ('', None) if group_conversation or state.get('coverage_assignment') else source_inventory.notification(
                     state, out, selected_record if current else None)
                 prompt += inventory_delta
                 prompt += agent_policy.prompt(config, state, material_return=material_feedback is not None)
-                if state.get('workflow_prompt_policy') != workflow.prompt_policy(config):
+                if context_resync_required or state.get('workflow_prompt_policy') != workflow.prompt_policy(config):
                     prompt += '\n' + workflow.prompt(config)
                 allowed = [op for op in OPERATIONS if not capped or op not in session.MUTATIONS and op != 'begin_refinement']
                 shell_options = agent_policy.shell_options(config)
                 if shell_options is not None and not shell_options['enabled']:
                     allowed.remove('fit_shell')
-                if (config['coverage_mode'] != 'parallel' or state.get('coverage_assignment') or not current or
-                        session.initialize(state)['active_episode'] is None):
+                if not parallel or not current or session.initialize(state)['active_episode'] is None:
                     allowed.remove('dispatch_coverage')
                 if assignment := state.get('coverage_assignment'):
-                    prompt += ('\nCoverage worker: edit only nonstructural assigned roots. '
-                               f'{coverage_conversation.WORKER_FINISH} '
-                               'Use select_candidate only to switch revisions or roll back. '
-                               'Put inventory corrections in the returned disposition reason for host reconciliation. '
-                               'Local update_inventory changes stay in this worker. '
-                               'Assigned IDs: ' + json.dumps(assignment))
+                    if number == 0 or context_resync_required:
+                        prompt += '\n'+coverage_conversation.WORKER_FINISH
                 prompt += '\nAllowed operations now: ' + ', '.join(allowed)
                 updates = agent_inbox.messages(out)
                 unseen = agent_inbox.pending(out, updates)
@@ -1043,27 +1121,34 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                 findings = workflow.quality_findings(state, current)
                 summary = workflow.summary(config, data, state, findings)
                 sources = []
+                proposal = None
                 if assignment:
                     summary, findings = coverage_conversation.child_context(
                         state, out, selected_record, summary, findings)
-                    preview_size, _ = diagnostic_scale(data.size)
                     if number == 0:
                         sources = [] if material_remaining else attached
-                        if preview_size != tuple(data.size):
-                            prompt += (f'\nCoverage RGB attachments are {preview_size} previews. '
-                                       f'Use source_views for {data.size} originals, detail crops and native camera intrinsics.')
+                        prompt += f'\nCoverage RGB previews. Use source_views for {data.size} originals and native intrinsics.'
                     else:
                         _, slots = coverage_conversation.assignment_source_slots(config, state, data, selected_record)
                         sources = coverage_conversation.assignment_photos(data, config, slots)
                 elif parallel:
                     findings = workflow.finding_summary(findings)
                     summary['full_state'] = str(state_path)
+                    if 'dispatch_coverage' in allowed and summary['coverage']:
+                        q = state['coverage_queues'][current]
+                        tail = q['groups'][q['cursor']:]
+                        if any(tail):
+                            proposal = (directory, current, q['cursor'], tail, q['regions'])
+                            if proposal != last_proposal or context_resync_required:
+                                prompt += coverage_queue.preview(q)
                 elif group_conversation and current:
                     q = state['coverage_queues'][current]
                     summary, findings, sources = coverage_conversation.context(
                         state, data, config, out, q, selected_record, summary, findings)
                 if sources:
-                    resolution = 'diagnostic' if assignment and preview_size != tuple(data.size) else 'native'
+                    resolution = 'preview'
+                    if not assignment:
+                        sources = [evidence.display(p, out/'previews'/Path(p).with_suffix('.jpg').name) for p in sources]
                     delivery = state.get('coverage_source_delivery', {}).get(directory, {})
                     delivered = (delivery.get('images', []) if delivery.get('conversation') == conversation
                                  and delivery.get('resolution') == resolution else [])
@@ -1075,10 +1160,10 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                             if resolved not in seen_sources:
                                 seen_sources.add(resolved)
                                 source_images.append(path)
-                        source_images = source_images[:max(0, image_limit - len(attached))]
-                        if source_images:
-                            attached = attached + source_images
-                            prompt += '\nCoverage source attachments (in order): ' + json.dumps(source_images)
+                        attached = attached + source_images
+                attached = next(evidence.pages(attached, limit=image_limit), [])
+                if attached:
+                    prompt += '\nImages '+json.dumps({i:Path(p).name for i,p in enumerate(attached, 1)})
                 context_text, context_checkpoint = ('', None) if cached else refinement_context.prepare(
                     state, out, decision_name, summary, findings, conversation=conversation,
                     reset=context_resync_required, python=config.get('runtime',{}).get('python'))
@@ -1115,9 +1200,12 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     continue
                 # A successful answer proves delivery, including a stale action that
                 # will be discarded for a newer user instruction. Failed asks do not.
+                last_proposal = proposal
                 delivered_conversation = getattr(reviewer, 'thread_id', conversation)
                 if not isinstance(delivered_conversation, str):
                     delivered_conversation = conversation
+                if number and not material_remaining:
+                    _credit(state, attached, number, delivered_conversation)
                 shown_paths = {str(Path(p).resolve()) for p in attached}
                 if material_remaining:
                     shown = [p for p in material_remaining if str(Path(p).resolve()) in shown_paths]
@@ -1152,11 +1240,6 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     continue
                 state['operation_rules_version'] = OPERATION_RULES_VERSION
                 state['workflow_prompt_policy'] = workflow.prompt_policy(config)
-                # A completed answer proves this decision received the attached receipt/images.
-                if state['pending_receipt']:
-                    shown = runtime.delivered_images(receipt_images, attached)
-                    state['delivered_receipts'][state['pending_receipt']] = dict(turn=number, images=shown, conversation=delivered_conversation)
-                    runtime.delivered(state, state['pending_receipt'], shown)
                 state['findings'] = action['findings']
                 operation, request = action['operation'], action['arguments']
                 folder = out / 'operations' / ('%03d_%s' % (number, operation))
@@ -1316,7 +1399,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                         session.select(state, candidate, 'Final selected render review')
                         result = reviewed
                         if incomplete:
-                            result.update(status='partial_G', quality_status='partial', review_complete=False,
+                            result.update(status='partial_G', review_complete=False,
                                           stop_reason=incomplete)
                         state['next_turn'] += 1
                         break
@@ -1342,6 +1425,15 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                                if operation in workflow.OPERATIONS else
                                execute(operation, execution_config, data, tool_request, folder, root))
                     path = str(folder / 'receipt.json')
+                    if operation == 'read_context':
+                        # The context adapter exposes native cards for direct callers.
+                        cards = agent_tools.images(receipt)
+                        displays = [dict(original=p, path=evidence.display(p, folder/f'card_{i}.jpg'))
+                                    for i,p in enumerate(cards)]
+                        receipt['result']['displays'] = displays
+                        for card in displays:
+                            receipt['artifacts'][card['path']] = file_record(card['path'])
+                        write(path, receipt)
                     runtime.register_receipt(state, path, receipt, data)
                     saved = receipt['result'].get('candidate') if operation in session.MUTATIONS else None
                     if saved and saved not in state['candidates']:
@@ -1369,6 +1461,12 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                         runtime.after_edit(dict(config, _coverage_post_edit=bool(state.get('coverage_assignment'))),
                                            data, state, request['candidate'], saved, request,
                                            folder/'automatic_feedback', root)
+                    # Transfer the new receipt before its first page. Keep a multi-render review together.
+                    if (operation in ('render_views', 'diagnose', 'inspect_coarse', 'compare_depth')
+                            and not group_conversation and material_feedback is None
+                            and not any(d.get('render_candidate') == request['candidate']
+                                        for d in state['delivered_receipts'].values())):
+                        coverage_conversation.rotate(state, reviewer, number, 'review', config)
                     if operation == 'retry_candidate_verification' and receipt['result'].get('dispatch'):
                         coverage_conversation.rotate(state, reviewer, number, 'merge', config)
                 except (BudgetStop, DecisionError, PendingDecision):

@@ -68,40 +68,9 @@ def load_recipe(root, scene_id, recipe_id):
     return validate_recipe(recipe, scene_id, recipe_id)
 
 
-# Production model of each appearance profile; the closed-loop agent is the default.
-APPEARANCE_MODELS = {'default_appearance_agent': 'gpt-6.1-sol', 'default_appearance_fixed': 'gpt-6.1-sol',
-                     'default_appearance_v3': 'gpt-6-astra', 'default_appearance_v2': 'gpt-6-astra'}
-
-
-def appearance_config(value, *, enabled=False):
-    """New-run appearance policy; never applied when loading a frozen run."""
-    keys(value, ['enabled', 'model', 'reasoning_effort', 'source_image',
-                 'source_frame_evidence', 'profile', 'appearance_metrics'], 'appearance_refinement')
-    profile = value.get('profile', 'default_appearance_agent')
-    if profile not in APPEARANCE_MODELS:
-        raise ValueError('Unsupported appearance_refinement.profile')
-    result = dict(enabled=enabled, model=APPEARANCE_MODELS[profile], reasoning_effort='high',
-                  profile=profile) | value
-    if type(result['enabled']) is not bool:
-        raise ValueError('appearance_refinement.enabled must be a boolean')
-    if result['model'] != APPEARANCE_MODELS[profile] or result['reasoning_effort'] != 'high':
-        raise ValueError(f'The appearance production profile {profile} requires '
-                         f'{APPEARANCE_MODELS[profile]} with high reasoning')
-    metrics=result.get('appearance_metrics')
-    if metrics is not None:
-        if not isinstance(metrics, dict) or not all(isinstance(v, str) and v for v in metrics.values()):
-            raise ValueError('appearance_metrics must contain nonempty paths')
-        keys(metrics, ['python', 'HF_HOME', 'TORCH_HOME'], 'appearance_metrics')
-    for field in ('model', 'source_image', 'source_frame_evidence'):
-        if field in result and (not isinstance(result[field], str) or not result[field].strip()):
-            raise ValueError(f'appearance_refinement.{field} must be a nonempty string')
-    return result
-
-
 def validate_recipe(recipe, scene_id=None, recipe_id=None):
     keys(recipe, ['schema_version', 'scene', 'id', 'description', 'source', 'timing',
-                  'render', 'assembly', 'validation', 'runtime', 'layout_inspection',
-                  'appearance_refinement'], 'recipe')
+                  'render', 'assembly', 'validation', 'runtime', 'layout_inspection'], 'recipe')
     if recipe.get('schema_version') != 1:
         raise ValueError('Unsupported recipe schema')
     identifier(recipe['scene']); identifier(recipe['id'])
@@ -132,11 +101,6 @@ def validate_recipe(recipe, scene_id=None, recipe_id=None):
             raise ValueError('Still frames must lie within the configured timeline')
         render['stills'] = sorted(set(selected))
     recipe['render'] = render
-    layout_inspection = recipe.get('layout_inspection') or {}
-    recipe['appearance_refinement'] = appearance_config(recipe.get('appearance_refinement', {}),
-        enabled=bool(layout_inspection) and render['mode'] != 'clay' and not layout_inspection.get('source_video'))
-    if render['mode'] == 'clay':
-        recipe['appearance_refinement']['enabled'] = False
     if 'layout_inspection' in recipe:
         layout = dict(recipe['layout_inspection'])
         keys(layout, ['source_scene', 'reference', 'cameras', 'inputs', 'config', 'source_image',
@@ -179,8 +143,7 @@ def load_runtime(root, name):
     source = local if local.is_file() else folder / f'{name}.json'
     config = read(source)
     if not isinstance(config, dict) or config.get('schema_version') != 2:
-        raise ValueError(f'{source} has an unsupported runtime schema; regenerate it with: '
-                         f'python tools/configure_runtime.py --out {source} ...')
+        raise ValueError(f'{source} requires runtime schema version 2')
     keys(config, ['schema_version', 'python', 'blender', 'env_script', 'threads', 'gpu', 'gpus', 'appearance_metrics'], 'runtime')
     config.setdefault('threads', None); config.setdefault('gpu', 0)
     if config['threads'] is not None and (type(config['threads']) is not int or config['threads'] < 1):
@@ -197,10 +160,13 @@ def load_runtime(root, name):
         if not Path(config[field]).exists():
             raise ValueError(f'Missing runtime {field}: {config[field]}')
     if config.get('appearance_metrics') is not None:
-        metrics=appearance_config({'appearance_metrics':config['appearance_metrics']})['appearance_metrics']
-        for field,value in metrics.items():metrics[field]=str((interpreter if field=='python' else path)(root,value))
+        metrics = config['appearance_metrics']
+        if not isinstance(metrics, dict) or not all(isinstance(v, str) and v for v in metrics.values()):
+            raise ValueError('appearance_metrics must contain nonempty paths')
+        keys(metrics, ['python', 'HF_HOME', 'TORCH_HOME'], 'appearance_metrics')
+        for field, value in metrics.items():
+            metrics[field] = str((interpreter if field == 'python' else path)(root, value))
         metrics.setdefault('python', config['python'])
         if not Path(metrics['python']).exists():
             raise ValueError('Missing appearance metric runtime python')
-        config['appearance_metrics']=metrics
     return config

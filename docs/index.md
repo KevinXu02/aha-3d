@@ -13,16 +13,14 @@ flowchart LR
 !!! tip "Fastest way to start: let your coding agent set up and run it"
     Open this repo in **Codex**, **Claude Code**, or **Antigravity** and ask it to follow `.agents/skills/aha3d-reconstruct/SKILL.md`. It will check dependencies, generate `configs/runtime.local.json` and `run.json`, validate everything, and launch the run. See [Agent-Guided Setup](AGENT_GUIDE.md).
 
-## Key Defaults & Recommended Settings
+## Key Defaults
 
-- **GPT-Astra 6.3 preset**: Start from `configs/run.gpt-6.3-astra.example.json` to run all stages with `gpt-6.3-astra`, using `gpt-6.3-astra` for geometry and `agent_direct` (`joint_fit: "selective"`) for appearance/materials, with per-stage reasoning efforts preconfigured.
-- **Recommended first try (`main` mode)**: Pass `--object-coverage main` (`geometry.object_coverage: "main"`) so geometry reconstructs room structure and major furniture first before scaling up to small props (`"all"`).
-- **Paper / experiment settings**: Two geometry refinement rounds (`geometry.max_refinement_rounds: 2` / `--rounds 2`), full stages (`aha3d prep`, `geometry.shell_stage.enabled: true`, `--stage all`, `geometry.object_coverage: "all"`, `geometry.coverage_mode: "parallel"`), and `appearance.mode: "full"` (`--appearance-mode full`).
-- **Default models**: `geometry.model: "gpt-6.2-astra"`, `geometry.shell_stage.model: "gpt-6.2-sol"` (initial inventory + optional room shell), `appearance.model: "gpt-6.2-sol"` (`reasoning_effort: "high"`). Override with `--model <id>` or in `run.json` if your Codex account uses different model IDs.
-- **Geometry mode (`geometry.coverage_mode`)**: `parallel` (default; starter config runs `1` round to save cost) or `agent` (single lower-cost controller).
-- **Object coverage (`geometry.object_coverage`)**: `all` (**default**, all visible objects including small items) or `main` (**recommended for your first try**, major/obvious furniture and structure only).
+- The preset in `configs/run.gpt-6.3-astra.example.json` uses Astra 6.3 throughout and enables selective fitting. The standard preset keeps the authored scene after review.
+- Geometry uses `gpt-6.2-astra` by default. The inventory and optional shell use `gpt-6.2-sol`. Appearance uses `gpt-6.3-astra` with high reasoning effort.
+- **Geometry mode (`geometry.coverage_mode`)**: `parallel` (default, one refinement round) or `agent` (single controller).
+- **Object coverage (`geometry.object_coverage`)**: `all` (**default**, all visible objects including small items) or `main` (major/obvious furniture and structure only).
 - **Room Shell stage (`shell_stage.enabled`)**: **optional** (`true` by default — fits and locks the architectural wall/floor/ceiling envelope from Pi3X reference geometry; set `false` to skip).
-- **SAM3 (`runtime.sam3`)**: required by default when shell fitting or appearance is enabled (object measurement & masks, shell patches, and exterior window glazing).
+- Configure `runtime.sam3` for shell patches and geometry measurements. Minimum Mode can use it for object and window masks. Appearance alone needs no SAM3 setup.
 
 !!! warning "Experimental Parallel Mode (`coverage_mode: "parallel"`)"
     Parallel coverage dispatch is **experimental** and consumes **significantly more tokens/API cost** than single-agent mode. For parallel runs, **`gpt-6.2-sol` is strongly recommended**.
@@ -31,7 +29,7 @@ flowchart LR
 
 ```bash
 # 1. Install AHA-3D pipeline dependencies
-pip install -e ".[pipeline,metrics]"
+pip install -e ".[pipeline]"
 
 # 2. Initialize your machine-local runtime profile & starter run config
 aha3d init --scaffold-run runs/my_room/run.json
@@ -42,15 +40,13 @@ aha3d prep --video data/my_room.mp4 --out data/my_room/pi3x
 # 4. Validate paths, executables, and JSON schema
 aha3d check-config --config runs/my_room/run.json
 
-# 5. Preview compiled settings, then run your first try in `main` mode
+# 5. Preview compiled settings, then run geometry + appearance reconstruction
 aha3d run --config runs/my_room/run.json --dry-run
-aha3d run --config runs/my_room/run.json --stage all --object-coverage main
-
-# (Optional) Full experiment setting: 2 refinement rounds, `all` objects, full stages & `full` appearance
-aha3d run --config runs/my_room/run.json --out runs/my_room_full --stage all --object-coverage all --rounds 2 --appearance-mode full
+aha3d run --config runs/my_room/run.json --stage all
 
 # 6. Export an interactive standalone HTML viewer
-aha3d export-browser --scene runs/my_room/appearance/closed_loop/stages/material_lighting/scene.blend --out runs/my_room/browser_demo
+scene=$(python -c 'import json; print(json.load(open("runs/my_room/appearance/materials_result.json"))["scene"])')
+aha3d export-browser --scene "$scene" --out runs/my_room/browser_demo
 ```
 
 ## Documentation Map

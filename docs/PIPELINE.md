@@ -13,9 +13,9 @@ Video / Photos
   │              -> room shell -> initial layout -> geometry refinement (G1..GN)
   │              -> geometry/geometry_result.json + scene.blend
   ▼
-[3. Appearance]  src/aha3d/video_input/compact_materials.py + src/aha3d/appearance/
-  │              -> window screens -> lighting fit -> inline materials and source-photo textures
-  │              -> appearance/materials_result.json with the selected scene.blend path
+[3. Appearance]  src/aha3d/video_input/direct_appearance.py
+  │              -> author materials and lights -> check packed scene -> optional selective fit
+  │              -> appearance/materials_result.json with the selected Blender path
   ▼
 [4. Browser]     tools/roomkit_browser/demo.py (aha3d export-browser)
                  -> albedo/lighting atlases + WebGL scene -> standalone demo.html
@@ -39,10 +39,15 @@ Geometry reconstruction builds an editable, semantically grouped Blender room al
    - **Optional Room Shell (`geometry.shell_stage.enabled`, default `true`)**: enabled by default (with Pi3X `reference_samples.npz`) to fit and lock structural room surfaces (walls, floors, ceilings, columns, openings) against multi-view depth and camera clearance checks before furniture authoring. Set `enabled: false` to skip the separate shell stage and author the room directly.
 2. **Geometry Refinement: Parallel and Single-Agent Modes** (`agent_geometry.py`, `coverage_dispatch.py`, `coverage_queue.py`, `coverage_merge_blender.py`):
    - **Single-agent (`coverage_mode: "agent"`)**: a single geometry controller (`gpt-6.2-astra` by default) refines the scene across `max_refinement_rounds` episodes.
-   - **Default (`coverage_mode: "parallel"`, one refinement round)**: partitions remaining roots into balanced groups of `<=30` roots refined concurrently by scoped worker conversations and deterministically merged by root (`coverage_merge_blender.py`), with selective `G2+` reopening of severe/deferred contacts. Because parallel mode spawns multiple worker conversations per round, it is **significantly more expensive** in API tokens — **`gpt-6.2-sol` is strongly recommended** when using `parallel`.
+   - **Default (`coverage_mode: "parallel"`, one refinement round)**: zone workers refine the same verified parent concurrently, up to `geometry.parallel_workers` (default 6). The controller merges edits by root (`coverage_merge_blender.py`) and selectively reopens severe or deferred contacts in later rounds. Because parallel mode spawns multiple worker conversations per round, it is **significantly more expensive** in API tokens — **`gpt-6.2-sol` is strongly recommended** when using `parallel`.
    - Each revision is verified for structural ownership, placement/contact stability (`placement_check.py`), and source alignment before selection.
+   - Static `inspect_xray`, room `compare_depth` without slots, and targeted `diagnose` share [Review](minimum_tools/inspection_and_verification.md). Triggered geometry defaults to visible contours, paired sections and signed depth (**+ farther / − nearer**). Use exact object IDs or a world-space `bbox` for local context. Workers can run `inspect_bounds`, `inspect_objects`, `measure_depth`, `suggest_fit`, `check_contacts` and `compare_candidate`. Fit suggestions are read-only.
+   - Request `rgb` for matched appearance and omission checks. Explicit depth slots retain formal exclusions and routing. Request `visual:true` for panels. Finish needs every source/neutral Workbench pair from each cited receipt for the selected candidate. Ask for up to 12 slots per receipt.
+   - Each automatic evidence page fits up to 12 images, 9 MP and 3.5 MB of encoded files. Use `aha3d.engine.evidence.display` and `pages` for custom crops. Read originals and exact cameras from `source_views.json`.
 3. **Built-in Verification & Query Helpers** (`tools/reconstruction_scripts/`):
-   - Shared helper scripts discovered and executed by geometry agents without rewriting boilerplate:
+   - See the [helper catalog](minimum_tools/INDEX.md). Geometry sessions use their supplied `reconstruction_context.json`. Direct appearance uses `context.json` in the author directory.
+   - Inside `build(ctx)`, use `place_on_support` for world-Z placement, `flush_to_wall` for wall mounts and `pillow_craft` or `cloth_drape` after building supports.
+   - Shared inspection scripts include
      - `preview_compare.py` — renders matched source-vs-render comparisons for target roots and slots.
      - `contact_report.py` — computes support gaps, penetrations, and clearance metrics.
      - `scene_query.py` and `json_query.py` — structured inspection of Blender objects and JSON receipts.
@@ -65,32 +70,16 @@ The skill writes a local `families.json` mapping each capability to a single
 A new share stays available by path for evaluation until selected. Before
 the first curation, discovery uses the latest version of each name.
 
-## Stage 3: Appearance (`src/aha3d/video_input/compact_materials.py`, `src/aha3d/appearance/`)
+## Stage 3: Direct appearance
 
-Appearance reconstruction takes the finalized geometry `.blend` and fits physically plausible materials and illumination while preserving scene geometry and camera calibration:
+The pipeline checks the selected geometry and its input binding before starting `agent_direct`. For an appearance-only run, supply a calibrated `input.source_scene` with its matching observations or reuse saved geometry in the same bound run.
 
-- **Compact Multi-View Material Controller** (`compact_materials.py`, `fixed_appearance.py`): builds bounded per-root appearance context and dispatches lighting and material passes across calibrated keyframes.
-- Inline procedural shaders use measured floor direction and plank spacing when available. Texture keyframes rank visible 3D surface area, weighted by pixel support and view quality.
-- **Photo-Texturing & Rectification** (`src/aha3d/appearance/source_texture.py`, `texture_completion.py`, `tile_frame.py`, `texture_guards.py`):
-  - Projects calibrated camera crops, rectifies oblique planar patches (`box_repeat`), builds seamless tiles with edge-margin erosion, and completes occluded planar regions while preserving observed pixels.
-- **Brightness Fit & De-lighting Gate** (`src/aha3d/workflow/appearance_fit.py`, `src/aha3d/appearance/delight.py`):
-  - Uses gated de-lighting on source swatches and damped RGB albedo gains on eligible materials. The joint stage refits light intensities on the textured scene, reviews gains per root, then fits color temperature per light group.
-- **SAM3 Object Measurement & Masks** (`object_context.py`, `geometry_review.py`, `engine/object_masks.py`, `geometry_support/structure_patches.py`):
-  - Uses SAM3 by default to segment target objects in source views for agent measurement/alignment and to extract structural wall/floor/ceiling patches during optional shell fitting.
-- **Window Screens** (`src/aha3d/video_input/window_screens.py`, `window_glass_sam3.py`):
-  - Before fitting lighting, uses SAM3 glazing masks to install clean exterior window screens showing the photographed outdoor view through window panes.
-- **GPU Execution & Denoising** (`src/aha3d/blender/gpu_execution.py`, `src/aha3d/workbench_runtime.py`):
-  - Runs Cycles on the configured CUDA/OptiX GPU with GPU denoising (`OPENIMAGEDENOISE` / `OPTIX`) while leaving the saved scene's original device metadata untouched.
-- **Run time** (results are unchanged by each of these):
-  - Several keyframe views of one candidate render in one Blender process (`video_input/batch_views_blender.py`); Blender jobs hold the GPU lock only while rendering (`runtime.gpu_job_places`).
-  - While the agent decides, keyframe views that the next step needs are rendered ahead (`video_input/prefetch.py`); the main flow adopts them instead of rendering again.
-  - The controller's concurrent work (that prefetch, texture lanes, keyframe views, scorer processes) runs on one asyncio job loop (`src/aha3d/jobs.py`); blocking Blender and scorer steps run in its daemon worker threads.
-  - Texture proposals are written as files in each decision's work directory and checked by a self-check command before submission (`video_input/appearance_decisions.py`, `proposal_check.py`); a correction re-applies only the roots it names.
-  - Texture keyframe groups apply in two Blender processes each and pack the candidate scene once (`video_input/texture_apply_blender.py`); per-view inventories store their scene-wide parts once (`appearance/inventory_store.py`).
-  - Crop scoring prepares crops in worker threads and makes the model calls in region order.
-  - With several GPUs in `runtime.gpus`, concurrent Blender jobs render on different devices and a large compare is scored by one scorer process per GPU.
-  - The keyframe groups of a texture apply gate de-lighting against the stage input, so groups that change different surface roots apply at the same time in lanes and are merged per root (`video_input/appearance.py` `group_lanes`, `merge_groups`); a gated group waits only for the stage input's render of its own keyframe, started while its lane's previous group runs. Groups run one by one when the lanes would save nothing or the preflight cannot tell which roots an operation changes.
-  - A compare renders the lighting views whole; at its other keyframes a candidate no step has rendered whole gets only what the view's plan needs (`video_input/appearance.py` `region_plan`, `small_frame`, `render_regions`; `video_input/regions_blender.py`): big roots in one 1080p frame of the view, scored in their own packet against the photo resized to it (the same frame for every option), the other planned roots in regions of the full raster. Their scores are on that frame's scale and region pixels differ from whole-frame ones at render-noise level.
+1. **Author the scene.** `video_input/direct_appearance.py` starts one Codex session with the native photos and calibrated cameras. The author edits materials, UVs, lighting and color management, handles windows, and reviews paired renders. The packed file is saved to `appearance/author/authored.blend`. The host records the author receipt and usage in `appearance/author.json`.
+2. **Verify the saved file.** `video_input/direct_joint_blender.py` reopens both scenes and compares non-light objects, evaluated geometry, camera keys, resolution and timing. It checks for unpacked images and linked libraries.
+3. **Optionally fit and select.** The default keeps the authored file. With `joint_fit: "selective"`, the host fits lighting and material changes, reserving every third sampled view for validation. It keeps a change only if mean absolute RGB error falls on those views. With fewer than three views it keeps the authored scene.
+4. **Read the result.** `appearance/review_result.json` records the checks and selection. The `scene` field in `appearance/materials_result.json` points to the file used for browser export. Reopening a completed run verifies the saved file metadata.
+
+See [appearance settings](CONFIG.md#appearance) and [Minimum Mode tools](minimum_tools/appearance_and_scoring.md) for de-lighting, window screens, selective fitting and optional CLIP and LPIPS scoring.
 
 ## Stage 4: Browser Export (`tools/roomkit_browser/`)
 

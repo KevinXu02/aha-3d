@@ -10,7 +10,8 @@ from . import refinement_session as session
 CHECKS = ('shape', 'placement', 'neighbors', 'source_alignment')
 
 
-MODALITIES = ('xray', 'signed_depth', 'rgb')
+DEFAULT = ('xray', 'signed_depth')
+MODALITIES = (*DEFAULT, 'rgb')
 
 
 def selection(value, *, slot_count=None):

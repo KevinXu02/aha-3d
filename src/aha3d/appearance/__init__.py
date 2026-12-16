@@ -1,1 +1,1 @@
-"""Appearance refinement, source texture projection, delighting, and scoring."""
+"""Source photo sampling, de-lighting, and scoring."""

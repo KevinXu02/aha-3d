@@ -33,7 +33,7 @@ def world_vertices(obj):
 
 def screen_material(name, group, light_color, image=None, visible_color=None):
     """Camera/glossy/transmission rays see the photograph (or a constant colour); other rays get a
-    constant-colour emission that the lighting fit scales as group GROUP."""
+    constant-colour emission for the room."""
     mat = bpy.data.materials.new('Screen | ' + name); mat.use_nodes = True
     nodes, links = mat.node_tree.nodes, mat.node_tree.links
     for node in list(nodes): nodes.remove(node)
@@ -47,10 +47,10 @@ def screen_material(name, group, light_color, image=None, visible_color=None):
         uv = nodes.new('ShaderNodeUVMap'); uv.uv_map = UV
         tex = nodes.new('ShaderNodeTexImage'); tex.image = image; tex.extension = 'EXTEND'
         links.new(uv.outputs['UV'], tex.inputs['Vector']); links.new(tex.outputs['Color'], visible.inputs['Color'])
-    else:  # a linked colour keeps the visible part fixed content (only unlinked emitters are fitted)
+    else:  # keep the visible color separate from room lighting
         rgb = nodes.new('ShaderNodeRGB'); rgb.outputs[0].default_value = (*visible_color, 1.)
         links.new(rgb.outputs[0], visible.inputs['Color'])
-    light = nodes.new('ShaderNodeEmission'); light.label = 'Room light (fitted)'
+    light = nodes.new('ShaderNodeEmission'); light.label = 'Room light'
     light.inputs['Color'].default_value = (*light_color, 1.); light.inputs['Strength'].default_value = 1.
     links.new(seen_all.outputs[0], mix.inputs['Fac']); links.new(light.outputs[0], mix.inputs[1]); links.new(visible.outputs[0], mix.inputs[2])
     links.new(mix.outputs[0], output.inputs['Surface'])
@@ -85,7 +85,7 @@ def export(spec, out):
     manifest = json.loads(Path(spec['frames']).read_text()); frames = manifest['frames']
     parts, windows = {}, defaultdict(list)
     for obj in scene.objects:
-        if obj.type != 'MESH':
+        if obj.type != 'MESH' or not obj.data.polygons:
             continue
         root = stb.top_root(obj); cls = str(bpy.data.objects[root].get('semantic_class', ''))
         role = ws.part_role(cls, obj.name, [s.material.name for s in obj.material_slots if s.material])
@@ -124,13 +124,16 @@ def export(spec, out):
         if original.type == 'MESH':
             glass = np.array([stb.clear_glass(slot.material) for slot in original.material_slots] + [False])
             tri = tri[~glass[np.minimum(mat, len(glass) - 1)]]
+        if not len(tri):
+            continue
         vertices.append(world); faces.append(tri + offset)
         # Instanced copies only occlude: a part's pixels and rectangle belong to its own placement.
         name = '' if inst.is_instance else original.name
         labels.append(np.full(len(tri), objects.setdefault(name, len(objects)), np.int32))
         offset += len(world)
-    np.savez(out / 'scene_data.npz', vertices=np.concatenate(vertices), faces=np.concatenate(faces),
-             labels=np.concatenate(labels))
+    if faces:
+        np.savez(out / 'scene_data.npz', vertices=np.concatenate(vertices), faces=np.concatenate(faces),
+                 labels=np.concatenate(labels))
     data.update(cameras=cameras, clip=[camera.data.clip_start, camera.data.clip_end],
                 objects=list(objects),
                 part_vertices={n: world_vertices(bpy.data.objects[n]).tolist() for n in candidates})

@@ -1,13 +1,14 @@
 """Fit regional lighting, diffuse color and surface response from input views."""
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 import bpy
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from aha3d.appearance.appearance_basis_blender import configure, render_layers
 from aha3d.blender.rendering import configure_render
 from aha3d.io import read, write
 from aha3d.video_input import camera
@@ -16,6 +17,35 @@ from aha3d.video_input import camera
 def open_scene(path):
     bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False)
     return bpy.context.scene
+
+
+def preview_pairs(scene, frames, out, *, percent=24, samples=8):
+    """Render Survey frame records and pair them in order using AHA3D_PYTHON for Pillow."""
+    frames, out = list(frames), Path(out).resolve()
+    r = scene.render
+    image = r.image_settings
+    raster = r.resolution_x, r.resolution_y, r.resolution_percentage
+    settings = image.media_type, image.file_format, image.color_mode, image.color_depth
+    current, filepath, count = scene.frame_current, r.filepath, scene.cycles.samples
+    try:
+        image.media_type = 'IMAGE'
+        r.resolution_percentage = percent
+        scene.cycles.samples = samples
+        renders = camera.render_frames(scene, [f['timeline_frame'] for f in frames], out)
+    finally:
+        r.resolution_x, r.resolution_y, r.resolution_percentage = raster
+        image.media_type, image.file_format, image.color_mode, image.color_depth = settings
+        r.filepath, scene.cycles.samples = filepath, count
+        camera.set_frame(scene, current)
+
+    jobs = [(str(f['path']), path, f['slot'], str(out / f"pair_{f['slot']}.jpg"), 'Preview')
+            for f, path in zip(frames, renders)]
+    pair = ('import json, sys\nfrom aha3d.engine.evidence import pair\n'
+            'print(json.dumps([pair(*args) for args in json.load(sys.stdin)]))')
+    pairs = subprocess.check_output([os.environ['AHA3D_PYTHON'], '-c', pair],
+                                    input=json.dumps(jobs), text=True,
+                                    env=dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[2])))
+    return dict(renders=renders, pairs=json.loads(pairs))
 
 
 def geometry(scene, frames):
@@ -99,6 +129,38 @@ def register_passes(scene):
             member.lightgroup = name
         layers[key] = 'Combined_' + name
     return layers
+
+
+def read_layers(path):
+    import OpenImageIO as oiio
+    image = oiio.ImageInput.open(str(path))
+    if image is None:
+        raise ValueError('Cannot read render layers: ' + str(path))
+    layers, index = {}, 0
+    try:
+        while image.seek_subimage(index, 0):
+            spec = image.spec()
+            name = spec.getattribute('name') or ''
+            layers[name.split('.', 1)[-1]] = np.asarray(image.read_image(format='float'), dtype=np.float32)
+            index += 1
+    finally:
+        image.close()
+    return layers
+
+
+def render_layers(scene, path):
+    scene.render.filepath = str(path)
+    bpy.ops.render.render(write_still=True)
+    return read_layers(path)
+
+
+def configure(scene, spec):
+    settings = scene.render.image_settings
+    settings.media_type = 'MULTI_LAYER_IMAGE'
+    settings.file_format = 'OPEN_EXR_MULTILAYER'
+    settings.color_depth = '32'
+    scene.render.use_compositing = False
+    scene.render.resolution_percentage = int(spec.get('resolution_percentage', 50))
 
 
 def render(scene, frame, path, layers=None):

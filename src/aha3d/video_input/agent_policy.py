@@ -2,6 +2,7 @@
 from pathlib import Path
 
 from aha3d.io import file_record, read, write
+from aha3d.oss_config import DEFAULT_PARALLEL_WORKERS
 
 MUTATIONS = frozenset(('create_scene', 'edit_scene', 'apply_pose_fit', 'adopt_scene'))
 OBJECT_COVERAGE_LEVELS = ('all', 'main')
@@ -127,52 +128,13 @@ def at_cap(config,state):
 
 
 def prompt(config,state, *, material_return=False):
-    from . import refinement_session as session
-    coverage = object_coverage(config)
-    coverage_rule = (
-        'Object coverage is all: reconstruct every visible physical object in the source views, '
-        'including tabletop, shelf, wall and floor small objects, with no visible objects omitted. '
-        'After closing the coverage queue and before ending the episode or calling finish, scan '
-        'matched source and render previews by region, requesting close-up crops as needed. Check '
-        'under desks/furniture, floor corners/clutter, and furniture/piano/desk tops — and add any '
-        'evidenced missed small objects with update_inventory and edit_scene in the current episode. '
-        if coverage == 'all' else
-        'Object coverage is main: focus on room structure, architectural openings, major/obvious '
-        'furniture, large appliances and prominent fixtures; skip incidental tiny clutter and minor '
-        'tabletop/floor accessories. '
-    )
-    if (config.get('coverage_mode') == 'parallel' and config.get('object_coverage') == 'all'
-            and not state.get('coverage_assignment')):
-        coverage_rule += (
-            'After coverage waves merge, review matched source and render views room-wide for omissions and seams '
-            'before cleanup edits. Check distant backgrounds, floor corners, under furniture and furniture tops, '
-            'requesting close-up crops as needed. Register all currently evidenced omissions together in one '
-            'update_inventory call. For new observations, omit model_root_ids when the intended authored root '
-            'has the same ID (default identity mapping). Supply explicit mappings only when IDs differ. '
-            'Batch compatible additions and repairs into one edit_scene with a complete executable script and '
-            'corresponding add_objects. Dispatch independent eligible groups through dispatch_coverage when available. '
-            'After editing, call update_inventory again only if mappings, observations or uncertainties changed. '
-            'Verify the resulting candidate and address any newly evidenced omissions or regressions before ending refinement. '
-        )
-    rounds = ('Use remaining episodes for material feedback if needed. ' if material_return else
-              '' if state.get('coverage_assignment') or not config.get('max_refinement_rounds') else
-              'Complete all configured rounds. After end_refinement, begin the next round on the retained candidate. '
-              'Review the reopened coverage groups before closing the next episode. ')
-    return ('\nReconstruct the observed room as closely as supported across source views. '
-            'When rendering your own inspection images, limit the shorter side to 720 pixels. '
-            + coverage_rule + rounds
-            +('Use one persistent author with scripts and evidence tools; spawn no subagents yourself. Host-run dispatch_coverage '
-              'workers handle batches, including seams and reopened roots. Direct group closure with update_coverage '
-              'with dispositions and close:true is allowed when one open group or at most 15 unprocessed roots remain. '
-              'After at least one group advances (or the queue is exhausted) and review is complete, '
-              'a non-final episode may end with remaining coverage in the reason. '
-              'Close or dispatch all remaining target groups before ending the final episode, or use stop_partial. ' if config.get('coverage_mode') == 'parallel' else
-              'Use one persistent author with scripts and evidence tools; no subagents. Close coverage groups yourself with update_coverage. ')+
-            'Recheck furniture silhouettes and dimensions against source/X-ray and signed depth even with good contact. '
-            'Inspect RGB or depth regressions before marking a repair fixed. '
-            'For dense groups on desks, counters or other furniture tops, inspect preview_compare on the best close-up view '
-            'and contact_report for the group; fix or record deferred dispositions for severe penetrations, overhangs and gaps before calling update_coverage(close=true). '
-            'Preserve frozen cameras/evaluation alignment. Workbench RGB and predicted depth '
-            'are diagnostics, not official scores or GT. Select candidates explicitly and report '
-            'remaining issues. Repair accounting: '+str(session.summary(state))+
-            '; max_refinement_rounds='+str(config.get('max_refinement_rounds')))
+    if state.get('coverage_assignment'):
+        return '\nEdit only assigned nonstructural roots. Record inventory corrections in disposition reasons.'
+    scope = ('Model every visible object. Before closing, scan matched RGB by region for omissions under furniture, '
+             'on tops, shelves, walls and floors. Register and repair missed items.' if object_coverage(config)=='all'
+             else 'Focus on structure, major furniture, appliances and fixtures.')
+    mode = (f"Choose up to {config.get('parallel_workers', DEFAULT_PARALLEL_WORKERS)} zones. "
+            'Handle one directly or dispatch and check merged seams.' if config.get('coverage_mode')=='parallel'
+            else 'Close assigned groups yourself with update_coverage.')
+    rounds = 'Use remaining episodes for material feedback.' if material_return else 'Complete all configured episodes.'
+    return f"\nObject coverage is {object_coverage(config)}. {scope} {mode} {rounds} Round limit {config.get('max_refinement_rounds')}."

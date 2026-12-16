@@ -85,10 +85,17 @@ def first_surface_index(scene, roots, *, only_roots=False):
     return (BVHTree.FromPolygons(vertices, faces) if faces else None, face_ids, face_glass)
 
 
+def rays(K, size, grid):
+    gw, gh = grid
+    w, h = size
+    xs, ys = (np.arange(gw) + .5) * w / gw, (np.arange(gh) + .5) * h / gh
+    x, y = np.meshgrid(xs, ys)
+    return np.stack([(x - K[0][2]) / K[0][0], (y - K[1][2]) / K[1][1], np.ones_like(x)], -1)
+
+
 def first_surfaces(scene, size, K, c2w, roots, *, index=None):
     """Sample optical Z and semantic ownership from the render-visible evaluated mesh."""
     from aha3d.video_input.depth_review import grid_size
-    from aha3d.video_input.keyframes import rays
 
     tree, face_ids, face_glass = index if index is not None else first_surface_index(scene, roots)
     grid = grid_size(size)

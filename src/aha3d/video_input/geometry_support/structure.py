@@ -106,7 +106,7 @@ class Stage:
                 '. Correct only the reported input issue; continue using the same source evidence.') if errors else ''
             try:
                 return ask_payload(self.thread, call, prompt + correction, schema,
-                    images=images, validate=validate, model=self.config.get('shell_model', MODEL),
+                    images=() if errors else images, validate=validate, model=self.config.get('shell_model', MODEL),
                     effort=effort(self.config, name))
             except DecisionError:
                 failed = next((c for c in self.thread.state.get('calls', []) if c['name'] == call), None)
@@ -202,40 +202,66 @@ def check_corrections(layout,config):
                     raise ValueError('User-corrected angled wall became an ordinary right angle: '+a+', '+b)
 
 
+def patch_pages(contributing, out):
+    from PIL import Image, ImageDraw, ImageFont
+    from aha3d.engine.evidence import display, pages
+    def sheets():
+        tiles = []
+        def pack():
+            path = out/f'pair_{tiles[0][0]:03d}.jpg'
+            if not path.exists():
+                font = ImageFont.load_default(size=17)
+                width = max(max(im.width, int(font.getlength(key)) + 16) for _, key, im in tiles)
+                sheet = Image.new('RGB', (width, sum(im.height+28 for _,_,im in tiles)), '#141c25')
+                y = 0
+                for _, key, im in tiles:
+                    ImageDraw.Draw(sheet).text((8,y+3), key, font=font)
+                    sheet.paste(im, (0,y+28))
+                    y += im.height+28
+                display(sheet, path, overlay=True)
+            return dict(path=str(path), keys=[key for _,key,_ in tiles])
+        for i,(key,v) in enumerate(contributing.items()):
+            with Image.open(v['patch_card']) as src:
+                tile = src.convert('RGB')
+            # Three labelled source/overlay pairs fit without downsampling the labels.
+            tile.thumbnail((960, 1280 // 3 - 28), Image.Resampling.LANCZOS)
+            if len(tiles) == 3:
+                yield pack()
+                tiles = []
+            tiles.append((i, key, tile))
+        if tiles:
+            yield pack()
+    yield from pages(sheets())
+
+
 def review_patches(stage, index, out):
-    from aha3d.json_query import command as json_command
     patches = {f"{o['id']}:{v['slot']}":v for o in index['objects'] for v in o['views']}
-    contributing = {key:v for key,v in patches.items() if v['mask_status'] == 'accepted' and v.get('points')}
+    contributing = {key:v for key,v in patches.items() if v['mask_status']=='accepted' and v.get('points')}
     schema = strict_object(dict(reviewed_patches=array(STRING), rejected_patches=array(
         strict_object(dict(id=STRING,slot=INTEGER,reason=STRING))), findings=array(STRING),limitations=array(STRING)))
-    def validate(answer):
-        if set(answer['reviewed_patches']) - patches.keys():
-            raise ValueError('Reviewed patch keys must exist in the supplied context')
-        keys=[f"{p['id']}:{p['slot']}" for p in answer['rejected_patches']]
-        if len(keys)!=len(set(keys)) or set(keys)-patches.keys():
-            raise ValueError('Reject only distinct supplied structural patch IDs/slots')
-        return answer
-    if contributing:
-        answer=stage.ask('structure_patch_review',
-            'Inspect the original source beside every patch/inlier overlay. A flat foreground cabinet, door, '
-            'whiteboard, frame or furniture is not an architectural plane merely because SAM3 and Pi3X agree. '
-            'Green points are retained predictions; orange are rejected points; yellow is the declared source patch. '
-            'Reject any patch whose accepted points actually lie on foreground or a different plane. '
-            'Unknown/hidden portions remain unknown. This review checks semantic identity, not independent GT. '
-            'Numerical support will be recomputed after your exclusions. Do not approve a wrong patch just to meet '
-            'numerical thresholds. List the card keys actually inspected in reviewed_patches. Available keys: '+json.dumps(list(contributing)) +
-            '\nFor exact patch data query selected IDs/keys, not the full index: ' +
-            json_command(Path(out)/'index.json', '/objects', ['id', 'name', 'semantic_class'],
-                         python=stage.config['runtime']['python']) +
-            '; add --ids ID, use /objects/INDEX/views for view data, or --all for complete matching rows. Native files and object inspection remain available.',
-            schema, images=[v['patch_card'] for v in contributing.values()], validate=validate)
-        validate(answer)
-        missing = sorted(contributing.keys() - set(answer['reviewed_patches']))
-        if missing:
-            answer['limitations'].append('Contributing patches omitted from review: ' + ', '.join(missing))
-    else:
-        answer = dict(reviewed_patches=[], rejected_patches=[], findings=[],
-                      limitations=['No accepted patches with points for source review.'])
+    answer = dict(reviewed_patches=[], rejected_patches=[], findings=[], limitations=[])
+    for i, page in enumerate(patch_pages(contributing, out), 1):
+        keys = [k for sheet in page for k in sheet['keys']]
+        def validate(value):
+            reviewed = set(value['reviewed_patches'])
+            rejected = [f"{p['id']}:{p['slot']}" for p in value['rejected_patches']]
+            if reviewed-set(keys) or set(rejected)-reviewed or len(set(rejected))!=len(rejected):
+                raise ValueError('Review only this page and reject only distinct reviewed keys.')
+            return value
+        value = stage.ask(f'structure_patch_review_{i:03d}',
+            'Inspect each source beside its marked patch. Green retained, orange excluded, yellow declared. '
+            'Reject foreground furniture, doors or wrong planes even with strong numerical support. '
+            'Record only inspected keys and any uncertainty. Page keys '+json.dumps(keys),
+            schema, images=[r['path'] for r in page], validate=validate)
+        validate(value)
+        for field in answer:
+            answer[field].extend(value[field])
+    answer['reviewed_patches'] = list(dict.fromkeys(answer['reviewed_patches']))
+    missing = sorted(contributing.keys()-set(answer['reviewed_patches']))
+    if missing:
+        answer['limitations'].append('Contributing patches omitted from review: '+', '.join(missing))
+    if not contributing:
+        answer['limitations'].append('No accepted patches with points for source review.')
     for rejection in answer['rejected_patches']:
         view=patches[f"{rejection['id']}:{rejection['slot']}"]
         view['mask_status']='rejected by source review: '+rejection['reason']
@@ -264,7 +290,6 @@ def prepare(config, data, out, root, thread=None):
                        and hints['conversation_id'] == thread.state.get('thread'))
     binding = dict(source=data.binding, reference=dict(path=config['reference'], file=file_record(config['reference'])),
                    structure_recovery_findings=config.get('structure_recovery_findings', []),
-                   capture_camera_positions=config.get('capture_camera_positions', []),
                    model=model, effort=effort(config, 'structure_inventory'), review_effort=effort(config, 'structure_patch_review'),
                    save_raw_candidates=(config.get('shell_stage') or {}).get('save_raw_candidates', False),
                    model_budget=config.get('model_budget'),
@@ -310,6 +335,7 @@ def prepare(config, data, out, root, thread=None):
                 plan = dict(initial=slots, selected=slots.copy(), available=list(range(len(data.frames))))
                 write(plan_path, plan)
             inventory_path = out / 'structure_inventory.json'
+            supplied = set(plan.get('displayed_slots', []))
             if inventory_path.exists():
                 inventory = read(inventory_path)
             else:
@@ -318,6 +344,8 @@ def prepare(config, data, out, root, thread=None):
                 small = [] if reuse_views else overview_views(data, min(24, len(data.frames)))
                 sheets = [overview(data, small[i:i+12], out / ('overview_%02d.jpg' % i))
                           for i in range(0, len(small), 12)]
+                cameras = out/'selection/source_cameras.json'
+                write(cameras, source_cameras(data, range(len(data.frames))))
                 prompt = (
                     'Focus on primary architectural surfaces: main walls, floor, ceiling and structural columns. '
                     'Use furniture=false and semantic_class wall/floor/ceiling/column. Use one ID per physical '
@@ -327,25 +355,26 @@ def prepare(config, data, out, root, thread=None):
                     'or shallow door/window trim and reveals into separate walls. Openings are cut later with '
                     'shell_opening using start/end arc lengths from the first interior vertex. '
                     'Straight walls have two endpoints. A curved wall has 3+ ordered vertices and one ID. '
-                    'Give one clear visible source-pixel patch per slot, excluding foreground objects. Prefer '
+                    'Give one clear visible patch per slot, excluding foreground objects. Both dimensions '
+                    'must exceed 2 native pixels to survive the boundary margin. Prefer '
                     '2–3 well-separated cameras per surface from the initial selection (default 8), spanning '
                     'the arc for curved walls. Request extra slots only if a primary wall or corner is absent '
                     'or cannot be resolved there. Record uncertainty without inventing structure. Overview thumbnails '
                     'are for navigation: inspect native views with the provided tools or request additional views. '
                     'Pi3X points are predicted geometric evidence, not independent ground truth. '
                     'Native size: %s. Native slots: %s. Cameras: %s' % (
-                        data.size, plan['initial'], json.dumps(source_cameras(data, plan['initial']))))
+                        data.size, plan['initial'], cameras))
 
                 if hints:
                     prompt = ('Continue the existing source inventory; do not identify the room from scratch. '
-                        'Use its structural IDs/observations as hypotheses. Complete the missing native-pixel photo_boxes, '
+                        'Use its structural IDs/observations as hypotheses. Complete the missing photo_boxes, '
                         'split conflated planes/segments, and add missing or uncertain structure as evidence requires. '
                         'Retain source IDs where appropriate; explain identity/plane changes in observations. '
                         'These hints have NO boxes/masks and must not be treated as fitted support. '
                         'Return the complete fitting objects table after these additions; no exhaustive furniture re-inventory is needed.\n'
                         + json.dumps(hints, separators=(',', ':')) + '\n' + prompt)
                 if reuse_views:
-                    prompt += ("\nReuse this same conversation's source overview and supplied native views when sufficient. "
+                    prompt += ("\nReuse this same conversation's source overview and supplied previews when sufficient. "
                         'Only newly selected slots are attached now. Request any slot, including a supplied slot, or use native image tools '
                         'whenever reinspection is useful; there is no view/ack prerequisite.')
 
@@ -360,13 +389,16 @@ def prepare(config, data, out, root, thread=None):
                     plan['selected'] = list(dict.fromkeys([*plan['selected'], *requested]))
                     write(plan_path, plan)
                     return ([(s, data.frames[s]['path']) for s in requested],
-                            lambda page: 'Source cameras: ' + json.dumps(source_cameras(data, page)))
+                            'Cameras '+str(cameras))
 
                 inventory = geometry_review_pages.with_view_requests(
                     stage.ask, 'structure_inventory', prompt, INVENTORY_SCHEMA,
                     [*sheets, *[data.frames[s]['path'] for s in new_slots]],
-                    out=out / 'selection/inventory_requests', count=len(data.frames), shown=plan['initial'],
-                    deliver=deliver, validate=validate, enforce_limits=False)
+                    out=out / 'selection/inventory_requests', count=len(data.frames), shown=supplied,
+                    initial_slots=[None]*len(sheets)+new_slots, supplied=supplied,
+                    deliver=deliver, validate=validate)
+                plan['displayed_slots'] = sorted(supplied)
+                write(plan_path, plan)
                 write(inventory_path, inventory)
             context = out / 'object_context'
             if (context / 'index.json').exists():
@@ -388,16 +420,14 @@ def prepare(config, data, out, root, thread=None):
             required_slots=correction_slots(config,data)
             plan['selected']=list(dict.fromkeys([*plan['selected'],*required_slots]))
             if seed:
-                # The new thread must see full native room context BEFORE judging
-                # whether a cropped planar patch is wall or a foreground object.
-                stage.ask('structure_seed_sources',
-                    'Inspect these native source views and architectural identities before reviewing '
-                    'the source patches. No previous scene/layout is supplied. Inventory: '+
-                    json.dumps(inventory)+'\nCameras: '+json.dumps(source_cameras(data,plan['selected'])),
-                    strict_object(dict(observation=STRING)),images=[data.frames[s]['path'] for s in plan['selected']])
-            attached = agent_policy.supplied_images(reviewer.state)
-            plan['source_preloaded'] = all(
-                str(Path(data.frames[s]['path']).resolve()) in attached for s in plan['selected'])
+                items = [(s,data.frames[s]['path']) for s in plan['selected']]
+                for n,page in enumerate(geometry_review_pages.source_pages(items,out/'seed')):
+                    stage.ask(f'structure_seed_sources_{n:03d}',
+                        'Identify architectural surfaces and uncertain boundaries in source slots '+
+                        json.dumps([r['slot'] for r in page])+'. Inventory '+str(inventory_path),
+                        strict_object(dict(observation=STRING)),images=[r['path'] for r in page])
+                    supplied.update(r['slot'] for r in page)
+            plan['displayed_slots'] = sorted(supplied)
             write(plan_path, plan)
             if patch_review is None:
                 index, patch_review = review_patches(stage, index, context)

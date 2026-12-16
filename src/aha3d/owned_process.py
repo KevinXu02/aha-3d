@@ -10,21 +10,15 @@ import sys
 import threading
 import time
 
-# Seconds after which each process this context starts is killed, counted from its start (None: only each call's
-# own timeout). Background prefetch (aha3d.video_input.prefetch) sets it per task; other callers never do.
-time_limit = ContextVar('aha3d_owned_process_time_limit', default=None)
 cancel_event = ContextVar('aha3d_owned_process_cancel_event', default=None)
 
 
 def capped(timeout):
-    """TIMEOUT (seconds or None), limited by both the process budget and the inherited deadline."""
-    limit = time_limit.get()
+    """Limit a process timeout to the inherited deadline, if present."""
     if deadline := os.environ.get('AHA3D_DEADLINE_UNIX'):
         remaining = max(0., float(deadline) - time.time())
-        limit = remaining if limit is None else min(limit, remaining)
-    if limit is None:
-        return timeout
-    return limit if timeout is None else min(timeout, limit)
+        return remaining if timeout is None else min(timeout, remaining)
+    return timeout
 
 
 class ProcessInterrupted(KeyboardInterrupt):

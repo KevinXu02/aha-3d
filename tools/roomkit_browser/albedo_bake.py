@@ -1,9 +1,9 @@
 """Bake image-driven surface colour into packed atlases for the browser export.
 
 Without this step each browser material keeps one representative colour
-(material_export.linked_color). Appearance stages compute base colour from
-source photographs with camera projections, swatch box mapping and planar
-atlases: node graphs that read world position, normals and named UV layers.
+(material_export.linked_color). Image-driven materials can use camera projections,
+swatch box mapping and planar atlases. Their node graphs can read world
+position, normals and named UV layers.
 Cycles evaluates such graphs exactly when the colour input is routed into an
 Emission shader on a temporary material copy and baked (EMIT).
 

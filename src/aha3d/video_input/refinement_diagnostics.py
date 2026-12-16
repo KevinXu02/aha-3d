@@ -4,6 +4,7 @@ Independent producers persist partial results. Missing depth/X-ray is a diagnost
 never an edit gate. RGB metrics use plain renders, never the overlays.
 """
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from contextvars import copy_context
@@ -26,9 +27,153 @@ def pixel_box(box):
     return box if box[2]>box[0] and box[3]>box[1] else None
 
 
+def _frozen_rois(unit, baseline):
+    if unit['id'] in baseline:return baseline[unit['id']]
+    if not any(i in baseline for i in unit['object_ids']):return None
+    by_slot={}
+    for member in unit['object_ids']:
+        for roi in baseline.get(member,[]):
+            box=roi['bbox_xyxy'];old=by_slot.get(roi['slot'],box)
+            by_slot[roi['slot']]=[min(old[0],box[0]),min(old[1],box[1]),max(old[2],box[2]),max(old[3],box[3])]
+    return [dict(slot=s,bbox_xyxy=b) for s,b in sorted(by_slot.items())]
+
+
+def _static(review, config, data, candidate, before, units, out, root, *, slots, baseline,
+            options, modes, concern, object_boxes, view_mode):
+    from . import diagnostic_batch
+    from .adaptive_tools import selected_slots
+    from .quick_review import SIGN
+    count = geometry_feedback(config)['diagnostic_views_per_object']
+    rows, signed, plans = [], [], []
+    for n, unit in enumerate(units):
+        identity, members = unit['id'], unit['object_ids']
+        settings = options.get(identity, {})
+        requested = settings.get('modalities', modes)
+        chosen = settings.get('slots', slots)
+        explicit = chosen is not None
+        cohort = _frozen_rois(unit, baseline)
+        frozen = {v['slot']: v['bbox_xyxy'] for v in cohort or []}
+        zone = np.array(unit['bbox'], float) if 'bbox' in unit else None
+        bounds = zone if zone is not None else review._bounds(members)
+        if explicit:
+            selected_slots(data, chosen)
+        elif cohort is not None:
+            chosen = list(frozen)
+        elif bounds is not None:
+            chosen = [r['slot'] for r in review.s.best_views(bounds, k=2*count, pad=.15)]
+        else:
+            chosen = []
+        automatic = not explicit and cohort is None
+        boxes, proposals = {}, []
+        for i in chosen:
+            box = review._box(i, bounds)
+            for member in members:
+                source = (object_boxes or {}).get(str(i), {}).get(member)
+                if source:
+                    a, b, c, d = pixel_box(source)
+                    box = [min(a,box[0]), min(b,box[1]), max(c,box[2]), max(d,box[3])]
+            boxes[i] = frozen.get(i, review.full if view_mode == 'full' else box)
+            if len(members) == 1:
+                proposals.append(dict(slot=i, bbox_xyxy=box, proposal_reason='Projected bounds only'))
+        row = dict(id=identity, object_ids=members, member_count=len(members), level=unit['level'],
+            candidate=candidate, before=before, requested_modalities=requested, images=[],
+            details=str(out/f'unit_{n}.json'), evidence_catalog=[], view_proposals=proposals,
+            producers=dict(xray=dict(status='not_requested'), signed_depth=[]),
+            diagnostic_scope='individual root' if len(members)==1 else 'context only')
+        rows.append(row)
+        visual = 'xray' in requested
+        if automatic and not visual:
+            boxes = dict(list(boxes.items())[:count])
+        plans.append((row, boxes, bounds, zone, automatic, chosen, explicit, cohort))
+    counts = Counter((i, tuple(b)) for row, boxes, *_ in plans if 'xray' in row['requested_modalities']
+                     for i, b in boxes.items())
+    shared = {key:None for key, n in counts.items() if n > 1}
+    for row, boxes, bounds, zone, automatic, chosen, explicit, cohort in plans:
+        requested, members = row['requested_modalities'], row['object_ids']
+        visual = 'xray' in requested
+        if visual or 'signed_depth' in requested:
+            try:
+                result = review._query(boxes, members, bounds=bounds, zone=zone,
+                    k=count if automatic and visual else None, visual=visual, shared=shared)
+                row['review'] = result['details']
+                info = read(result['details'])
+                boxes = {int(i): box for i, box in info['boxes'].items()}
+                if visual:
+                    available = [im['slot'] for im in info['images'] if im.get('visible')]
+                    row['producers']['xray'] = dict(status='available' if available else 'unavailable',
+                        available_slots=available, notes=result['notes'])
+                    for im in info['images']:
+                        kind, slot = im['role'], im.get('slot')
+                        row['evidence_catalog'].append(dict(id=f'{kind}:{slot}', kind=kind, slot=slot,
+                            view_mode=view_mode, path=im['path']))
+                    row['images'].extend(result['images'])
+                if 'signed_depth' in requested:
+                    measurements = [r for r in info['rows'] if r['rays'] and (not members or r['root'] in members)]
+                    row['rows'] = measurements
+                    signed.extend(measurements)
+                    row['producers']['signed_depth'] = [dict(status='available' if measurements else 'unavailable',
+                        details=result['details'])]
+            except BudgetStop:
+                raise
+            except Exception as error:
+                failure = dict(status='unavailable', reason=str(error))
+                if visual:
+                    row['producers']['xray'] = failure
+                if 'signed_depth' in requested:
+                    row['producers']['signed_depth'] = [failure]
+        row.update(slots=list(boxes), source_metric_rois=[dict(slot=i,bbox_xyxy=b) for i,b in boxes.items()],
+                   view_selection=dict(mode='explicit' if explicit else 'frozen_baseline' if cohort is not None else 'automatic',
+                                       actual_count=len(boxes), desired_count=count if automatic else len(chosen)))
+
+    rgb_slots = list(dict.fromkeys(i for r in rows if 'rgb' in r['requested_modalities'] for i in r['slots']))
+    batch = None
+    if rgb_slots:
+        preview = diagnostic_inputs(data, config.get('_diagnostic_frames') or out/'frames')
+        config = diagnostic_batch.prepare(dict(config, _diagnostic_cache={}), preview, candidate, before,
+            rgb_slots, out/'shared', root, panels=False, producer_slots={'rgb':rgb_slots})
+        batch = str(out/'shared/batch.json')
+    for n, row in enumerate(rows):
+        if 'rgb' in row['requested_modalities'] and row['slots']:
+            rgb = row['producers']['rgb'] = {}
+            for label, path in [('after', candidate), ('before', before)]:
+                if path:
+                    record = agent_tools._legacy(agent_tools.candidate(path, data))
+                    rgb[label] = image_errors.reference(image_errors.render, config, data, record, row['slots'],
+                        out/f'{n}_{label}', row['source_metric_rois'])
+            if before and all(r['status']=='available' for r in rgb.values()):
+                rgb['difference'] = image_errors.difference(rgb['before'], rgb['after'])
+            refinement_feedback.matched(row, out/f'rgb_{n}')
+        row['metrics'] = refinement_feedback.summary(dict(slots=row['slots'], image_errors=row['producers'].get('rgb', {})))
+        row['metrics']['unavailable'] = [r.get('reason') or r.get('notes') or 'No measured hits'
+            for r in [row['producers']['xray'], *row['producers']['signed_depth'],
+                      *row['producers'].get('rgb', {}).values()] if r.get('status') == 'unavailable']
+        if row['metrics']['unavailable']:
+            row['metrics']['status'] = 'partial' if row['images'] or row.get('rows') else 'unavailable'
+        row['metrics']['rows'] = row.get('rows', [])
+        write(row['details'], row)
+    result = dict(candidate=candidate, before=before, concern=concern, objects=rows, batch=batch,
+                  rows=signed, sign=SIGN, images=list(dict.fromkeys(p for row in rows for p in row['images'])))
+    write(out/'result.json', result)
+    return result
+
+
 def produce(config, data, candidate, targets, out, root, *, before=None, slots=None,
             concern='geometry', context_scale=1.5, view_mode='zoom', baseline=None, units=None, object_boxes=None,
             modalities=None, per_object=None):
+    from .adaptive_tools import room_review
+    out = Path(out)
+    modes = modalities or (['rgb'] if concern in ('appearance','omission','missing') else list(diagnostic_choice.DEFAULT))
+    record = agent_tools.candidate(candidate, data)
+    prior = agent_tools.candidate(before, data) if before else None
+    review = room_review(config, data, record, out.parent/'review', prior)
+    if review and all(side.meta['static'] for side in review.sides):
+        out.mkdir(parents=True, exist_ok=False)
+        review.out = out.resolve()
+        if units is None:
+            units = [dict(id=i, object_ids=[i], level='object') for i in targets]
+        return _static(review, config, data, candidate, before, units, out, root, slots=slots,
+            baseline=baseline or {}, options=per_object or {}, modes=modes, concern=concern,
+            object_boxes=object_boxes, view_mode=view_mode)
     context = nullcontext()
     if config.get('workbench_device', 'cpu') == 'gpu' and config.get('_diagnostic_worker') is None:
         from . import diagnostic_worker
@@ -37,7 +182,7 @@ def produce(config, data, candidate, targets, out, root, *, before=None, slots=N
     with context:
         return _produce(config, data, candidate, targets, out, root, before=before, slots=slots,
             concern=concern, context_scale=context_scale, view_mode=view_mode, baseline=baseline, units=units,
-            object_boxes=object_boxes, modalities=modalities, per_object=per_object)
+            object_boxes=object_boxes, modalities=modes if review else modalities, per_object=per_object)
 
 
 def _produce(config, data, candidate, targets, out, root, *, before, slots, concern, context_scale,
@@ -66,17 +211,8 @@ def _produce(config, data, candidate, targets, out, root, *, before, slots, conc
     rows, images = [], []
     baseline = baseline or {}
     units = units if units is not None else [dict(id=i,object_ids=[i],level='object') for i in targets]
-    def frozen_rois(unit):
-        if unit['id'] in baseline:return baseline[unit['id']]
-        if not any(i in baseline for i in unit['object_ids']):return None
-        by_slot={}
-        for member in unit['object_ids']:
-            for roi in baseline.get(member,[]):
-                box=roi['bbox_xyxy'];old=by_slot.get(roi['slot'],box)
-                by_slot[roi['slot']]=[min(old[0],box[0]),min(old[1],box[1]),max(old[2],box[2]),max(old[3],box[3])]
-        return [dict(slot=s,bbox_xyxy=b) for s,b in sorted(by_slot.items())]
     singletons = list(dict.fromkeys(unit['object_ids'][0] for unit in units
-        if len(unit['object_ids']) == 1 and unit['object_ids'][0] in known and frozen_rois(unit) is None and options.get(unit['id'],{}).get('slots',slots) is None))
+        if len(unit['object_ids']) == 1 and unit['object_ids'][0] in known and _frozen_rois(unit, baseline) is None and options.get(unit['id'],{}).get('slots',slots) is None))
     shared_ranking = None
     if singletons:
         try:
@@ -95,7 +231,7 @@ def _produce(config, data, candidate, targets, out, root, *, before, slots, conc
             candidate=candidate, before=before, producers={}, images=[],
             diagnostic_scope='group context; individual members unverified' if len(members)>1 else 'individual root')
         rows.append(row)
-        frozen = frozen_rois(unit)
+        frozen = _frozen_rois(unit, baseline)
         settings = options.get(identity, {})
         row['requested_modalities'] = settings.get('modalities', default_modes)
         chosen = settings.get('slots',slots)
@@ -374,7 +510,11 @@ def _produce(config, data, candidate, targets, out, root, *, before, slots, conc
             budget_error = next((e for e in errors if isinstance(e, BudgetStop)), None)
             raise (budget_error if budget_error is not None else errors[0])
     images = [path for row in rows for path in row['images']]
-    result=dict(candidate=candidate,before=before,concern=concern,objects=rows,images=list(dict.fromkeys(images)) if modalities is not None or per_object else images[:4],
+    if modalities is not None or per_object:
+        images = list(dict.fromkeys(images))
+    else:
+        images = images[:geometry_feedback(config)['auto_image_limit']]
+    result=dict(candidate=candidate,before=before,concern=concern,objects=rows,images=images,
                 batch=str(out/'shared/batch.json') if union_slots else None,
                 interpretation='Workbench RGB and predicted depth diagnostics; not official-light scores or acceptance')
     write(out/'result.json',result)
@@ -383,7 +523,7 @@ def _produce(config, data, candidate, targets, out, root, *, before, slots, conc
 
 def compact(result):
     return dict(candidate=result['candidate'], before=result.get('before'),
-        **{k:result[k] for k in ('changes','selected_evidence') if k in result},
+        **{k:result[k] for k in ('changes','selected_evidence','rows','sign') if k in result},
         objects=[dict(id=r['id'],requested_modalities=r.get('requested_modalities'),view_selection=r.get('view_selection'),level=r.get('level','object'),member_count=r.get('member_count',1),
                       diagnostic_scope=r.get('diagnostic_scope','individual root'),metrics=r.get('metrics'),details=r['details'],
                       xray=r['producers'].get('xray',{}).get('status'),
@@ -403,7 +543,7 @@ def merge_rois(existing, additional):
     return merged
 
 
-CANDIDATE_VISUALS = {'comparison', 'change_xray', 'render', 'depth', 'xray'}
+CANDIDATE_VISUALS = {'section', 'comparison', 'change_xray', 'render', 'depth', 'xray'}
 
 
 def preview_images(result, request, image_limit):
@@ -455,7 +595,12 @@ def run(config,data,state,request,out,root, *, changed=None):
             raise ValueError('Full scope selects all roots; omit object_ids and group_ids')
         object_ids = [r['id'] for r in record['objects']]
     granularity = 'object' if object_ids else request.get('granularity', 'overview')
-    units=diagnostic_schedule.select(plan,object_ids,request.get('group_ids'),granularity)
+    if request.get('scope') == 'full' and not changed and config.get('runtime', {}).get('blender'):
+        units = [dict(id='room', level='context', object_ids=object_ids)]
+    elif 'bbox' in request:
+        units = [dict(id='zone', level='context', object_ids=[], bbox=request['bbox'])]
+    else:
+        units=diagnostic_schedule.select(plan,object_ids,request.get('group_ids'),granularity)
     if changed:
         # Changed members always receive individual diagnostics. Neighbors can still use groups.
         changed_ids = set(changed)
@@ -505,15 +650,19 @@ def run(config,data,state,request,out,root, *, changed=None):
         revision = s['revisions'].get(candidate,{})
         report = revision.get('change_report') if revision.get('parent') == parent else None
         changes = change_feedback.comparisons(result['objects'], changed, report)
-        change_feedback.overlay_cards(changes, result['objects'], s.get('evidence_history', []), parent, Path(out))
+        if 'rows' not in result:
+            change_feedback.overlay_cards(changes, result['objects'], s.get('evidence_history', []), parent, Path(out))
         result['changes'] = changes
-    preview_images(result, request, geometry_feedback(config)['auto_image_limit'])
+    if 'rows' not in result:
+        preview_images(result, request, geometry_feedback(config)['auto_image_limit'])
     completed=state.setdefault('diagnostic_completed_units',{}).setdefault(record['candidate_id'],[])
     expanded=state.setdefault('diagnostic_expanded_units',{}).setdefault(record['candidate_id'],[])
     next_units=[]
     for row in result['objects']:
+        if row.get('level') == 'context':
+            continue
         generated=bool(row.get('images')) or any(d.get('status')=='available' for d in row['producers'].get('signed_depth',[]))
-        all_modes = set(row.get('requested_modalities', diagnostic_choice.MODALITIES)) == set(diagnostic_choice.MODALITIES)
+        all_modes = set(row.get('requested_modalities', diagnostic_choice.MODALITIES)) >= set(diagnostic_choice.DEFAULT)
         view_complete = row.get('view_selection', {}).get('mode') != 'explicit' or len(row.get('slots', [])) == len(data.frames)
         if generated and all_modes and view_complete and row['id'] not in completed:completed.append(row['id'])
         unit=plan['units'][row['id']]
@@ -605,7 +754,7 @@ def query(value,request,out):
                 statuses['signed_depth'] = 'not_requested'
             item.update(metrics=r.get('metrics'),producers=statuses)
         if 'metrics' in fields:
-            item['metrics']=refinement_feedback.summary(dict(
+            item['metrics']=r['metrics'] if 'rows' in r.get('metrics', {}) else refinement_feedback.summary(dict(
                 signed_depth=[d['result'] for d in r['producers'].get('signed_depth',[]) if 'result' in d],
                 image_errors=r['producers'].get('rgb',{})), limit=None)
         catalog=r.get('evidence_catalog',[])
@@ -629,8 +778,11 @@ def query(value,request,out):
             else:
                 default_kinds=['source','render'] if fallback else ['comparison']
                 mode=request.get('view_mode','full' if fallback else 'zoom')
+            if 'rows' in r.get('metrics', {}):
+                default_kinds, mode = ['xray', 'section', 'render'], request.get('view_mode')
             kinds=request.get('kinds',default_kinds)
-            images=[x for x in catalog if (mode is None or x.get('view_mode')==mode) and x.get('kind') in kinds and x.get('slot') in request.get('slots',r['slots'])]
+            images=[x for x in catalog if x['kind'] in kinds and (x['kind']=='section' or
+                    ((mode is None or x.get('view_mode')==mode) and x.get('slot') in request.get('slots',r['slots'])))]
             image_rows.extend(dict(object_id=r['id'],path=x['path'],kind=x['kind'],slot=x.get('slot')) for x in images)
             item['image_status']='available' if images else 'unavailable'
         output['objects'].append(item)
@@ -653,7 +805,7 @@ def review(state,data,request):
         if row['id'] not in ledger:raise ValueError('Review an existing root')
         if not str(row.get('reason','')).strip():raise ValueError('Explain the evidence interpretation')
         checks=row.get('checks',{})
-        if set(checks)!= {'shape','placement','neighbors','source_alignment'} or set(checks.values())-{'supported','issue','uncertain'}:
+        if not isinstance(checks, dict) or set(checks)!= {'shape','placement','neighbors','source_alignment'} or set(checks.values())-{'supported','issue','uncertain'}:
             raise ValueError('Record shape, placement, neighbors and source_alignment judgments')
         paths=row.get('evidence_receipts',[]);visual=False
         if not paths:raise ValueError('Reference actual evidence used for this judgment')

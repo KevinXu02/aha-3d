@@ -1,7 +1,5 @@
 site_name: AHA-3D
 site_description: Video-to-Blender indoor scene reconstruction with parallel agent geometry, photo-textured appearance, and interactive browser export.
-repo_name: KevinXu02/aha-3d
-repo_url: https://github.com/KevinXu02/aha-3d
 
 strict: true
 

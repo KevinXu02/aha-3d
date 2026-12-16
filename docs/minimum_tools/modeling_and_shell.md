@@ -1,5 +1,21 @@
 # Modeling and shell
 
+```python
+from aha3d.blender.grounding import place_on_support, flush_to_wall
+chair_contact = place_on_support(chair, floor, feet=casters)
+prop_contact = place_on_support(remote, table, surfaces=[tabletop])
+mount = flush_to_wall(outlet, wall, normal)
+```
+
+Build the shell, then large furniture with named supports, then loose objects by zone.
+Orient and size independent tagged roots first. Use a bounded local `semantics.tag_support`
+plane or select exact evaluated surface meshes, especially for shelves.
+`flush_to_wall(outlet, wall, normal)` takes the world normal pointing into the room.
+Support placement uses world +Z, including in tilted rooms. Both solvers translate once in world space with 0.1 mm clearance and 15 cm maximum travel.
+Inspect `status`, `delta_m`, pre-move hits, unresolved samples and signed final `feet` gaps.
+Missing required contacts, ambiguous levels or excessive motion leave the pose unchanged.
+Recheck the floor after lateral moves and re-place props after moving their support.
+
 From `<out>/minimum/work/`, substitute absolute paths for `<ROOT>`, `<PYTHON>` and `<BLENDER>`.
 The Blender runner opens `--scene`. Omit it only to start an empty shell without cameras.
 
@@ -26,7 +42,8 @@ Override RGB `color` per part or set a rigid 4×4 `structural_frame.world_from_p
 ## Furnishings
 
 Run `pillow_craft.py` or `cloth_drape.py` with the same runner and a furnished input scene.
-Supply `items` with IDs, create/replace mode, kind, dimensions, pose and supports.
+Supply nonempty `items` with distinct IDs, kind, dimensions, pose and support. Mode defaults to `create`.
+Use `replace` for an existing ID. Check `status` and `scene` before adopting. Failed fits save `diagnostic_scene`.
 Read the adjacent JSON manifest for the chosen kind's fields. Build supports first.
 Inside a compatible build context import `pillow_craft` and `cloth_drape` from
 `aha3d.blender.soft_furnishings` and call the chosen function with `(ctx, item)`.

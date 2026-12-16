@@ -17,23 +17,23 @@ DEFAULT_RUNTIME_REL = 'configs/runtime.local.json'
 DEFAULT_MINIMUM_MODEL = 'gpt-6.3-astra'
 DEFAULT_GEOMETRY_MODEL = 'gpt-6.2-astra'
 DEFAULT_SHELL_MODEL = 'gpt-6.2-sol'
-DEFAULT_APPEARANCE_MODEL = 'gpt-6.2-sol'
-PARALLEL_RECOMMENDED_MODEL = 'gpt-6.2-sol'
+DEFAULT_APPEARANCE_MODEL = 'gpt-6.3-astra'
+PARALLEL_RECOMMENDED_MODEL = 'gpt-6.3-astra'
 DEFAULT_COVERAGE_MODE = 'parallel'
+DEFAULT_PARALLEL_WORKERS = 6
 DEFAULT_REFINEMENT_ROUNDS = 1
 GEOMETRY_FEEDBACK_DEFAULTS = {
     'view_candidates_per_object': 5,
     'diagnostic_views_per_object': 3,
-    'auto_image_limit': 8,
+    'auto_image_limit': 12,
 }
 GEOMETRY_ROTATE_DEFAULTS = {
-    'context_rotate_tokens': 272_000,
-    'episode_rotate_tokens': 272_000,
+    'context_rotate_tokens': 200_000,
+    'episode_rotate_tokens': 200_000,
 }
 DEFAULT_OBJECT_COVERAGE = 'all'
 REASONING_EFFORTS = ('low', 'medium', 'high', 'xhigh')
 COVERAGE_MODES = ('agent', 'parallel')
-APPEARANCE_MODES = ('full', 'fast_analytical', 'agent_direct')
 OBJECT_COVERAGE_LEVELS = ('all', 'main')
 
 
@@ -41,19 +41,12 @@ def geometry_feedback(config: dict) -> dict:
     return {key: config.get(key, default) for key, default in GEOMETRY_FEEDBACK_DEFAULTS.items()}
 
 
-def appearance_mode_deprecation(mode: object) -> str | None:
-    """Return the error message for a deprecated appearance mode."""
-    if mode == 'fast_lighting':
-        return "'fast_lighting' is deprecated. Use 'fast_analytical' or 'full'."
-    return None
-
-
 def parallel_mode_warning(model: str | None = None) -> str:
     """Return the standard cost/experimental warning for parallel coverage mode."""
     base = (
         "geometry.coverage_mode='parallel' is EXPERIMENTAL and significantly more expensive "
-        "in tokens/API cost than single-agent mode ('agent'). "
-        f"If you use parallel mode, '{PARALLEL_RECOMMENDED_MODEL}' is strongly recommended"
+        "in tokens/API cost than single-agent ('agent') or Minimum Mode. "
+        f"Prefer '{PARALLEL_RECOMMENDED_MODEL}' for parallel quality and token efficiency"
     )
     if model and model != PARALLEL_RECOMMENDED_MODEL:
         return f"{base} (currently configured: '{model}')."
@@ -62,7 +55,7 @@ def parallel_mode_warning(model: str | None = None) -> str:
 _ENV_PATTERN = re.compile(r'\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)')
 
 _RUNTIME_KEYS = frozenset({
-    'schema_version', 'python', 'blender', 'workbench_blender', 'gpu', 'gpus', 'threads', 'gpu_job_places',
+    'schema_version', 'python', 'blender', 'workbench_blender', 'gpu', 'gpus', 'threads',
     'pi3x', 'sam3', 'appearance_metrics', 'gpu_lock',
 })
 _PI3X_KEYS = frozenset({'python', 'repo', 'checkpoint'})
@@ -73,13 +66,13 @@ _RUN_KEYS = frozenset({
     'schema_version', 'name', 'out', 'runtime', 'input',
     'geometry', 'appearance', 'minimum', 'export_browser',
 })
-_MINIMUM_KEYS = frozenset({'enabled', 'model', 'reasoning_effort', 'task_instructions', 'timeout_seconds'})
+_MINIMUM_KEYS = frozenset({'enabled', 'rounds', 'model', 'reasoning_effort', 'task_instructions', 'timeout_seconds'})
 _INPUT_KEYS = frozenset({'video', 'frames', 'cameras', 'pi3x', 'reference', 'source_scene'})
 _GEOMETRY_KEYS = frozenset({
     *GEOMETRY_FEEDBACK_DEFAULTS,
     *GEOMETRY_ROTATE_DEFAULTS,
     'enabled', 'model', 'reasoning_effort', 'source_inventory_reasoning_effort',
-    'small_object_reasoning_effort', 'merge_reasoning_effort', 'coverage_mode', 'object_coverage',
+    'small_object_reasoning_effort', 'merge_reasoning_effort', 'coverage_mode', 'parallel_workers', 'object_coverage',
     'max_refinement_rounds', 'shell_stage', 'geometry_agent_mode', 'task_instructions',
     'model_budget', 'geometry_deadline_unix', 'initial_candidate', 'workbench_device',
 })
@@ -87,7 +80,7 @@ _SHELL_KEYS = frozenset({
     'enabled', 'record', 'model', 'reasoning_effort', 'review_reasoning_effort',
     'save_raw_candidates', 'repair_seed', 'recovery_attempts',
 })
-_APPEARANCE_KEYS = frozenset({'enabled', 'mode', 'model', 'reasoning_effort', 'lighting_fit_views', 'joint_fit', 'review_views'})
+_APPEARANCE_KEYS = frozenset({'enabled', 'model', 'reasoning_effort', 'joint_fit', 'review_views'})
 _EXPORT_KEYS = frozenset({'enabled', 'bake_lighting', 'bake_indirect', 'no_albedo_bake', 'static', 'out'})
 
 
@@ -270,13 +263,6 @@ def validate_runtime(runtime: dict, root: Path, *, check_exists: bool = True) ->
     else:
         resolved['threads'] = threads
 
-    places = runtime.get('gpu_job_places')
-    if places is not None:
-        if not _is_int(places) or places < 1:
-            errors.append('runtime.gpu_job_places: must be null or a positive integer')
-        else:
-            resolved['gpu_job_places'] = places
-
     if runtime.get('gpu_lock') is not None:
         if not _is_nonempty_str(runtime['gpu_lock']):
             errors.append('runtime.gpu_lock: must be null or a nonempty path')
@@ -449,11 +435,13 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
         errors.append('run.minimum: must be an object')
         raw_min = {}
     _check_unknown_keys(raw_min, _MINIMUM_KEYS, 'run.minimum', errors)
-    minimum = dict(enabled=False, model=None, reasoning_effort='high', task_instructions=None, timeout_seconds=None)
+    minimum = dict(enabled=False, rounds=1, model=None, reasoning_effort='high', task_instructions=None, timeout_seconds=None)
     minimum.update(raw_min)
     min_on = minimum['enabled'] is True
     if type(minimum['enabled']) is not bool:
         errors.append('run.minimum.enabled: must be a boolean')
+    if not _is_int(minimum['rounds']) or minimum['rounds'] not in (1, 2):
+        errors.append('run.minimum.rounds: must be integer 1 or 2')
     if minimum['model'] is None:
         minimum['model'] = DEFAULT_MINIMUM_MODEL
     elif not _is_nonempty_str(minimum['model']):
@@ -478,6 +466,7 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
         'small_object_reasoning_effort': 'medium',
         'merge_reasoning_effort': 'medium',
         'coverage_mode': DEFAULT_COVERAGE_MODE,
+        'parallel_workers': DEFAULT_PARALLEL_WORKERS,
         'object_coverage': DEFAULT_OBJECT_COVERAGE,
         'max_refinement_rounds': DEFAULT_REFINEMENT_ROUNDS,
         **GEOMETRY_FEEDBACK_DEFAULTS,
@@ -550,7 +539,7 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
             else:
                 resolved_geom['max_refinement_rounds'] = rounds
 
-            for key, default in GEOMETRY_FEEDBACK_DEFAULTS.items():
+            for key, default in dict(GEOMETRY_FEEDBACK_DEFAULTS, parallel_workers=DEFAULT_PARALLEL_WORKERS).items():
                 value = raw_geom.get(key, default)
                 if not _is_int(value) or value < 1:
                     errors.append(f'run.geometry.{key}: must be a positive integer')
@@ -639,10 +628,10 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
     raw_app = run_cfg.get('appearance')
     resolved_app: dict = {
         'enabled': not min_on,
-        'mode': 'full',
         'model': DEFAULT_APPEARANCE_MODEL,
         'reasoning_effort': 'high',
-        'lighting_fit_views': None,
+        'joint_fit': 'off',
+        'review_views': 6,
     }
     if raw_app is not None:
         if not isinstance(raw_app, dict):
@@ -654,15 +643,6 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
                 errors.append('run.appearance.enabled: must be a boolean')
             else:
                 resolved_app['enabled'] = enabled
-
-            mode = raw_app.get('mode', 'full')
-            deprecation = appearance_mode_deprecation(mode)
-            if deprecation:
-                errors.append(f'run.appearance.mode: {deprecation}')
-            elif mode not in APPEARANCE_MODES:
-                errors.append(f'run.appearance.mode: must be one of {", ".join(APPEARANCE_MODES)}')
-            else:
-                resolved_app['mode'] = mode
 
             if 'model' in raw_app:
                 if raw_app['model'] is None:
@@ -689,13 +669,6 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
                     errors.append('run.appearance.review_views: must be a positive integer')
                 else:
                     resolved_app['review_views'] = count
-
-            views = raw_app.get('lighting_fit_views')
-            if views is not None:
-                if _is_int(views) and views > 0:
-                    resolved_app['lighting_fit_views'] = views
-                else:
-                    errors.append('run.appearance.lighting_fit_views: must be a positive integer or null')
 
     if stage is None:
         try:
@@ -726,8 +699,6 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
                     errors.append(f'run.input.pi3x: {bundle / "inputs.json"} is missing source path')
                 elif not Path(src_media).is_file():
                     errors.append(f'run.input.pi3x: source media not found at {src_media}')
-        if stage in (None, 'appearance', 'all') and resolved_app['enabled'] and not (bundle / 'predictions.npz').is_file():
-            errors.append(f'run.input.pi3x: missing {bundle / "predictions.npz"} (required by appearance keyframes)')
 
     # export_browser block
     raw_export = run_cfg.get('export_browser')
@@ -840,8 +811,8 @@ def compile_pipeline_config(
     model_override: str | None = None,
     rounds_override: int | None = None,
     coverage_mode_override: str | None = None,
+    parallel_workers_override: int | None = None,
     object_coverage_override: str | None = None,
-    appearance_mode_override: str | None = None,
 ) -> dict:
     """Compile a validated ``run.json`` + ``runtime.json`` into the exact dict for ``fixed_pipeline.run``
     (RUNTIME_CFG with the run's devices: resolve_devices)."""
@@ -861,24 +832,26 @@ def compile_pipeline_config(
             geom['model'] = model_override.strip()
             app['model'] = model_override.strip()
     if rounds_override is not None:
-        if not _is_int(rounds_override) or rounds_override < 0:
-            raise ValueError('--rounds must be a nonnegative integer')
-        geom['max_refinement_rounds'] = rounds_override
+        if stage == 'minimum':
+            if not _is_int(rounds_override) or rounds_override not in (1, 2):
+                raise ValueError('--rounds for minimum must be 1 or 2')
+            minimum['rounds'] = rounds_override
+        else:
+            if not _is_int(rounds_override) or rounds_override < 0:
+                raise ValueError('--rounds must be a nonnegative integer')
+            geom['max_refinement_rounds'] = rounds_override
     if coverage_mode_override is not None:
         if coverage_mode_override not in COVERAGE_MODES:
             raise ValueError(f'--coverage-mode must be one of {", ".join(COVERAGE_MODES)}')
         geom['coverage_mode'] = coverage_mode_override
+    if parallel_workers_override is not None:
+        if not _is_int(parallel_workers_override) or parallel_workers_override < 1:
+            raise ValueError('--parallel-workers must be a positive integer')
+        geom['parallel_workers'] = parallel_workers_override
     if object_coverage_override is not None:
         if object_coverage_override not in OBJECT_COVERAGE_LEVELS:
             raise ValueError(f'--object-coverage must be one of {", ".join(OBJECT_COVERAGE_LEVELS)}')
         geom['object_coverage'] = object_coverage_override
-    if appearance_mode_override is not None:
-        deprecation = appearance_mode_deprecation(appearance_mode_override)
-        if deprecation:
-            raise ValueError(f'--appearance-mode: {deprecation}')
-        if appearance_mode_override not in APPEARANCE_MODES:
-            raise ValueError(f'--appearance-mode must be one of {", ".join(APPEARANCE_MODES)}')
-        app['mode'] = appearance_mode_override
 
     compiled: dict = {
         'runtime': {k: v for k, v in runtime_cfg.items() if v is not None},
@@ -918,6 +891,7 @@ def compile_pipeline_config(
         'small_object_reasoning_effort': geom.get('small_object_reasoning_effort') or geom_sub_default,
         'merge_reasoning_effort': geom.get('merge_reasoning_effort') or geom_sub_default,
         'coverage_mode': geom.get('coverage_mode', DEFAULT_COVERAGE_MODE),
+        'parallel_workers': geom.get('parallel_workers', DEFAULT_PARALLEL_WORKERS),
         'object_coverage': geom.get('object_coverage', DEFAULT_OBJECT_COVERAGE),
         'max_refinement_rounds': geom.get('max_refinement_rounds', DEFAULT_REFINEMENT_ROUNDS),
         'model': geom.get('model') or DEFAULT_GEOMETRY_MODEL,
@@ -946,16 +920,12 @@ def compile_pipeline_config(
     compiled['geometry'] = geom_out
 
     # Appearance section (merged over top-level by fixed_pipeline.run)
-    app_out: dict = {
-        'mode': app.get('mode', 'full'),
+    compiled['appearance'] = {
         'reasoning_effort': app.get('reasoning_effort', 'high'),
         'model': app.get('model') or DEFAULT_APPEARANCE_MODEL,
+        'joint_fit': app.get('joint_fit', 'off'),
+        'review_views': app.get('review_views', 6),
     }
-    if app.get('lighting_fit_views') is not None:
-        app_out['lighting_fit_views'] = app['lighting_fit_views']
-    if app_out['mode'] == 'agent_direct':
-        app_out.update(joint_fit=app.get('joint_fit', 'off'), review_views=app.get('review_views', 6))
-    compiled['appearance'] = app_out
 
     return compiled
 
@@ -983,6 +953,7 @@ def scaffold_run_config(runtime_ref: str | Path, *, name: str = 'my_room') -> di
             'small_object_reasoning_effort': 'medium',
             'merge_reasoning_effort': 'medium',
             'coverage_mode': DEFAULT_COVERAGE_MODE,
+            'parallel_workers': DEFAULT_PARALLEL_WORKERS,
             'object_coverage': DEFAULT_OBJECT_COVERAGE,
             'max_refinement_rounds': DEFAULT_REFINEMENT_ROUNDS,
             **GEOMETRY_FEEDBACK_DEFAULTS,
@@ -997,10 +968,10 @@ def scaffold_run_config(runtime_ref: str | Path, *, name: str = 'my_room') -> di
         },
         'appearance': {
             'enabled': True,
-            'mode': 'full',
             'model': DEFAULT_APPEARANCE_MODEL,
             'reasoning_effort': 'high',
-            'lighting_fit_views': None,
+            'joint_fit': 'off',
+            'review_views': 6,
         },
         'export_browser': {
             'enabled': False,

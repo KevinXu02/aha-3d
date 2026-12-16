@@ -10,6 +10,7 @@ from aha3d.oss_config import geometry_feedback
 from aha3d.io import read, write
 from . import agent_tools, coverage_conversation, reconstruction_scripts as scripts, refinement_diagnostics
 from .fixed_inputs import load_inputs
+from .adaptive_tools import room_review, selected_slots
 
 
 def _blender(config, name, spec, out, scene=None):
@@ -22,7 +23,7 @@ def _blender(config, name, spec, out, scene=None):
     return read(job['result'])
 
 
-def inspect_objects(config, record, ids, out):
+def inspect_bounds(config, record, ids, out):
     page = _blender(config, 'scene_query', dict(root_ids=ids, fields=['bounds', 'transform'],
                     limit=sys.maxsize), out, scene=record['scene'])
     bounds = {}
@@ -46,54 +47,38 @@ def check_contacts(config, candidate, ids, out):
                 discovery_issues=len(report['discovery_issues']), details=str(out/'contact_report/result.json'))
 
 
-def measure_depth(config, data, candidate, ids, views, out, *, before=None):
-    # Reuse the calibrated production ROI and common-ray comparison code. No host state is saved.
-    request = dict(candidate=candidate, object_ids=ids, modalities=['signed_depth'], **views)
-    if before:
-        request.update(before=before, modalities=['xray', 'signed_depth', 'rgb'])
-    elif 'slots' in views or len(views['per_object']) == len(ids):
-        # With views resolved, only the CPU depth sampler is needed.
-        config = dict(config, workbench_device='cpu')
+def inspect_objects(config, data, candidate, ids, views, out, *, before=None, modalities=None):
+    request = dict(candidate=candidate, object_ids=ids, before=before, **views)
+    if modalities:
+        request['modalities'] = modalities
     result = refinement_diagnostics.run(config, data, {}, request, out/'review', scripts.ROOT)['result']
-    rows = {}
-    for row in result['objects']:
-        metrics = row['metrics']
-        depth = []
-        for view in metrics.get('depth', []):
-            losses = view.get('losses') or {}
-            values = {side: {k: loss[k] for k in ('mae','signed_bias','count') if k in loss}
-                      for side, loss in losses.items() if side in ('before','after')}
-            depth.append(dict(slots=view['slots'], **values) if values else
-                         dict(slots=view['slots'], unavailable=view.get('reason') or view['status']))
-        details = read(row['details'])
-        rows[row['id']] = dict(depth=depth, roi=details.get('metric_roi_scopes', {}))
-        if not depth:
-            rows[row['id']]['unavailable'] = details['producers'].get('views', {}).get('reason', 'No usable depth views')
-        if before:
-            rows[row['id']].update(rgb_mse_delta={r['slot']:r.get('mse_delta') for r in metrics.get('rgb', [])},
-                                   xray=row['xray'])
-    return dict(objects=rows, images=result['images'], details=str(out/'review/diagnostics/result.json'))
+    return dict(result, details=str(out/'review/diagnostics/result.json'))
 
 
-def compare_candidate(config, data, candidate, record, script, ids, views, out):
+def compare_candidate(config, data, candidate, record, script, ids, views, out, modalities):
     edit = dict(candidate=candidate, script_path=str(script.resolve()), edit_scope=dict(targets=ids))
     if 'slots' in views:
         edit['slots'] = views['slots']
     scratch = agent_tools.build(config, data, edit, out/'build', scripts.ROOT, previous=record)['candidate']
-    result = measure_depth(config, data, scratch, ids, views, out, before=candidate)
-    return dict(result, scratch_candidate=scratch)
+    result = inspect_objects(config, data, scratch, ids, views, out, before=candidate, modalities=modalities)
+    return dict(result, before=candidate, scratch_candidate=scratch)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['inspect_objects','measure_depth','compare_candidate','check_contacts'])
+    parser.add_argument('action', choices=['inspect_bounds','inspect_objects','measure_depth','compare_candidate','check_contacts','suggest_fit'])
     parser.add_argument('ids', nargs='*', help='Default to this worker’s assigned root IDs')
+    parser.add_argument('--modalities', nargs='+', choices=['xray','signed_depth','rgb'])
     parser.add_argument('--slots', nargs='+', type=int)
     parser.add_argument('--script', type=Path, help='Scratch build(ctx) script for compare_candidate')
     parser.add_argument('--candidate', type=Path, help='Override the active candidate, e.g. a scratch candidate.json')
     args = parser.parse_args()
     if bool(args.script) != (args.action == 'compare_candidate'):
         parser.error('Supply --script only and always for compare_candidate')
+    if args.slots and args.action not in ('inspect_objects', 'compare_candidate', 'measure_depth'):
+        parser.error('--slots applies to inspect_objects, compare_candidate and measure_depth')
+    if args.modalities and args.action not in ('inspect_objects', 'compare_candidate'):
+        parser.error('--modalities applies to inspect_objects and compare_candidate')
     context = Path(os.environ['AHA3D_WORKER_CONTEXT'])
     config = read(context)
     worker = context.parent.parent
@@ -103,36 +88,35 @@ def main():
     data = load_inputs(config['frames'], config['cameras'])
     record = agent_tools.candidate(candidate, data)
     out = Path(mkdtemp(prefix=args.action + '_', dir=worker))
-    if args.action == 'inspect_objects':
-        result = inspect_objects(config, record, ids, out)
+    if args.action == 'inspect_bounds':
+        result = inspect_bounds(config, record, ids, out)
     elif args.action == 'check_contacts':
         result = check_contacts(config, candidate, ids, out)
+    elif args.action == 'suggest_fit':
+        result = room_review(config, data, record, out).suggest_fit(ids)
     else:
         if args.slots:
-            views = dict(slots=args.slots)
+            views = dict(slots=selected_slots(data, args.slots))
         else:
             # Reuse the worker's calibrated views instead of ranking the entire capture for each probe.
             assigned, _ = coverage_conversation.assignment_source_slots(config, state, data, record)
             count = geometry_feedback(config)['diagnostic_views_per_object']
             views = dict(per_object={i: dict(slots=assigned[i][:count]) for i in ids if assigned.get(i)})
-        if args.action == 'measure_depth':
-            result = measure_depth(config, data, candidate, ids, views, out)
+        if args.action != 'compare_candidate':
+            modes = ['signed_depth'] if args.action == 'measure_depth' else args.modalities
+            result = inspect_objects(config, data, candidate, ids, views, out, modalities=modes)
         else:
             delivered = state.get('coverage_source_delivery', {}).get('decisions', {})
             config = dict(config, _worker_seen_sources=delivered.get('images', []))
-            result = compare_candidate(config, data, candidate, record, args.script, ids, views, out)
-    write(out/'result.json', dict(result, candidate=candidate, ids=ids, slots=args.slots))
-    print(json.dumps(_brief(result), separators=(',', ':')))
-
-
-def _brief(value):
-    if isinstance(value, float):
-        return round(value, 6)
-    if isinstance(value, list):
-        return [_brief(v) for v in value]
-    if isinstance(value, dict):
-        return {key: _brief(v) for key, v in value.items()}
-    return value
+            result = compare_candidate(config, data, candidate, record, args.script, ids, views, out, args.modalities)
+    result.setdefault('candidate', candidate)
+    write(out/'result.json', dict(result, ids=ids, slots=args.slots))
+    from .tool_response import brief
+    from aha3d.engine.evidence import pages
+    message = brief(result)
+    message.update(details=str(out/'result.json'), images=next(pages(result.get('images', [])), []),
+                   image_count=len(result.get('images', [])))
+    print(json.dumps(message, separators=(',', ':')))
 
 
 if __name__ == '__main__':

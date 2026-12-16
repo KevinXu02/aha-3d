@@ -1,7 +1,7 @@
-"""Window screens before appearance lighting; program step, no model call.
+"""On-demand window screens for authored rooms.
 
 A window pane is treated as a screen: camera and glossy rays see the photographed exterior, and a
-constant emission of the same mean colour lights the room as an ordinary fitted light group. Each
+constant emission of the same mean colour lights the room through a separate emission shader. Each
 pane is one plane, handled like planar completion from ONE photo:
 
 1. Blender (window_screens_blender.py --mode export) finds window glazing and blinds from the
@@ -20,7 +20,6 @@ pane is one plane, handled like planar completion from ONE photo:
 
 Blinds are screens only when the photographs show them backlit (mostly near-white).
 """
-import json
 import os
 import re
 from pathlib import Path
@@ -37,20 +36,13 @@ GLAZING_WORDS = re.compile(r'\b(?:glaz\w*|glass\w*|panes?|exterior|outside|sky|v
 GLAZING_BARS = re.compile(r'\bglazing[ _-]?bars?\b')
 FRAME_WORDS = re.compile(r'\b(?:jambs?|frames?|sills?|stiles?|rails?|muntins?|mullions?|trims?|casings?|sash\w*|handles?|'
                          r'latch\w*|locks?|hinges?|stools?|aprons?|mou?ld\w*|headers?|bars?|grilles?|hems?|cords?|brackets?)\b')
-BRIGHT_LEVEL = .98       # sRGB channel value treated as clipped, as the lighting fit does
+BRIGHT_LEVEL = .98       # sRGB channel value treated as clipped
 BRIGHT_FRACTION = .30    # a blind part is lit when this share of its visible pixels is near-white
 MIN_PIXELS = 40          # visible pixels (at the 512-px map) needed to judge or texture a part
 MIN_VALID = .05          # below this observed share of a pane every candidate photo is rejected (constant colour)
 CANDIDATES = 4           # photos per pane cut by SAM3 (most visible pixels first)
 ATLAS_LONG_SIDE = 1024   # texels along the long side of a pane texture
 VERSION = 'window_screens_v3'
-
-
-def option(config, key, default):
-    value = config.get(key, default)
-    if type(value) is not bool:
-        raise ValueError('%s must be true or false' % key)
-    return value
 
 
 def part_role(root_class, part_name, material_names=()):
@@ -310,7 +302,7 @@ def textures(analysis, out):
     """Choose one photo per screen pane, rectify it, fill it, and write textures and review images."""
     cuts, photos = {}, {}
     (out / 'textures').mkdir(exist_ok=True); (out / 'review').mkdir(exist_ok=True)
-    for row in analysis['parts']:
+    for index, row in enumerate(analysis['parts']):
         if row['action'] != 'screen':
             continue
         rect = row['rect']; shape = atlas_shape(rect); small = atlas_shape(rect, 160)
@@ -336,7 +328,7 @@ def textures(analysis, out):
         photo = photos[cand['path']]
         colors, observed, _ = rectify(photo, best['cut'], cand['matrix'], rect, shape)
         texture = smooth_fill(colors, observed)
-        name = re.sub(r'[^A-Za-z0-9_.-]+', '_', row['object'])
+        name = f'{index}_' + re.sub(r'[^A-Za-z0-9_.-]+', '_', row['object'])
         texture_path = out / 'textures' / (name + '.png'); save_png(texture_path, texture)
         review_path = out / 'review' / (name + '.jpg')
         review_image(review_path, photo, best['cut'], rect, cand['matrix'], colors, observed, texture,
@@ -371,7 +363,7 @@ def analyze(out):
     size = data['size_wh']
     w = 512; h = max(1, round(w * size[1] / size[0]))
     views, cams = {}, {}
-    if data['candidates']:
+    if data['candidates'] and data['objects']:
         from trimesh import Trimesh
         from trimesh.ray.ray_pyembree import RayMeshIntersector
         with np.load(out / 'scene_data.npz') as arrays:
@@ -463,16 +455,3 @@ def run(config, scene, frames, cameras, out, runtime):
     result['scene_file'] = file_record(result['scene'])
     write(result_path, result)
     return result
-
-
-def summary(result):
-    """Compact text for the lighting prompt."""
-    screens = [s for s in result.get('screens', []) if s['action'] == 'screen']
-    if not screens:
-        return ''
-    groups = sorted({s['light_group'] for s in screens})
-    return ('\nWINDOW SCREENS (program step before lighting): window glazing%s now shows the photographed exterior '
-            'to camera/glossy rays and emits a constant colour that lights the room. Their emitters are fitted '
-            'like lights (groups: %s). Do not add lights to imitate window openings; sun patches or interior '
-            'fixtures still need source evidence. Screen materials are not texture targets.' %
-            (' and backlit blinds' if any(s['role'] == 'blind' for s in screens) else '', json.dumps(groups)))

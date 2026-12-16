@@ -14,7 +14,7 @@
     "checkpoint": "${SAM3_CHECKPOINT}"
   },
   "appearance_metrics": {
-    "python": "${AHA3D_PYTHON}",
+    "python": null,
     "HF_HOME": "${HF_HOME}",
     "TORCH_HOME": "${TORCH_HOME}"
   }

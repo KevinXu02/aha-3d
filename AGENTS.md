@@ -22,5 +22,5 @@ When a user asks to configure AHA-3D on their machine or launch a reconstruction
 
 - Keep all machine-local paths in `configs/runtime.local.json` (git-ignored) or environment variables (`${ENV_VAR}`). Never commit machine-specific paths, checkpoints, or run outputs.
 - Write all new documentation, code, and filenames in English.
-- The internal unit and regression test suite is omitted from this minimal release branch.
+- The unit test suite is archived separately on the `oss/tests` branch and omitted from this release branch.
 - Respect third-party license boundaries documented in [LICENSE](LICENSE), [DISTRIBUTION.md](DISTRIBUTION.md), and [THIRD_PARTY.md](THIRD_PARTY.md).

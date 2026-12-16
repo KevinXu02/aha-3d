@@ -387,7 +387,13 @@ def contact_surfaces(scene, out):
         obj=objects.get(identity)
         if obj is None or nonstatic_geometry(obj):
             results.append(dict(id=identity,status='unavailable',reason='missing_or_nonstatic_evaluated_geometry',surfaces=[]));continue
-        root=np.asarray(obj['root'].matrix_world);inverse=np.linalg.inv(root);groups={}
+        root = np.asarray(obj['root'].matrix_world)
+        try:
+            inverse = np.linalg.inv(root)
+        except np.linalg.LinAlgError:
+            results.append(dict(id=identity, status='unavailable', reason='singular_root_transform', surfaces=[]))
+            continue
+        groups = {}
         assembly=mesh_triangles(obj).reshape(-1,3)
         for instance in dg.object_instances:
             evaluated=instance.object
@@ -415,11 +421,17 @@ def contact_surfaces(scene, out):
             surfaces.append(dict(surface_id=identity+':surface_'+str(number),object_name=row['object_name'],
                 point_world=point.tolist(),normal_world=normal.tolist(),point_local=local.tolist(),normal_local=local_normal.tolist(),
                 area_scene_units_squared=row['area'],outer_supporting_plane=bool(np.max((assembly-point)@normal)<=.003)))
+        if not surfaces:
+            results.append(dict(id=identity, status='unavailable', reason='no_usable_faces', surfaces=[]))
+            continue
         total_surfaces = len(surfaces)
         component_names = (spec.get('components') or {}).get(identity)
         if component_names:
             missing = set(component_names)-{f['object_name'] for f in surfaces}
-            if missing: raise ValueError('Components are not evaluated descendants of '+identity+': '+str(sorted(missing)))
+            if missing:
+                results.append(dict(id=identity, status='unavailable', surfaces=[],
+                                    reason='No evaluated faces for components: ' + ', '.join(sorted(missing))))
+                continue
             surfaces = [f for f in surfaces if f['object_name'] in component_names]
         selection = spec.get('selection', 'all')
         if selection == 'support_candidates':

@@ -1,5 +1,5 @@
 """One isolated geometry controller per assigned group."""
-from collections import Counter, defaultdict
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
 from copy import deepcopy
 import fcntl
@@ -15,9 +15,10 @@ import uuid
 
 from aha3d.engine.decision import PendingDecision
 from aha3d.io import read, write
+from aha3d.oss_config import DEFAULT_PARALLEL_WORKERS
 from aha3d.owned_process import cancel_event
 from aha3d.runtime import try_file_locks
-from . import authoring_handoff, coverage_queue, diagnostic_schedule
+from . import authoring_handoff, coverage_queue
 from . import refinement_session as session, repair_priorities, source_inventory
 
 
@@ -75,27 +76,18 @@ def seed(host, parent, ids, instructions=()):
     return state
 
 
-WORKERS = 12
 SEVERE_PENETRATION_M = 0.02
 
 
 def groups(config, request, queue):
     start = queue['cursor']
-    furniture = {i for unit in queue['furniture_units'] for i in unit}
     remaining = [(index, ids) for index, ids in enumerate(queue['groups'][start:], start) if ids]
     if not remaining:
         raise ValueError('Coverage queue is exhausted')
     count = request.get('groups')
     if 'groups' in request and (type(count) is not int or count < 1):
         raise ValueError('groups must be a positive integer')
-    clutter = furniture.isdisjoint(remaining[0][1])
-    # A batch shares one parent. Stop at the first phase change even after a repartition.
-    batch = []
-    for index, ids in remaining[:count]:
-        if furniture.isdisjoint(ids) != clutter:
-            break
-        batch.append((index, ids))
-    return batch
+    return remaining[:count]
 
 
 class PendingChild(PendingDecision):
@@ -298,7 +290,7 @@ def dispatch(config, host, parent, batch, folder, root, instructions=()):
         finally:
             cancel_event.reset(token)
 
-    workers = min(WORKERS, len(batch))
+    workers = min(config.get('parallel_workers', DEFAULT_PARALLEL_WORKERS), len(batch))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         prefetch_thread = None
         try:
@@ -374,69 +366,6 @@ def summarize(rows):
     return summary
 
 
-def _pack_repairs(ids, links, open_rows, tail, furniture_units=(), *, centers=None, penetrations=frozenset(),
-                  depths=None, kinds=None):
-    """Pack larger components first, breaking ties by refreshed queue order."""
-    neighbors = defaultdict(set)
-    for a, b in links:
-        neighbors[a].add(b)
-        neighbors[b].add(a)
-
-    # A partial assignment stays together, including when one of its roots needs a furniture repair.
-    pending = set(ids).union(*open_rows, *tail)
-    furniture = {i for unit in furniture_units for i in unit} & pending
-    focused = []
-    if furniture:
-        for unit in [*furniture_units, *open_rows]:
-            members = [i for i in unit if i in pending]
-            for a, b in zip(members, members[1:]):
-                neighbors[a].add(b)
-                neighbors[b].add(a)
-        units = [unit for unit in coverage_queue.connected_components(pending, neighbors, key=str)
-                 if furniture.intersection(unit)]
-        focused = [piece for unit in coverage_queue._pack_furniture(units, centers or {}, penetrations, furniture_units, kinds)
-                   for piece in coverage_queue.split_large(unit)]
-        assigned = {i for unit in focused for i in unit}
-        ids = [i for i in ids if i not in assigned]
-        open_rows = [g for g in open_rows if assigned.isdisjoint(g)]
-        tail = [[i for i in group if i not in assigned] for group in tail]
-        tail = [g for g in tail if g]
-
-    order = {root: n for n, root in enumerate(ids)}
-    components = [piece for unit in coverage_queue.connected_components(ids, neighbors, key=order.__getitem__)
-                  for piece in coverage_queue.split_large(unit)]
-    packed = []
-    for unit in sorted(components, key=len, reverse=True):
-        for group in packed:
-            if len(group) + len(unit) <= coverage_queue.GROUP_SIZE:
-                group.extend(unit)
-                break
-        else:
-            packed.append(unit)
-
-    open_rows = [piece for group in open_rows for piece in coverage_queue.split_large(group)]
-    compact = []
-    for group in (piece for row in tail for piece in coverage_queue.split_large(row)):
-        host = next((g for g in compact if len(g) + len(group) <= coverage_queue.GROUP_SIZE), None)
-        if host is None:
-            compact.append(group)
-        else:
-            host.extend(group)
-    tail = compact
-
-    # Fit a small remainder into the first open group with room, or schedule
-    # it last so full assignments run first.
-    if packed and len(packed[-1]) <= coverage_queue.GROUP_SIZE // 2:
-        remainder = packed.pop()
-        for group in (*open_rows, *tail):
-            if len(group) + len(remainder) <= coverage_queue.GROUP_SIZE:
-                group[:0] = remainder
-                break
-        else:
-            tail.append(remainder)
-    return coverage_queue.order_groups(focused + open_rows + packed + tail, furniture_units, penetrations, depths or {})
-
-
 def round_target_sets(state, candidate, record):
     """Return the pending editable roots and the roots requiring review each round."""
     from . import refinement_workflow as workflow
@@ -459,18 +388,22 @@ def round_target_sets(state, candidate, record):
 
 
 def boundary_roots(state, candidate, units, persistent):
-    slots = state.get('depth_routing', {}).get(candidate, {}).get('slots', {})
+    entry = state.get('depth_routing', {}).get(candidate, {})
     depths = repair_priorities.routed(state, candidate)
     required = set(persistent)
     scored = []
-    usable = any(slot['available'] for slot in slots.values())
+    usable = 'room_table' in entry or any(slot['available'] for slot in entry.get('slots', {}).values())
     for unit in units:
-        if persistent.intersection(unit) or not usable:
+        if not usable:
             required.update(unit)
-        elif hits := [depths[i]['score'] for i in unit if i in depths]:
-            scored.append((-max(hits), sorted(unit)))
-    for _, unit in sorted(scored)[:4]:
-        required.update(unit)
+            continue
+        hits = [i for i in unit if i in depths]
+        if persistent.intersection(unit):
+            required.update(hits)
+        elif hits:
+            scored.append((-max(depths[i]['score'] for i in hits), hits))
+    for _, hits in sorted(scored)[:4]:
+        required.update(hits)
     return required
 
 
@@ -480,20 +413,26 @@ def reopen(state, candidate, episode):
     record = read(candidate)
     cursor = q['cursor']
     tail = q['groups'][cursor:]
-    pending = {i for group in tail for i in group}
-    _, persistent = round_target_sets(state, candidate, record)
-    required = persistent
-    if episode.get('id') != 0:
-        required = boundary_roots(state, candidate, q['furniture_units'], persistent)
+    pending, persistent = round_target_sets(state, candidate, record)
+    later_round = episode.get('id') != 0
+    required = boundary_roots(state, candidate, q['furniture_units'], persistent) if later_round else persistent
+    if later_round:
+        # One hop only. Include a target's support, not every prop resting on that support.
+        partners = {q['support'][i][2] for i in required}
+        for code, a, b, _ in q['measurements']:
+            if code == 'penetration' and (a in required or b in required):
+                partners.update((a, b))
+        required.update(partners.intersection(coverage_queue.cluster_context(q, required)))
+    elif 'parallel_workers' in state:
+        coverage_queue.expand_units(required, q['clusters'])
+    if 'parallel_workers' not in state:
+        pending = {i for group in tail for i in group}
+    if later_round:
         episode['required_roots'] = sorted(required)
     ids = required - pending
     depths = repair_priorities.routed(state, candidate)
-    objects = {o['id']: o for o in record['objects']}
-    rows = state.get('object_audit', {}).get(candidate, {}).get('objects', {})
-    pairs = {(code, a, b): depth for code, a, b, depth in q['measurements']}
     if not ids:
-        penetrations = coverage_queue.penetration_roots(objects, rows, pairs)
-        ordered = coverage_queue.order_groups(tail, q['furniture_units'], penetrations, depths)
+        ordered = coverage_queue.order_groups(tail, q, depths)
         if ordered == tail:
             return None
         previous_q = deepcopy(q)
@@ -502,9 +441,8 @@ def reopen(state, candidate, episode):
         return previous_q
 
     previous_q = deepcopy(q)
-    centers = coverage_queue._centers(record, session.require_valid(state, candidate))
-    preferred = {i: n for n, group in enumerate(tail) for i in group}
-    groups = coverage_queue._draft(ids | pending, objects, rows, centers, pairs, preferred, furniture=q['furniture_units'], depths=depths)
+    boxes = coverage_queue._bounds(record, session.require_valid(state, candidate))
+    groups = coverage_queue.draft(ids | pending, q, boxes, depths=depths)
     q['groups'] = [[i for i in g if i not in ids] for g in q['groups'][:cursor]] + groups
     q['needs_decision'] = sorted(set(q['needs_decision']) | ids)
     q['reopened'] = sorted(set(q.get('reopened', [])) | ids)
@@ -513,11 +451,12 @@ def reopen(state, candidate, episode):
 
 
 def apply(state, candidate, record, rows):
-    from . import refinement_workflow as workflow
+    from .refinement_workflow import shell_ids
     revision = session.require_valid(state, candidate)
     basis = read(revision['dispatch_plan'])['queue']
     state.setdefault('coverage_queues', {}).setdefault(revision['parent'], basis)
-    closed = [row for row in rows if row['status'] == 'closed']
+    shell = set(shell_ids(record))
+    closed = [dict(row, ids=[i for i in row['ids'] if i not in shell]) for row in rows if row['status'] == 'closed']
     owner_baselines = {}
     for row in closed:
         terminal = read(Path(row['directory']) / 'agent_state.json')['coverage_queues'][row['candidate']]
@@ -531,44 +470,20 @@ def apply(state, candidate, record, rows):
     prefix.extend([i for i in row['ids'] if i not in retained and i not in reopened]
                   for row in closed if not retained.issuperset(row['ids']))
 
-    shell = set(workflow.shell_ids(record))
     needs_decision = (set(q['needs_decision']) - owner_baselines.keys()) | reopened
-    links = [(a, b) for code, a, b, _ in q['measurements']
-             if code == 'penetration' and a in needs_decision and b in needs_decision
-             and a not in shell and b not in shell]
-    repair_ids = reopened.union(i for edge in links for i in edge)
-    open_rows = []
-    for row in rows:
-        if row['status'] != 'closed':
-            ids = [i for i in row['ids'] if i not in retained]
-            if not ids:
-                continue
-            if repair_ids.isdisjoint(ids):
-                open_rows.append(ids)
-            else:
-                # Keep a failed/partial assignment together with its repair.
-                repair_ids.update(ids)
-                links.extend(zip(ids, ids[1:]))
-    dispatched = {i for row in rows for i in row['ids']}
-    tail = [[i for i in group if i not in dispatched and i not in repair_ids]
-            for group in q['groups'][q['cursor']:]]
-    repairs = [i for group in q['groups'] for i in group if i in repair_ids]
-    objects = {o['id']: o for o in record['objects']}
-    kinds = {i: diagnostic_schedule.kind(obj) for i, obj in objects.items()}
-    audit = state.get('object_audit', {}).get(candidate, {}).get('objects', {})
-    pairs = [(code, a, b) for code, a, b, _ in q['measurements']]
-    penetrations = coverage_queue.penetration_roots(objects, audit, pairs)
-    q['groups'] = prefix + _pack_repairs(repairs, links, open_rows, [g for g in tail if g], q['furniture_units'],
-                                         centers=coverage_queue._centers(record, revision),
-                                         penetrations=penetrations, depths=repair_priorities.routed(state, candidate),
-                                         kinds=kinds)
+    pending = {i for group in q['groups'][q['cursor']:] for i in group if i not in owner_baselines} | reopened
+    open_groups = [row['ids'] for row in rows if row['status'] != 'closed']
+    q['groups'] = prefix + coverage_queue.draft(
+        pending, q, coverage_queue._bounds(record, revision), open_groups=open_groups,
+        depths=repair_priorities.routed(state, candidate))
     q['cursor'] = len(prefix)
     if closed:
         q['last_closed_episode'] = session.initialize(state)['active_episode']
         q['closed_episodes'].update(dict.fromkeys(owner_baselines.keys() - reopened, q['last_closed_episode']))
     parent_decisions = state['coverage_queues'][revision['parent']]['dispositions']
     for row in closed:
-        for i, decisions in row['dispositions'].items():
+        for i in row['ids']:
+            decisions = row['dispositions'][i]
             q['dispositions'].setdefault(i, {}).update(
                 (issue, dict(d, candidate=candidate)) for issue, d in decisions.items()
                 if parent_decisions.get(i, {}).get(issue) == basis['dispositions'].get(i, {}).get(issue))

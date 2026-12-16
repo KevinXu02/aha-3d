@@ -811,9 +811,12 @@ class Thread:
         started = time.monotonic()
         text_bytes = len(text.encode('utf-8'))
         schema_bytes = (call / 'schema.json').stat().st_size
-        image_bytes = [Path(p).stat().st_size for p in images]
+        from .evidence import describe
+        media = [describe(p) for p in images]
+        image_bytes = [m["bytes"] for m in media]
         payload = dict(started_at=now(), text_bytes=text_bytes, schema_bytes=schema_bytes,
-                       image_count=len(images), image_bytes=sum(image_bytes),
+                       image_count=len(images), image_bytes=sum(image_bytes), media=media,
+                       pixels=sum(m['width']*m['height'] for m in media),
                        largest_image_bytes=max(image_bytes, default=0), status='running',
                        historical_thresholds_exceeded=dict(text_14kb=text_bytes > 14000,
                            text_schema_48kb=text_bytes + schema_bytes > 48000,

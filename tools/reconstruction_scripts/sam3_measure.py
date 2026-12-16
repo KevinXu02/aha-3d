@@ -8,6 +8,7 @@ from PIL import Image
 from aha3d import owned_process, runtime
 from aha3d.io import read, write
 from aha3d.video_input import reference_points
+from aha3d.video_input.adaptive_tools import selected_slots
 from aha3d.video_input.fixed_inputs import load_inputs
 
 
@@ -17,19 +18,22 @@ def run(spec, out):
     sam = rt.get('sam3') or {}
     if not sam.get('python') or not sam.get('checkpoint'):
         raise ValueError('Configure runtime.sam3.python and runtime.sam3.checkpoint for sam3_measure')
-    if not rt.get('gpus') or runtime.cpu_only(rt):
+    if runtime.cpu_only(rt):
         raise ValueError('sam3_measure requires a CUDA GPU. Select one with --gpus.')
     data = load_inputs(config['frames'], config['cameras'])
+    if not spec['items']:
+        raise ValueError('Supply at least one text prompt in items')
     jobs = {}
     for i, item in enumerate(spec['items']):
-        for slot in item.get('slots', spec.get('slots', range(len(data.frames)))):
+        slots = item.get('slots', spec.get('slots', list(range(len(data.frames)))))
+        for slot in selected_slots(data, slots):
             job = jobs.setdefault(slot, dict(photo=data.frames[slot]['path'], items=[]))
             job['items'].append(dict(index=i, prompt=item['prompt'], path=str(out / f'mask_{i}_{slot}.npz')))
     request = out / 'jobs.json'
     write(request, dict(jobs=list(jobs.values()), confidence=spec.get('confidence', .3)))
     worker = Path(reference_points.__file__).with_name('sam3_text_worker.py')
     log = out / 'sam3.log'
-    with runtime.gpu_slot(config['gpu_lock'], runtime.gpu_choices(rt)) as gpu:
+    with runtime.gpu_slot(config.get('gpu_lock'), runtime.gpu_choices(rt)) as gpu:
         receipt = owned_process.run([sam['python'], '-I', worker, request, sam['checkpoint']], log,
                                     env=dict(os.environ, **runtime.gpu_env(gpu)))
     if receipt['returncode']:

@@ -1,4 +1,4 @@
-"""Image-pair metrics used by appearance refinement.
+"""Image-pair metrics for calibrated view scoring.
 
 Each metric is split into a CPU input step (`*_input`, safe to run in worker threads) and a model step
 (`*_score`); `clip_similarity` and `lpips_distance` are the two steps in sequence.

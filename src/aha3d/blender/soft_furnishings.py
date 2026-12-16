@@ -120,11 +120,11 @@ def _rotate_collider_entries(entries, r_up, is_z_up):
     return out
 
 
-def _normalize_selector(sel):
-    if sel is None or sel is False:
+def _normalize_selector(sel, *, required=False):
+    if not required and (sel is None or sel is False):
         return None
-    if isinstance(sel, str):
-        return dict(root_id=sel, mesh=None)
+    if isinstance(sel, str) and sel.strip():
+        return dict(root_id=sel.strip(), mesh=None)
     if isinstance(sel, dict) and isinstance(sel.get('root_id'), str) and sel['root_id'].strip():
         return dict(root_id=sel['root_id'].strip(), mesh=sel.get('mesh'))
     raise ValueError('Selector must be a root_id string or {"root_id": ..., "mesh"?: ...}')
@@ -3058,7 +3058,7 @@ def _prepare_pillow_record(ctx, item, entries_g, *, r_up=None, is_z_up=True):
     if r_up is None:
         _, r_up, is_z_up = _gravity_frame(ctx)
 
-    support_sel = _normalize_selector(item['support'])
+    support_sel = _normalize_selector(item.get('support'), required=True)
     back_sel = _normalize_selector(item.get('back'))
     obs_sels = [_normalize_selector(s) for s in item.get('obstacles', []) if s]
 
@@ -4079,7 +4079,7 @@ def cloth_drape(ctx, item, *, _skip_repo_check=False):
         sem_class = item.get('semantic_class') or kind
 
         _, r_up, is_z_up = _gravity_frame(ctx)
-        support_sel = _normalize_selector(item['support'])
+        support_sel = _normalize_selector(item.get('support'), required=True)
         obs_sels = [_normalize_selector(s) for s in item.get('obstacles', []) if s]
         entries = _scene_colliders(scene, exclude_roots=(item_id,) if mode == 'replace' else ())
         entries_g = _rotate_collider_entries(entries, r_up, is_z_up)
@@ -4223,7 +4223,7 @@ def _normalize_pillow_batch(ctx, items, base_entries_g, *, r_up=None, is_z_up=Tr
                     fwd_h = -fwd_h
         work.append(dict(
             orig_idx=idx, item=it, id=it['id'],
-            support_rid=_normalize_selector(it['support'])['root_id'],
+            support_rid=_normalize_selector(it.get('support'), required=True)['root_id'],
             back_rid=back_sel['root_id'] if back_sel else None,
             origin=origin.copy(), fwd_h=fwd_h, area=w * h,
         ))
@@ -4384,8 +4384,10 @@ def run_cloths(spec, out):
         scene.frame_set(int(spec['frame']))
     ctx = _context(None, spec.get('layout_path'))
     _, r_up, is_z_up = _gravity_frame(ctx)
+    if len({item['id'] for item in items}) != len(items):
+        raise ValueError('Duplicate cloth id in batch spec.items')
     results = [cloth_drape(ctx, item, _skip_repo_check=True) for item in items]
-    target_c_ids = list(dict.fromkeys(r['id'] for r in results))
+    target_c_ids = [r['id'] for r in results]
     repos = _focused_repository_check(scene, target_c_ids, r_up=r_up, is_z_up=is_z_up)
 
     status = 'ok'

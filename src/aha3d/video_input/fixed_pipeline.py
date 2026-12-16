@@ -74,6 +74,8 @@ def run(config, out, root, *, stage='all'):
             write(out / ('%s_result.json' % stage), result)
             return result
     if stage in ('appearance', 'all'):
+        from aha3d.video_input import direct_appearance
+
         geometry = result.get('geometry')
         if stage == 'appearance' and saved_geometry.exists():
             saved = read(saved_geometry)
@@ -83,20 +85,17 @@ def run(config, out, root, *, stage='all'):
                     raise ValueError('Saved geometry has no usable scene for appearance')
                 geometry = saved
         source_scene = geometry['scene'] if geometry else config['source_scene']
-        if geometry and geometry.get('candidate'):
+        data = load_inputs(config['frames'], config['cameras'])
+        handoff = geometry or config.get('geometry_result')
+        if handoff and handoff.get('candidate'):
             from aha3d.video_input import agent_tools
-            agent_tools.candidate(geometry['candidate'], load_inputs(config['frames'], config['cameras']))
-        if geometry and source_scene == geometry['scene'] and not file_matches(source_scene, geometry.get('scene_file')):
+            agent_tools.candidate(handoff['candidate'], data)
+            if handoff['input_binding'] != data.binding:
+                raise ValueError('Candidate scene or source binding changed')
+        if geometry and not file_matches(source_scene, geometry.get('scene_file')):
             raise ValueError('Saved geometry changed before appearance')
-        from aha3d.video_input import compact_materials
         appearance_config = dict(config, **config.get('appearance', {}))
-        appearance_config.update(
-            source_scene=source_scene,
-            frames=str(normalized),
-            cameras=str(data.cameras_path),
-            geometry_result=geometry or config.get('geometry_result'),
-            appearance_metrics=config.get('appearance_metrics') or runtime.get('appearance_metrics'),
-        )
-        result['appearance'] = compact_materials.run(appearance_config, out / 'appearance', root)
+        appearance_config['source_scene'] = source_scene
+        result['appearance'] = direct_appearance.run(appearance_config, out / 'appearance', data)
     write(out / ('%s_result.json' % stage), result)
     return result

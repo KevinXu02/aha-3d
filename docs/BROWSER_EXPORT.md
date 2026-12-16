@@ -24,8 +24,9 @@ npm ci --prefix tools/roomkit_browser
 ### Via `aha3d export-browser`
 
 ```bash
+scene=$(python -c 'import json; print(json.load(open("runs/my_room/appearance/materials_result.json"))["scene"])')
 aha3d export-browser \
-  --scene runs/my_room/appearance/closed_loop/stages/material_lighting/scene.blend \
+  --scene "$scene" \
   --out runs/my_room/browser_demo
 ```
 
@@ -58,8 +59,9 @@ aha3d run --config runs/my_room/run.json --stage all --export-browser
 `aha3d export-browser` wraps `tools/roomkit_browser/demo.py`, which can also be called directly:
 
 ```bash
+scene=$(python -c 'import json; print(json.load(open("runs/my_room/appearance/materials_result.json"))["scene"])')
 python3 tools/roomkit_browser/demo.py \
-  --source runs/my_room/appearance/closed_loop/stages/material_lighting/scene.blend \
+  --source "$scene" \
   --out runs/my_room/browser_demo \
   --blender blender
 ```

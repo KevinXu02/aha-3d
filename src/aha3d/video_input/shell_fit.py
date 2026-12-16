@@ -228,6 +228,10 @@ def source_evidence(index, clouds=None):
             result.append(dict(id=obj['id'], name=obj['name'], kind=surface, plane=plane, curve=curve,
                                bounds=bounds, observation=obj.get('observation', ''),
                                source_slots=[v['slot'] for v in obj['views']]))
+            rejected = {str(v['slot']): v['mask_status'] for v in obj['views']
+                        if v.get('mask_status', '').startswith('rejected:')}
+            if rejected:
+                result[-1]['rejected_patches'] = rejected
     return result
 
 
@@ -505,13 +509,14 @@ def prepare(stage, plan, measurements, clouds, evidence):
         return ([(s, stage.data.frames[s]['path']) for s in requested],
                 lambda page: 'Source cameras: ' + json.dumps(_source_cameras(stage.data, page), separators=(',', ':')))
 
+    preloaded = plan.get('displayed_slots', [])
+    unseen = [s for s in slots if s not in preloaded]
     answer = geometry_review_pages.with_view_requests(
         stage.ask, 'd0_shell_layout', prompt, SCHEMA,
         [str(render_overview(stage.config, stage.data, stage.out / 'reference_overview'))] +
-        ([] if plan.get('source_preloaded') else [stage.data.frames[s]['path'] for s in slots]),
+        [stage.data.frames[s]['path'] for s in unseen],
         out=stage.out / 'selection/shell_requests', count=len(stage.data.frames),
-        shown=plan['selected'] if plan.get('source_preloaded') else slots, deliver=deliver, validate=validate,
-        enforce_limits=stage.config.get('evidence_limits') != 'log_only')
+        shown=preloaded, initial_slots=[None,*unseen], deliver=deliver, validate=validate)
     layout = validate_layout(stage, answer, evidence, clouds)
     write(path, dict(layout, source_evidence=evidence, source_layout_slots=plan['selected']))
     return dict(path=str(path), file=file_record(path))
@@ -538,7 +543,7 @@ def validate_layout(stage, proposal, evidence, clouds):
     for revision in count():
         layout = resolve(proposal, evidence, clouds)
         checks = shell_validation.diagnostics(layout, evidence, clouds)
-        checks['capture_camera_clearance'] = shell_camera_checks.clearance(stage.config, layout)
+        checks['capture_camera_clearance'] = shell_camera_checks.clearance(stage.data, layout)
         if not slots:
             slots = shell_validation.review_slots(stage.data, checks)
             collision_frames = {r['source_frame'] for r in checks['capture_camera_clearance']['collisions']}
@@ -606,12 +611,13 @@ def validate_layout(stage, proposal, evidence, clouds):
             slots.extend(requested)
             images.extend(paths)
             save_pending()
-            return [(None, path) for path in paths], 'Matched source/shell views; the source slots are printed on each row.'
+            return [(requested[4*i:4*i+4], path) for i,path in enumerate(paths)], 'Matched source/shell views; the source slots are printed on each row.'
 
         review = geometry_review_pages.with_view_requests(
             stage.ask, f'd0_shell_review_{revision:02d}', prompt, REVIEW_SCHEMA, images.copy(),
-            out=folder / 'pages', count=len(stage.data.frames), shown=slots,
-            deliver=deliver, validate=validate, enforce_limits=stage.config.get('evidence_limits') != 'log_only')
+            out=folder / 'pages', count=len(stage.data.frames), shown=[],
+            initial_slots=[slots[i:i+4] for i in range(0,len(slots),4)]+[None],
+            deliver=deliver, validate=validate)
         receipt = dict(revision=revision, report=str(report_path), slots=slots)
         write(folder / 'decision.json', review)
         if review['decision'] == 'accept' or (advisory and review['decision']=='blocked'):

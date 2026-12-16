@@ -2,6 +2,9 @@
 
 
 def summarize(row):
+    if 'rows' in row:
+        view = next(iter(row.get('metrics', {}).get('rgb', [])), {})
+        return dict(id=row['id'], view=view, card=None, rows=row['rows'])
     xray = row['producers'].get('xray', {})
     slots = set(xray.get('available_slots', []))
     metrics = row.get('metrics', {})

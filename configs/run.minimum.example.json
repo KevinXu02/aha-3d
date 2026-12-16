@@ -11,6 +11,7 @@
   },
   "minimum": {
     "enabled": true,
+    "rounds": 1,
     "model": "gpt-6.3-astra",
     "reasoning_effort": "high",
     "task_instructions": null,

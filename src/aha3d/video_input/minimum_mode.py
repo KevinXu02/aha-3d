@@ -1,4 +1,4 @@
-"""Calibrated starter scene and one autonomous reconstruction session."""
+"""Calibrated starter scene and one or two independently verified reconstruction sessions."""
 import json
 import os
 from pathlib import Path
@@ -39,21 +39,49 @@ def verify_scene(config, scene, starter_camera, out):
     return read(output)
 
 
-def startup_prompt(context, out, instructions=None):
+def startup_prompt(context, work, index, previous=None, instructions=None):
     root = Path(context['project_root'])
-    docs = root / 'docs/minimum_tools'
-    index = docs / 'INDEX.md'
-    catalog = index.read_text().replace('](./', f']({docs}/')
     rt = context['runtime']
     library = context['reconstruction_script_library']
-    python = quote(rt['python'])
-    helper = f"PYTHONPATH={quote(str(root / 'src'))} {python} -m aha3d.video_input.reconstruction_scripts"
-    return f"""Reconstruct the photographed room as an editable, physically lit Blender scene. Work in {out / 'work'}.
-Open {context['starter_scene']} read-only. Save the final scene to {out / 'work/scene.blend'}.
-Preserve the calibrated camera, resolution, timing and metric units. Use aha3d.blender.semantics.tag_root
-for instance_id and semantic_class. Pack all external textures with bpy.ops.file.pack_all().
-No linked libraries, whole-photo projections, composited source images or view-dependent cheats.
-Compare multiple source and render pairs, refine visible defects and report limitations. Preserve all inputs.
+    work = Path(work)
+    out = work.parent
+    if index == 0:
+        task = f"""Build a complete room starting from {context['starter_scene']} (read-only).
+Survey the photos and measurements, build the shell, then large furniture and named supports.
+In each zone add loose props as independent roots. Orient and size before grounding. Check individual
+feet, mounts and lead ends. Audit the whole room, repair collisions and compare matched wide and detail
+views before packing. Keep editable construction scripts in {work / 'construction'}."""
+    else:
+        task = f"""Refine the complete room. Read-only inputs include {previous['scene']},
+{Path(previous['scene']).parent / 'construction'}, {previous['report']} and the original references.
+Save a separate working copy. Inventory missing small objects by zone from close-ups. Split independent
+items into top-level roots preserving world transforms. Recompute the baseline after regrouping.
+Repair every penetration and support flag over 3 mm and inspect unresolved crossings and manifold
+defects. Aim for gaps and penetrations below 3 mm. Polish silhouettes, local textures and shared lighting.
+Reopen and compare identical views, all for short sequences (including 27 views), otherwise representatives
+plus affected close-ups. Check common-ray depth and matched RGB regressions wherever available."""
+    return f"""Round {index}. Work in {work}. Save the final editable scene at {work / 'scene.blend'}.
+Host Python:
+from aha3d.video_input.survey import Survey
+s = Survey.open("../context.json")
+views = s.representatives()  # best_views, sample, rectify and sections in the catalog
+# Native pixels: s.project(slot, xyz), s.triangulate({{slot: (u, v), ...}}) across 2+ views.
+Blender (add {root / 'src'} to sys.path):
+from aha3d.blender.grounding import place_on_support, flush_to_wall, part_clearance, support_height
+from aha3d.blender.room_audit import audit_room
+place_on_support(remote, table, surfaces=[tabletop])  # world Z
+flush_to_wall(outlet, wall, inward_world_normal)
+# Build supports before pillow_craft or cloth_drape. Recheck with audit_room(scene).
+Catalog: {root / 'docs/minimum_tools/INDEX.md'}
+{task}
+
+Preserve calibrated camera keys, resolution, timing and metric units. Keep the Empty returned by
+aha3d.blender.semantics.tag_root with instance_id and semantic_class. Use physical lighting.
+Pack all textures with bpy.ops.file.pack_all(). No linked libraries, whole-photo projections,
+composited source images or view-dependent cheats. Preserve inputs and report unresolved defects.
+For geometry, aha3d.video_input.quick_review.Review("../context.json", "scene.blend", "inspect", before=None)
+offers depth_table(), xray_view(slot), inspect_objects(roots_or_bbox), suggest_fit(roots). + farther / − nearer.
+Reopen after saves. Appearance helpers: delight, window_screens, floor_measure, score_views (matched RGB), selective_fit.
 Tool config = {out / 'context.json'}
 Flat runtime = {out / 'runtime.json'}
 Frames = {context['frames']}
@@ -63,16 +91,65 @@ Reference = {context.get('reference')}
 <ROOT>={root}
 <PYTHON>={rt['python']}
 <BLENDER>={rt['blender']}
-Built-ins = {root / 'tools/reconstruction_scripts'}/
 AHA3D_SCRIPT_LIBRARY={library}
-Search the 14 built-ins and shared helpers from other runs before writing scripts. Add --query 'keywords' to filter.
-{helper} list --library {quote(library)}
-{helper} run --python {python} --script {quote(str(root / 'tools/reconstruction_scripts/reference_views.py'))} --spec views.json --out views
-Treat published code as read-only. Publish reusable improvements with --share "purpose and improvement".
-Read a linked category only when needed. Catalog from {index}
-
-{catalog}
+Search built-ins and shared helpers before writing scripts. Read published code only.
+{quote(rt['python'])} -m aha3d.video_input.reconstruction_scripts list --library {quote(library)}
+Use the catalog GPU launcher for custom GPU workers. Publish reusable improvements with --share.
 {instructions or ''}"""
+
+
+def _usage(logs):
+    try:
+        usage = run_usage(logs)
+    except (OSError, ValueError):
+        usage = {}
+    if usage.get('calls'):
+        return usage
+    return turn_usage(event for log in logs for event in events(log))
+
+
+def run_round(config, context, work, index, previous, deadline):
+    started = time.monotonic()
+    folder = work.parent / f'round{index}'
+    if folder.exists():
+        # Owned process logs are exclusive. Preserve the interrupted attempt for diagnosis.
+        archive = folder.with_name(f'round{index}.failed-{time.time_ns()}')
+        folder.rename(archive)
+        if work.exists():
+            work.rename(archive / 'work')
+    folder.mkdir()
+    work.mkdir(exist_ok=True)
+    prompt = startup_prompt(context, work, index, previous, config.get('task_instructions'))
+    (folder / 'prompt.txt').write_text(prompt)
+    log, report = folder / 'trace.jsonl', folder / 'report.md'
+    root = Path(context['project_root'])
+    library, rt = context['reconstruction_script_library'], context['runtime']
+    cmd = ['codex', 'exec', '--skip-git-repo-check', '--model', config['model'],
+           '-c', 'model_reasoning_effort=' + json.dumps(config['reasoning_effort']),
+           '-c', 'project_doc_max_bytes=0', '--sandbox', 'danger-full-access', '--json',
+           '--output-last-message', str(report), '-']
+    env = dict(os.environ, AHA3D_SCRIPT_LIBRARY=str(library), PYTHONPATH=str(root / 'src'),
+               AHA3D_PYTHON=rt['python'], AHA3D_BLENDER=rt['blender'])
+    timeout = None
+    if deadline is not None:
+        timeout = deadline - time.time()
+        if timeout <= 0:
+            raise TimeoutError(f'Minimum Mode deadline reached before round {index}')
+        env['AHA3D_DEADLINE_UNIX'] = str(deadline)
+    receipt = owned_process.run(cmd, log, cwd=work, env=env, timeout=timeout, prompt=prompt)
+    if receipt['returncode']:
+        raise RuntimeError(f"Minimum Mode round {index} agent exited with {receipt['returncode']}, see {log}")
+
+    scene = work / 'scene.blend'
+    verification = verify_scene(config, scene, context['starter_camera'], folder)
+    if index == 0 and config.get('rounds') == 2:
+        scene.chmod(scene.stat().st_mode & ~0o222)
+    result = dict(index=index, scene=str(scene), scene_file=file_record(scene), work=str(work),
+                  prompt=str(folder / 'prompt.txt'), trace=str(log), report=str(report),
+                  verification=verification, verification_path=str(folder / 'verification.json'),
+                  seconds=time.monotonic()-started, usage=_usage([log]))
+    write(folder / 'result.json', result)
+    return result
 
 
 def run(config, out, root):
@@ -101,36 +178,32 @@ def run(config, out, root):
             context[key] = str(Path(config[key]).resolve())
     write(out / 'context.json', context)
     write(out / 'runtime.json', rt)
-    work = out / 'work'
-    work.mkdir(exist_ok=True)
-    prompt = startup_prompt(context, out, config.get('task_instructions'))
-    (out / 'prompt.txt').write_text(prompt)
-    log, report = out / 'trace.jsonl', out / 'report.md'
-    cmd = ['codex', 'exec', '--skip-git-repo-check', '--model', config['model'],
-           '-c', 'model_reasoning_effort=' + json.dumps(config['reasoning_effort']),
-           '-c', 'project_doc_max_bytes=0', '--sandbox', 'danger-full-access', '--json',
-           '--output-last-message', str(report), '-']
-    env = dict(os.environ, AHA3D_SCRIPT_LIBRARY=str(library), PYTHONPATH=str(root / 'src'),
-               AHA3D_PYTHON=rt['python'], AHA3D_BLENDER=rt['blender'])
+    count = config.get('rounds', 1)
     timeout = owned_process.capped(config.get('timeout_seconds'))
-    if timeout is not None:
-        env['AHA3D_DEADLINE_UNIX'] = str(time.time() + timeout)
-    receipt = owned_process.run(cmd, log, cwd=work, env=env, timeout=timeout, prompt=prompt)
-    if receipt['returncode']:
-        raise RuntimeError(f"Minimum Mode agent exited with {receipt['returncode']}, see {log}")
+    deadline = None if timeout is None else time.time() + timeout
+    rounds = []
+    for index in range(count):
+        work = out / ('work' if index == count-1 else 'work_round0')
+        saved_round = out / f'round{index}/result.json'
+        try:
+            if saved_round.exists():
+                row = read(saved_round)
+                if file_record(row['scene']) != row['scene_file']:
+                    raise ValueError(f'Verified Minimum Mode round {index} scene changed')
+            else:
+                row = run_round(config, context, work, index, rounds[-1] if rounds else None, deadline)
+        except BaseException as error:
+            write(out / f'round{index}/failure.json', dict(round=index, error=str(error)))
+            raise
+        rounds.append(row)
 
-    scene = work / 'scene.blend'
-    verification = verify_scene(config, scene, camera, out)
-    try:
-        usage = run_usage([log])
-    except (OSError, ValueError):
-        usage = {}
-    if not usage.get('calls'):
-        usage = turn_usage(events(log))
+    final = rounds[-1]
     result = dict(mode='minimum', model=config['model'], reasoning_effort=config['reasoning_effort'],
-                  scene=str(scene), scene_file=file_record(scene), starter_scene=str(starter),
-                  verification=verification, usage=usage, seconds=time.monotonic() - started,
-                  trace=str(log), report=str(report), accepted=False, formal_acceptance=False,
+                  scene=final['scene'], scene_file=final['scene_file'], starter_scene=str(starter),
+                  verification=final['verification'],
+                  usage=final['usage'] if count == 1 else _usage([Path(r['trace']) for r in rounds]),
+                  rounds=rounds, seconds=time.monotonic()-started,
+                  trace=final['trace'], report=final['report'], accepted=False, formal_acceptance=False,
                   source_fidelity='unaccepted')
     write(result_path, result)
     return result

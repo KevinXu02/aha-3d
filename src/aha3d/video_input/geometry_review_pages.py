@@ -5,15 +5,12 @@ JPEGs never replace source RGB, object crops or lossless depth residual artifact
 Every declared object belongs to at least one acknowledged page, including objects
 whose source agreement is explicitly unknown. No missing file is silently skipped.
 """
-from io import BytesIO
 import json
 from pathlib import Path
 
+from aha3d.engine.evidence import MAX_BYTES, MAX_IMAGES, MAX_PIXELS, describe, display, pages
 from aha3d.io import file_record, read, write
 
-MAX_IMAGES = 4
-MAX_OBJECT_IMAGES = 8
-MAX_BYTES = 6_000_000
 VERSION = 1
 
 
@@ -70,7 +67,7 @@ def _overviews(evidence):
     return sorted(found, key=order)
 
 
-def _tiles(path, out, prefix, max_bytes):
+def _tiles(path, out, prefix, max_bytes, *, overlay):
     """Attach a complete bounded overview, splitting only for a smaller byte budget."""
     from PIL import Image
 
@@ -78,19 +75,13 @@ def _tiles(path, out, prefix, max_bytes):
     records = []
     with Image.open(path) as source:
         width, height = source.size
-        record = dict(path=str(path), source=str(path), source_size=[width, height],
-                      box_xyxy=[0, 0, width, height], size=[width, height], file=file_record(path))
-        if (source.format in ('JPEG', 'PNG') and source.mode in ('RGB', 'RGBA', 'L')
-                and record['file']['size'] <= max_bytes):
-            return [record]
 
         def save(box):
-            panel = source.crop(box).convert('RGB')
-            stream = BytesIO()
-            panel.save(stream, format='JPEG', quality=92, subsampling=0)
-            payload = stream.getvalue()
-            x0, y0, x1, y1 = box
-            if len(payload) > max_bytes:
+            target = out / ('%s_%03d.jpg' % (prefix, len(records)+1))
+            preview = display(source.crop(box), target, overlay=overlay)
+            info = describe(preview)
+            if info['bytes'] > max_bytes:
+                x0, y0, x1, y1 = box
                 if x1-x0 <= 1 and y1-y0 <= 1:
                     raise ValueError('Image cannot fit the attachment byte budget: ' + str(path))
                 if x1-x0 >= y1-y0:
@@ -102,10 +93,8 @@ def _tiles(path, out, prefix, max_bytes):
                     save((x0, y0, x1, middle))
                     save((x0, middle, x1, y1))
                 return
-            target = out / ('%s_%03d.jpg' % (prefix, len(records)+1))
-            target.write_bytes(payload)
-            records.append(dict(record, path=str(target), box_xyxy=list(box),
-                                size=list(panel.size), file=file_record(target)))
+            records.append(dict(path=preview, source=str(path), source_size=[width, height],
+                                box_xyxy=list(box), size=[info['width'], info['height']], file=file_record(preview)))
 
         save((0, 0, width, height))
     return records
@@ -120,93 +109,68 @@ def native_record(path):
                 box_xyxy=[0, 0, width, height], size=[width, height], file=file_record(path))
 
 
-def source_pages(items, out, *, enforce_limits=True):
-    """Pack labeled source photos and overviews with their original coordinate bounds."""
-    out = Path(out)
-    out.mkdir(parents=True, exist_ok=True)
-    if not enforce_limits:
-        page = [dict(native_record(path), slot=slot) for slot, path in items]
-        if page:
-            yield page
-        return
-    page, size = [], 0
+def source_pages(items, out):
+    records = []
     for i, (slot, path) in enumerate(items):
-        for record in _tiles(path, out, 'source_%03d' % i, MAX_BYTES):
-            n = record['file']['size']
-            if len(page) == MAX_IMAGES or size + n > MAX_BYTES:
-                yield page
-                page, size = [], 0
-            page.append(dict(record, slot=slot))
-            size += n
-    if page:
-        yield page
+        row = native_record(path)
+        target = Path(out)/f'source_{i}.jpg'
+        preview = str(target.resolve()) if target.exists() else display(path, target)
+        info = describe(preview)
+        records.append(dict(row, slot=slot, path=preview, size=[info['width'],info['height']]))
+    yield from pages(records)
 
 
 def with_view_requests(ask, name, prompt, schema, images, *, out, count, shown, deliver, validate,
-                       initial_limit=MAX_IMAGES, enforce_limits=True):
-    """Allow any unseen source slot and page its evidence in the same decision thread."""
-    from aha3d.engine.decision import BOOLEAN, INTEGER, array, strict_object
-    from aha3d.video_input.fixed_selection import request_views
+                       initial_slots=None, supplied=None):
+    """Offer bounded pages on ordinary decisions. Never require a read acknowledgement."""
+    from aha3d.engine.decision import INTEGER, array, strict_object
+    from .fixed_selection import request_views
+    from copy import deepcopy
 
     schema = strict_object({**schema['properties'], 'request_slots': array(INTEGER)})
     seen = set(shown)
-
-    def send(items, description, label):
-        if not items:
-            raise ValueError('Requested source evidence was not produced')
-        for i, page in enumerate(source_pages(items, Path(out) / label)):
-            attachments = [record['path'] for record in page]
-            labels = [dict(slot=r['slot'], image=Path(r['source']).name, pixel_box=r['box_xyxy'])
-                      for r in page]
-            detail = description if isinstance(description, str) else description(
-                list(dict.fromkeys(row['slot'] for row in page if row['slot'] is not None)))
-
-            def acknowledge(value):
-                if value.get('inspected') is not True:
-                    raise ValueError('Inspect the requested view page before continuing')
-                return value
-
-            received = ask(f'{label}_{i:03d}',
-                           'Inspect and acknowledge this requested evidence page. '
-                           + detail + '\n' + json.dumps(labels, separators=(',', ':')),
-                           strict_object(dict(inspected=BOOLEAN)), images=attachments, validate=acknowledge)
-            acknowledge(received)
-
-    if enforce_limits and (len(images) > initial_limit or sum(
-            Path(p).stat().st_size for p in images) > MAX_BYTES):
-        send([(None, path) for path in images], '', f'{name}_initial')
-        images = []
+    items = list(zip(initial_slots or [None]*len(images), images, strict=True))
+    transforms = {}
+    description = ''
     step = 0
-    detail = ''
     while True:
-        def checked(value):
-            requested = request_views(value.get('request_slots', []), count)
-            return value if requested else validate(value)
-
         call = name if not step else f'{name}_more_{step:03d}'
-        instructions = (
-            f'\nIf more evidence is needed, put any source slots (including previously viewed slots) from 0 through {count - 1} in '
-            'request_slots. Requested views are delivered in pages before your decision. '
-            'Use request_slots=[] to submit the final decision. '
-            'Slots already supplied in this decision: ' + json.dumps(sorted(seen)))
-        text = prompt if not step else ('Continue the same decision using the acknowledged views.' if enforce_limits
-                                        else 'Continue the same decision using these newly attached views.\n' + detail)
-        answer = ask(call, text + instructions, schema, images=images, validate=checked)
+        folder = Path(out)/call
+        page = next(source_pages(items, folder), [])
+        write(folder/'page.json', page)
+        slots = [slot for r in page for slot in (r['slot'] if isinstance(r['slot'], list) else [r['slot']])
+                 if slot is not None]
+        seen.update(slots)
+        transforms.update({r['slot']:r for r in page if isinstance(r['slot'], int)})
+        remaining = [s for s,_ in items[len(page):] if s is not None]
+        detail = description if isinstance(description, str) else description(slots)
+        labels = [dict(image=i+1, slot=r['slot'], preview=r['size'], native=r['source_size'])
+                  for i,r in enumerate(page)]
+        text = (prompt if not step else 'Continue the same decision.')+'\n'+detail
+        text += ('\nImages '+json.dumps(labels)+'. Available additional slots '+json.dumps(remaining)
+                 +f'. Request any slots 0..{count-1} via request_slots, or [] to decide. Seen '+json.dumps(sorted(seen))
+                 +'. Use displayed preview pixels for photo_boxes on shown slot photos and native pixels for other slots.')
+        def checked(value):
+            if request_views(value.get('request_slots', []), count):
+                return value
+            result = deepcopy(value)
+            for obj in result.get('objects', []):
+                for box in obj.get('photo_boxes', []):
+                    row = transforms.get(box['slot'])
+                    if row:
+                        coords = box['bbox_xyxy']
+                        if len(coords) != 4 or any(not 0 <= v <= limit for v, limit in zip(coords, row['size']*2)):
+                            raise ValueError(f"{obj['id']} slot {box['slot']}: bbox_xyxy needs four pixels inside preview {row['size']}")
+                        box['bbox_xyxy'] = [round(v*a/b) for v,a,b in zip(coords, row['source_size']*2, row['size']*2)]
+            return validate(result)
+        answer = ask(call, text, schema, images=[r['path'] for r in page], validate=checked)
+        if supplied is not None:
+            supplied.update(slots)
         requested = request_views(answer.get('request_slots', []), count)
         if not requested:
-            return validate(answer)
+            return answer
         items, description = deliver(requested)
         step += 1
-        if enforce_limits:
-            send(items, description, f'{name}_views_{step:03d}')
-            images = []
-        else:
-            records = [dict(native_record(path), slot=slot) for slot, path in items]
-            images = [record['path'] for record in records]
-            detail = description if isinstance(description, str) else description(requested)
-            detail += '\n' + json.dumps([dict(image=i+1, slot=r['slot'], pixel_box=r['box_xyxy'])
-                                         for i, r in enumerate(records)], separators=(',', ':'))
-        seen.update(requested)
 
 
 def _object_text(row):
@@ -242,8 +206,8 @@ OBJECT_FEATURE_TEXT = OBJECT_TEXT.replace(
     'with no depth test (per-object feature-edge X-ray).')
 
 
-def prepare_pages(evidence, out, *, max_images=MAX_OBJECT_IMAGES, max_bytes=MAX_BYTES,
-                  max_objects=MAX_OBJECT_IMAGES, enforce_limits=True):
+def prepare_pages(evidence, out, *, max_images=MAX_IMAGES, max_bytes=MAX_BYTES,
+                  max_objects=MAX_IMAGES, enforce_limits=True):
     """Return page dicts and persist ``out/manifest.json`` for exact resumability.
 
     Each page has page_id, role, object_ids, images, text, image_records,
@@ -251,13 +215,12 @@ def prepare_pages(evidence, out, *, max_images=MAX_OBJECT_IMAGES, max_bytes=MAX_
     required_page_ids, complete object_pages coverage and original file metadata.
     Optional evidence.source_images rows {slot, source_frame, path} add bounded views of
     source photos for inventory review, deduplicated by resolved source path.
-    Bounds apply to encoded file bytes before base64 (at most 8 MB after base64
-    at the default 6 MB raw limit), never to decoded RGBA memory. A changed input,
+    Bounds apply to preview pixels and encoded file bytes before base64. A changed input,
     bound or prepared file invalidates resume explicitly; use a distinct output.
     """
-    if enforce_limits and (not 1 <= max_images <= MAX_OBJECT_IMAGES or not 0 < max_bytes <= MAX_BYTES
-            or not 1 <= max_objects <= MAX_OBJECT_IMAGES):
-        raise ValueError('Object pages require 1-8 images/objects and at most 6,000,000 raw bytes')
+    if enforce_limits and (not 1 <= max_images <= MAX_IMAGES or not 0 < max_bytes <= MAX_BYTES
+            or not 1 <= max_objects <= MAX_IMAGES):
+        raise ValueError(f'Expected 1-{MAX_IMAGES} images/objects and at most {MAX_BYTES} encoded bytes')
     out = Path(out).resolve()
     rows = _rows(evidence)
     overviews = _overviews(evidence)
@@ -289,13 +252,14 @@ def prepare_pages(evidence, out, *, max_images=MAX_OBJECT_IMAGES, max_bytes=MAX_
     def append(role, identity, row, record=None, image_role=None):
         nonlocal current
         size = record['file']['size'] if record else 0
-        image_limit = max_images if role == 'objects' else min(max_images, MAX_IMAGES)
+        pixels = record['size'][0] * record['size'][1] if record else 0
         new_object = identity is not None and (current is None or identity not in current['object_ids'])
         if (current is None or current['role'] != role or
-            (enforce_limits and record and (len(current['images']) >= image_limit or current['raw_bytes']+size > max_bytes)) or
+            (enforce_limits and record and (len(current['images']) >= max_images
+                or current['raw_bytes'] + size > max_bytes or current['pixels'] + pixels > MAX_PIXELS)) or
             (enforce_limits and new_object and len(current['object_ids']) >= max_objects)):
             current = dict(page_id='geometry_%03d' % (len(pages)+1), role=role, object_ids=[], images=[],
-                           image_records=[], raw_bytes=0, object_rows=[], image_files={})
+                           image_records=[], pixels=0, raw_bytes=0, object_rows=[], image_files={})
             pages.append(current)
         if identity is not None and identity not in current['object_ids']:
             current['object_ids'].append(identity)
@@ -306,14 +270,18 @@ def prepare_pages(evidence, out, *, max_images=MAX_OBJECT_IMAGES, max_bytes=MAX_
             current['image_records'].append(record)
             current['image_files'][record['path']] = record['file']
             current['raw_bytes'] += size
+            current['pixels'] += pixels
 
     for index, (path, role) in enumerate(overviews):
-        for record in (_tiles(path, image_out, 'overview_%03d' % index, max_bytes) if enforce_limits else [native_record(path)]):
+        overlay = any(label in role.lower() for label in ('x-ray', 'contour', 'section'))
+        for record in (_tiles(path, image_out, 'overview_%03d' % index, max_bytes, overlay=overlay)
+                       if enforce_limits else [native_record(path)]):
             kind = 'feature_xray' if role.lower().startswith('feature-edge x-ray') else 'room_depth'
             append(kind, None, None, record, role)
     for index, row in enumerate(rows):
         if row.get('row'):
-            for record in (_tiles(row['row'], image_out, 'object_%03d' % index, max_bytes) if enforce_limits else [native_record(row['row'])]):
+            for record in (_tiles(row['row'], image_out, 'object_%03d' % index, max_bytes, overlay=True)
+                           if enforce_limits else [native_record(row['row'])]):
                 append('objects', row['id'], row, record, 'Object %s / source-clay-Xray row' % row['id'])
         else:
             append('objects', row['id'], row)
@@ -332,7 +300,7 @@ def prepare_pages(evidence, out, *, max_images=MAX_OBJECT_IMAGES, max_bytes=MAX_
     write(receipt, dict(schema_version=VERSION, binding=binding, pages=pages,
                         required_page_ids=[p['page_id'] for p in pages], object_pages=object_pages,
                         original_files=source_files, limits=dict(mode='enforced' if enforce_limits else 'log_only', max_images=max_images, max_objects=max_objects,
-                            room_max_images=min(max_images, MAX_IMAGES), max_bytes=max_bytes),
+                            max_pixels=MAX_PIXELS, max_bytes=max_bytes),
                         policy='Every page and every listed object must be acknowledged before a consolidated decision'))
     return pages
 

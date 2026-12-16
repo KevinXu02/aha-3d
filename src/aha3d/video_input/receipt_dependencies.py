@@ -19,8 +19,17 @@ def candidate_files(path):
     return files
 
 
+def review_paths(details, data):
+    info = read(details)
+    here = Path(__file__).parent
+    return [details, data.frames_path, data.cameras_path, here/'quick_review.py',
+            here.parent/'blender/room_probe.py', here.parent/'blender/placement_check.py',
+            *info['inputs'], *(item['path'] for item in info['images'])]
+
+
 def depth_paths(result):
     paths = [result.get('report')]
+    paths.extend(row['path'] if isinstance(row, dict) else row for row in result.get('roi_images', []))
     paths.extend(row.get('residuals') for row in result.get('frames', []))
     for panel in result.get('panels', {}).values():
         paths.extend([panel.get('image'), panel.get('ranked_image'), panel.get('regions')])
@@ -47,6 +56,8 @@ def diagnostics(result, plan, folder, data):
     xray_receipts = set()
     for row in result['objects']:
         paths.extend([row['details'], *row['images']])
+        if row.get('review'):
+            paths.extend(review_paths(row['review'], data))
         paths.extend(image['path'] for image in row.get('evidence_catalog', []))
         for recipe in row.get('zoom_recipes', []):
             if recipe.get('xray'):
