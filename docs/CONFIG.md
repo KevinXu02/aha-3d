@@ -25,7 +25,7 @@ aha3d run --config runs/my_room/run.json
 
 ## Minimum Mode
 
-Copy [run.minimum.example.json](../configs/run.minimum.example.json) and set a fresh output path.
+Copy [run.minimum.example.json](https://github.com/KevinXu02/aha-3d/blob/v1.1/configs/run.minimum.example.json) and set a fresh output path.
 Supply a prepared `input.pi3x` or `input.frames` and `input.cameras`. A reference cloud and predictions
 are optional. An explicit `input.reference` must exist. SAM3 is optional unless using text masks or
 extracting window or blind masks. See the [tool index](minimum_tools/INDEX.md) for dependencies.

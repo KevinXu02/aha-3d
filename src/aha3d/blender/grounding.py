@@ -10,6 +10,8 @@ from .placement_check import evaluated_parts, geometry_parts, tree
 
 
 def _parts(selection, depsgraph):
+    if selection is None:
+        raise ValueError('Selection must not be None')
     if isinstance(selection, (str, bpy.types.Object)):
         selection = [selection]
     return list(evaluated_parts(bpy.context.scene, selection, depsgraph=depsgraph))
@@ -17,6 +19,8 @@ def _parts(selection, depsgraph):
 
 def support_height(support, xy, depsgraph=None):
     """Highest evaluated surface at world XY, in metres."""
+    if depsgraph is None:
+        depsgraph = bpy.context.evaluated_depsgraph_get()
     heights = []
     for part in _parts(support, depsgraph):
         start = Vector((*xy, part['v'][:, 2].max() + .001))
@@ -26,57 +30,84 @@ def support_height(support, xy, depsgraph=None):
     return max(heights, default=None)
 
 
-def _edges(part, faces):
-    for face in faces:
-        a, b, c = map(Vector, part['v'][face])
-        yield a, b
-        yield b, c
-        yield c, a
+def _edges(part):
+    """Unique undirected segments and their world bounds."""
+    if 'edges' not in part:
+        f = part['f']
+        indices = np.stack((f, np.roll(f, -1, axis=1)), axis=-1).reshape(-1, 2)
+        segments = part['v'][np.unique(np.sort(indices, axis=1), axis=0)]
+        part['edges'] = segments, segments.min(1), segments.max(1)
+    return part['edges']
+
+
+def _box_distance_sq(lo, hi, other_lo, other_hi):
+    gap = np.maximum(0, np.maximum(lo - other_hi, other_lo - hi))
+    return np.einsum('...i,...i->...', gap, gap)
 
 
 def _closest(a, b, overlaps):
-    """Surface minima occur at intersections, vertex/face or edge/edge pairs."""
+    """Unsigned surface separation from crossings, vertex/face and edge/edge minima."""
     best = float('inf'), None, None
     for src, dst, reverse in ((a, b, False), (b, a, True)):
         bvh = tree(dst)
-        if overlaps:
-            face = src['f'][overlaps[0][int(reverse)]]
-            for p, q in _edges(src, [face]):
+        for pair in overlaps:
+            face = src['f'][pair[int(reverse)]]
+            x, y, z = map(Vector, src['v'][face])
+            for p, q in ((x, y), (y, z), (z, x)):
                 hit = bvh.ray_cast(p, q-p, (q-p).length)[0]
                 if hit is not None:
                     return 0., hit, hit
-        for p in map(Vector, src['v']):
+        for p in map(Vector, src['surface']):
             q, _, _, distance = bvh.find_nearest(p)
             if distance == 0:
                 return 0., p, p
             if distance is not None and distance < best[0]:
                 best = (distance, q, p) if reverse else (distance, p, q)
-    # A closer edge must meet the sphere around this segment's midpoint.
-    for p, q in _edges(a, a['f']):
-        radius = (q-p).length * .5 + best[0]
-        for _, _, i, _ in tree(b).find_nearest_range((p+q)*.5, radius):
-            for r, s in _edges(b, [b['f'][i]]):
-                points = intersect_line_line(p, q, r, s)
-                if points:
-                    x, y = points
-                    if (x-p).dot(x-q) <= 0 and (y-r).dot(y-s) <= 0 and (x-y).length < best[0]:
-                        best = (x-y).length, x, y
+    # Only interior edge pairs can improve on the vertex/face minimum.
+    edges, lo, hi = _edges(a)
+    candidates = np.flatnonzero(_box_distance_sq(lo, hi, b['lo'], b['hi']) < best[0]**2)
+    if not len(candidates):
+        return best
+    other, other_lo, other_hi = _edges(b)
+    for i in candidates:
+        p, q = map(Vector, edges[i])
+        lower = _box_distance_sq(lo[i], hi[i], other_lo, other_hi)
+        for j in np.flatnonzero(lower < best[0]**2):
+            r, s = map(Vector, other[j])
+            points = intersect_line_line(p, q, r, s)
+            if points:
+                x, y = points
+                if (x-p).dot(x-q) <= 0 and (y-r).dot(y-s) <= 0 and (x-y).length < best[0]:
+                    best = (x-y).length, x, y
     return best
 
 
 def part_clearance(subject, target, depsgraph=None):
-    """Closest evaluated points in world metres and total overlapping triangle pairs."""
+    """Unsigned surface separation in world metres and triangle crossings.
+
+    Enclosed surfaces can have positive separation. Selecting a shared original
+    includes all its visible instances.
+    """
+    if depsgraph is None:
+        depsgraph = bpy.context.evaluated_depsgraph_get()
     subjects, targets = _parts(subject, depsgraph), _parts(target, depsgraph)
+    for part in subjects + targets:
+        v = part['surface'] = part['v'][np.unique(part['f'])]
+        part['lo'], part['hi'] = v.min(0), v.max(0)
     result = dict(min_distance_m=None, subject_mesh=None, target_mesh=None,
                   subject_point=None, target_point=None, triangle_crossings=0)
     for a in subjects:
         for b in targets:
-            overlaps = tree(a).overlap(tree(b))
+            lower = _box_distance_sq(a['lo'], a['hi'], b['lo'], b['hi'])
+            current = result['min_distance_m']
+            if current is not None and lower > current**2:
+                continue
+            overlaps = tree(a).overlap(tree(b)) if lower == 0 else []
             result['triangle_crossings'] += len(overlaps)
-            if result['min_distance_m'] == 0:
+            if current == 0:
                 continue
             distance, p, q = _closest(a, b, overlaps)
-            if p is not None and (result['min_distance_m'] is None or distance < result['min_distance_m']):
+            if p is not None and (current is None or distance < current):
                 result.update(min_distance_m=distance, subject_mesh=a['name'], target_mesh=b['name'],
                               subject_point=list(p), target_point=list(q))
     return result

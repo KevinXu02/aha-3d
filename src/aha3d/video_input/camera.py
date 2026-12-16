@@ -138,13 +138,14 @@ def current_camera(scene, size=None):
     return np.asarray(K), c2w
 
 
-def set_frame(scene, frame):
+def set_frame(scene, frame, *, subframe=0.0):
     """Apply recorded K too: Blender render pixel aspect is not animatable."""
-    scene.frame_set(frame)
+    scene.frame_set(frame, subframe=subframe)
     cam = scene.camera
     if cam is None or not cam.get('source_calibration_json') or cam.get('source_video_view_frame') is not None:
         return
     records = json.loads(cam['source_calibration_json'])
+    frame += subframe
     times = [r['frame'] for r in records]
     upper = min(int(np.searchsorted(times, frame)), len(times) - 1)
     lower = max(0, upper - 1)

@@ -125,7 +125,7 @@ Use --candidate with scratch_candidate to check its contacts. Raw helpers remain
                      'once with {"cell_id": "N", "yield_time_ms": 1800000}, using the returned cell ID '
                      'for N. Call wait again only if it reports the cell is still running. '
                      'Never detach, relaunch, or poll with short yields, sleep, ps or tail. '
-                     'Read NEW_OUTPUT.runner.log on helper failure.')
+                     'On failure, read NEW_OUTPUT.runner.log for run or NEW_OUTPUT/build.log for scratch_build.')
     instructions += '\nEXECUTION CONTEXT: ' + json.dumps(dict(project_root=str(root), config_file=str(context_file) if context_file else None, script_library=str(library),
         blender=runtime.get('blender'), python=python, builtin_scripts=str(builtin_dir)))
     if entry := native_render_entry(config, root):

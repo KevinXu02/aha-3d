@@ -216,18 +216,30 @@ class Survey(ViewSearch):
 
     def triangulate(self, observations):
         """Least-squares intersection of native-pixel rays, with errors by slot."""
-        views = (observations if isinstance(observations, dict) else
-                 {slot: (u, v) for slot, u, v in observations})
+        rows = observations.items() if isinstance(observations, dict) else (
+            (slot, (u, v)) for slot, u, v in observations)
+        views = {}
+        for slot, (u, v) in rows:
+            if isinstance(slot, (float, np.floating)) and slot.is_integer():
+                slot = int(slot)
+            if isinstance(slot, bool) or not isinstance(slot, (int, np.integer)):
+                raise ValueError('Camera slot must be an integer')
+            slot = int(slot)
+            if slot in views and views[slot] != (u, v):
+                raise ValueError(f'Conflicting observations for slot {slot}')
+            views[slot] = (u, v)
         if len(views) < 2:
             raise ValueError('Triangulation needs at least two distinct views')
         origins, directions = np.array([self._ray(i, uv) for i, uv in views.items()]).transpose(1, 0, 2)
+        if np.all(origins == origins[0]):
+            raise ValueError('Coincident camera centers cannot determine depth')
         directions /= np.linalg.norm(directions, axis=1, keepdims=True)
         # Project residuals onto the plane perpendicular to each sight line.
         planes = np.eye(3) - directions[:, :, None] * directions[:, None, :]
         rhs = (planes @ origins[..., None]).ravel()
-        world, _, rank, _ = np.linalg.lstsq(planes.reshape(-1, 3), rhs, rcond=None)
-        if rank < 3:
-            raise ValueError('Parallel rays cannot determine depth')
+        world, _, _, singular = np.linalg.lstsq(planes.reshape(-1, 3), rhs, rcond=None)
+        if singular[-1] / singular[0] < 1e-4:
+            raise ValueError('Parallel or nearly parallel rays cannot determine depth')
         ray_errors, reprojection = {}, {}
         for (slot, uv), origin, plane in zip(views.items(), origins, planes):
             pixel = self.project(slot, world)

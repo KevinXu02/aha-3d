@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -19,14 +20,18 @@ def open_scene(path):
     return bpy.context.scene
 
 
-def preview_pairs(scene, frames, out, *, percent=24, samples=8):
-    """Render Survey frame records and pair them in order using AHA3D_PYTHON for Pillow."""
+def preview_pairs(scene, frames, out, *, percent=24, samples=8, python=None):
+    """Render Survey frames and pair them using a host Python with Pillow."""
+    python = python or os.environ.get('AHA3D_PYTHON')
+    if not python or not shutil.which(python):
+        raise RuntimeError('Pass python= or set AHA3D_PYTHON to an executable Python with Pillow')
     frames, out = list(frames), Path(out).resolve()
     r = scene.render
     image = r.image_settings
     raster = r.resolution_x, r.resolution_y, r.resolution_percentage
     settings = image.media_type, image.file_format, image.color_mode, image.color_depth
-    current, filepath, count = scene.frame_current, r.filepath, scene.cycles.samples
+    current, subframe = scene.frame_current, scene.frame_subframe
+    filepath, count = r.filepath, scene.cycles.samples
     try:
         image.media_type = 'IMAGE'
         r.resolution_percentage = percent
@@ -36,13 +41,13 @@ def preview_pairs(scene, frames, out, *, percent=24, samples=8):
         r.resolution_x, r.resolution_y, r.resolution_percentage = raster
         image.media_type, image.file_format, image.color_mode, image.color_depth = settings
         r.filepath, scene.cycles.samples = filepath, count
-        camera.set_frame(scene, current)
+        camera.set_frame(scene, current, subframe=subframe)
 
     jobs = [(str(f['path']), path, f['slot'], str(out / f"pair_{f['slot']}.jpg"), 'Preview')
             for f, path in zip(frames, renders)]
     pair = ('import json, sys\nfrom aha3d.engine.evidence import pair\n'
             'print(json.dumps([pair(*args) for args in json.load(sys.stdin)]))')
-    pairs = subprocess.check_output([os.environ['AHA3D_PYTHON'], '-c', pair],
+    pairs = subprocess.check_output([python, '-c', pair],
                                     input=json.dumps(jobs), text=True,
                                     env=dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[2])))
     return dict(renders=renders, pairs=json.loads(pairs))

@@ -23,7 +23,7 @@ flowchart LR
 - Configure `runtime.sam3` for shell patches and geometry measurements. Minimum Mode can use it for object and window masks. Appearance alone needs no SAM3 setup.
 
 !!! warning "Experimental Parallel Mode (`coverage_mode: "parallel"`)"
-    Parallel coverage dispatch is **experimental** and consumes **significantly more tokens/API cost** than single-agent mode. For parallel runs, **`gpt-6.2-sol` is strongly recommended**.
+    Parallel coverage dispatch is **experimental** and consumes **significantly more tokens/API cost** than single-agent mode. For parallel runs, **`gpt-6.3-astra` is strongly recommended**.
 
 ## Quickstart (CLI)
 

@@ -3,6 +3,7 @@ import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { resolve, extname, sep } from 'node:path'
 import assert from 'node:assert/strict'
+import { roomAt } from '../../../aha3d-showcase-interaction/scripts/runtime/walk.js'
 
 const root = resolve(process.argv[2] ?? 'site'),
   prefix = '/test/demo/'
@@ -135,7 +136,9 @@ try {
       await press('#playMusic')
       await page.waitForFunction(() => !demo.sound.musicState().playing)
     }
-    const results = await page.evaluate(async () => {
+    const [x, , z] = cfg.qa.audio.listener
+    const footstepSend = roomAt(cfg, { x, z }).irSends[0]
+    const results = await page.evaluate(async (footstepSend) => {
       const { cfg, player, parts, lights, actions, sound, slider, update, luminance } = demo
       const check = (v, label) => {
         if (!v) throw Error(label)
@@ -228,7 +231,8 @@ try {
       const step = sound.state().voices.find((v) => v.foot)
       check(
         step &&
-          step.low <= 221 && Math.abs(step.send - 0.03) < 0.001 &&
+          step.low <= 221 &&
+          Math.abs(step.send - footstepSend) < 0.001 &&
           step.position.every((x, i) => Math.abs(x - feet.toArray()[i]) < 0.01),
         'Footstep filter or position',
       )
@@ -246,7 +250,7 @@ try {
       check(!sound.state().errors.length, sound.state().errors.join(', '))
       demo.draw()
       return { deltas, closed, open }
-    })
+    }, footstepSend)
     console.log({ mobile, graphics, initialMusicRequests: 0, ...results })
     if (process.argv[3])
       await page.screenshot({ path: resolve(process.argv[3], mobile ? 'mobile.png' : 'desktop.png') })

@@ -216,42 +216,46 @@ def _page(state, pending, limit, *, deferred=False):
             # Keep reporting missing generated previews when a new receipt displaces a page.
             head = queue[0] if queue else None
             if pending and not deferred and head and head['receipt'] != pending and head['remaining']:
+                owner = head['receipt']
                 preview = Path(head['remaining'][0])
-                if preview.is_relative_to(Path(head['receipt']).parent):
+                if preview.is_relative_to(Path(owner).parent):
                     preview.stat()
-            images, note = _receipt_page(state, queue, pending, limit, deferred)
+            if pending:
+                owner = pending
+                _prioritize_receipt(state, queue, pending)
+            if deferred or not queue:
+                return [], ''.join(notes)
+            owner = queue[0]['receipt']
+            images, note = _receipt_page(queue, limit)
             return images, ''.join(notes) + note
         except FileNotFoundError as error:
-            # Losing a generated preview invalidates the receipt. Never credit its images.
+            # Only recover generated previews of the receipt being accessed.
             if not error.filename or Path(error.filename).suffix.lower() not in ('.png', '.jpg', '.jpeg'):
                 raise
             missing = Path(error.filename).resolve()
-            for path in (queue[0]['receipt'] if queue else None, pending):
-                if path and missing.is_relative_to(Path(path).resolve().parent):
-                    queue[:] = [item for item in queue if item['receipt'] != path]
-                    if pending == path:
-                        pending = state['pending_receipt'] = None
-                    notes.append('\n' + json.dumps(dict(status='unavailable', receipt=path,
-                        reason=f'Missing generated image {missing}. Request fresh evidence.')))
-                    break
-            else:
+            if not missing.is_relative_to(Path(owner).resolve().parent):
                 raise
+            queue[:] = [item for item in queue if item['receipt'] != owner]
+            if pending == owner:
+                pending = state['pending_receipt'] = None
+            notes.append('\n' + json.dumps(dict(status='unavailable', receipt=owner,
+                reason=f'Missing generated image {missing}. Request fresh evidence.')))
 
 
-def _receipt_page(state, queue, pending, limit, deferred):
-    if pending:
-        for i, item in enumerate(queue):
-            if item['receipt'] == pending:
-                queue.insert(0, queue.pop(i))
-                break
-        else:
-            receipt = agent_tools.verify_receipt(pending)
-            prior = state['delivered_receipts'].get(pending, {}).get('images', [])
-            remaining = [p for p in agent_tools.images(receipt) if p not in prior]
-            if remaining or pending not in state['delivered_receipts']:
-                queue.insert(0, dict(receipt=pending, remaining=remaining))
-    if deferred or not queue:
-        return [], ''
+def _prioritize_receipt(state, queue, pending):
+    for i, item in enumerate(queue):
+        if item['receipt'] == pending:
+            queue.insert(0, queue.pop(i))
+            break
+    else:
+        receipt = agent_tools.verify_receipt(pending)
+        prior = state['delivered_receipts'].get(pending, {}).get('images', [])
+        remaining = [p for p in agent_tools.images(receipt) if p not in prior]
+        if remaining or pending not in state['delivered_receipts']:
+            queue.insert(0, dict(receipt=pending, remaining=remaining))
+
+
+def _receipt_page(queue, limit):
     item = queue[0]
     receipt = agent_tools.verify_receipt(item['receipt'])
     images = next(evidence.pages(item['remaining'], limit=limit), [])
@@ -804,6 +808,17 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
 
         main = reviewer = open_conversation('decisions', thread)
         directory = 'decisions'
+
+        def sync_shell(shell):
+            if shell == config.get('_agent_shell'):
+                return
+            if shell is None:
+                config.pop('_agent_shell')
+            else:
+                config['_agent_shell'] = shell
+            for folder in {'decisions', directory}:
+                write(out / folder / 'reconstruction_context.json', dict(config, decision_deadline_unix=deadline))
+
         last_proposal = None
         schema = operation_schema(parallel)
         result = None
@@ -855,20 +870,18 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     revision = session.register(state, seeded, status='valid', reason='Copied seed; camera and ownership verified')
                     revision['copied_from'] = config['initial_candidate']
                     write(state_path,state, compact=True)
-                shell = None
                 preparing = material_feedback is None and (not state['candidates'] or 'source_inventory' not in state)
                 if preparing:
                     shell = prepare_geometry(config, data, state, out, root, reviewer)
-                if shell:
-                    config = dict(config, _agent_shell=shell)
-                    write(out/'decisions/reconstruction_context.json', dict(config, decision_deadline_unix=deadline))
+                    if shell:
+                        sync_shell(shell)
                 if state['candidates'] and not state.get('pending_save'):
                     selected=state.get('active_candidate') or state['candidates'][-1]
-                    selected_record=agent_tools.candidate(selected,data)
+                    selected_record = agent_tools.candidate(selected, data)
+                    sync_shell(selected_record.get('shell_layout'))
                     runtime.refresh_support(config, state, selected_record,
                         out/'source_inventory'/'support'/selected_record['candidate_id'], retry=True, candidate=selected)
                     source_inventory.refresh_views(config, data, state, selected_record, out, retry=True)
-                    if selected_record.get('shell_layout'):config=dict(config,_agent_shell=selected_record['shell_layout'])
                     write(state_path, state, compact=True)
                 # Host entrypoints may reuse preparation without calling our producer.
                 contract = out/'preparation/authoring_contract.json'
@@ -1082,8 +1095,8 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     prompt += '\nMATERIAL RETURN EVIDENCE: ' + json.dumps(dict(path=str(material_feedback), remaining=len(material_remaining)-len(attached)))
                 current=state.get('active_candidate') or (state['candidates'][-1] if state['candidates'] else None)
                 if current:
-                    selected_record=agent_tools.candidate(current,data)
-                    if selected_record.get('shell_layout'):config=dict(config,_agent_shell=selected_record['shell_layout'])
+                    selected_record = agent_tools.candidate(current, data)
+                    sync_shell(selected_record.get('shell_layout'))
                     runtime.refresh_support(config, state, selected_record,
                         out/'source_inventory'/'support'/selected_record['candidate_id'], candidate=current)
                     source_inventory.refresh_views(config, data, state, selected_record, out)

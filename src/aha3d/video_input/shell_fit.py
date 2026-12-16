@@ -546,8 +546,9 @@ def validate_layout(stage, proposal, evidence, clouds):
         checks['capture_camera_clearance'] = shell_camera_checks.clearance(stage.data, layout)
         if not slots:
             slots = shell_validation.review_slots(stage.data, checks)
-            collision_frames = {r['source_frame'] for r in checks['capture_camera_clearance']['collisions']}
-            slots = list(dict.fromkeys([*slots, *[i for i, f in enumerate(stage.data.frames) if f['source_frame'] in collision_frames]]))
+        collision_frames = {r['source_frame'] for r in checks['capture_camera_clearance']['collisions']}
+        implicated = [i for i, f in enumerate(stage.data.frames) if f['source_frame'] in collision_frames]
+        slots = list(dict.fromkeys(slots + implicated))
         folder = out / f'v{revision:02d}'
         images = shell_validation.review_images(stage.data, layout, slots, folder)
         from aha3d.video_input.shell_overview import render as render_overview
