@@ -21,11 +21,18 @@ The skill includes a floor plan hook and a registered scan converter. Give the a
 
 ## Quickstart for users
 
-Follow these three steps for a plugin that runs during reconstruction. If your plugin **replaces Pi3X**, run its converter first and point `input` at the [prepared bundle](#prepared-bundles) instead.
+**Installing a plugin does not enable it.** Enable hooks, tools and guides per scene in `run.json`. Standalone converters need no `run.json` entry. Run them first and point `input` at the [prepared bundle](#prepared-bundles).
 
-### 1. Place or clone the plugin folder
+### 1. Install a plugin or use an external folder
 
-For this example, put a trusted floor plan plugin in `plugins/floorplan/` under the project root. Check that `plugin.json` sits directly inside it. Follow the plugin’s `SKILL.md` for dependencies and input format. Review scripts and licenses first, since plugins run with your permissions.
+Copy a trusted local folder or supply an HTTPS or SSH Git URL. The installer reads the name from `plugin.json` and places a copy in `plugins/<name>/` under the project root.
+
+```bash
+aha3d plugin install ./my-floorplan
+aha3d plugin list
+```
+
+To use an external folder directly, skip installation and set `path` below to its location, such as `~/my-floorplan`. Review scripts and licenses before running the plugin with your permissions. Follow its `SKILL.md` for dependencies and input format.
 
 ### 2. Enable it in your scene
 
@@ -65,7 +72,7 @@ aha3d run --config run.json --dry-run
 
 Look for `plan` in the dry run’s `plugin_plan`. Check the resolved paths, roles and order. Neither command runs the hook. To skip it temporarily, set `"enabled": false` in its entry.
 
-**Uninstall** by removing the entry and folder, then deleting any unused runtime profile. Keep your previous runs.
+**Uninstall** the local copy with `aha3d plugin remove floorplan`. Remove stale entries from `run.json` and unused profiles from `configs/runtime.local.json` by hand. Previous runs and external folders stay intact.
 
 ## Writing a plugin
 

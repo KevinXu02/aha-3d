@@ -1,8 +1,11 @@
 """Local directory plugins for fixed-input reconstruction."""
 from pathlib import Path
 import re
+import shutil
 from string import Template
 import subprocess
+import sys
+from tempfile import TemporaryDirectory
 
 from .io import file_record, read, write, write_frozen
 
@@ -75,6 +78,70 @@ def _manifest(base, files, names, check_exists):
             _require(path.is_file(), f'File not found: {path}')
         spec['records'] = {str(p): file_record(p) for p in sorted(tracked)}
     return spec
+
+
+def install(folder: Path, source: str):
+    local = Path(source)
+    folder.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=folder, prefix='.install-') as tmp:
+        stage = Path(tmp).resolve()
+        if local.is_dir():
+            _require(not stage.is_relative_to(local.resolve()), 'Cannot copy a directory into itself')
+            shutil.copytree(local, stage, dirs_exist_ok=True, symlinks=True, ignore=shutil.ignore_patterns('.git'))
+        elif re.match(r'(?:(?:https|ssh)://[^/]+/|git@[^/:]+:).+', source):
+            subprocess.run(['git', 'clone', '--depth', '1', '--', source, str(stage)], check=True)
+            shutil.rmtree(stage / '.git')
+        else:
+            raise ValueError('Expected a local directory or an HTTPS or SSH Git URL')
+
+        for path in stage.rglob('*'):
+            if path.is_symlink():
+                _require(not path.readlink().is_absolute() and path.resolve().is_relative_to(stage),
+                         f'Unsafe symlink: {path.relative_to(stage)}')
+        spec = _manifest(stage, {}, set(), check_exists=True)
+        name = spec['name']
+        dest = folder / name
+        _require(not (dest.exists() or dest.is_symlink()), f'Already exists: {dest}')
+        stage.rename(dest)
+
+    print(f"Installed {name} {spec['version']} -> plugins/{name}/")
+    if spec.get('hook') or spec.get('tools') or spec.get('guides'):
+        print('Enable in run.json. Plugin-specific files and params may also be required.')
+        print(f'"plugins": [{{"id": "{name}", "path": "plugins/{name}"}}]')
+    else:
+        print('Run this standalone converter before aha3d run and use its output as input.')
+    if (dest / 'SKILL.md').is_file():
+        print(f'Setup instructions: plugins/{name}/SKILL.md')
+    if 'runtime_key' in spec:
+        print(f"Required runtime profile: plugins.{spec['runtime_key']} in configs/runtime.local.json")
+
+
+def list_installed(folder: Path):
+    rows = [('NAME', 'VERSION', 'HOOK', 'DESCRIPTION')]
+    for path in sorted(folder.glob('*')):
+        if path.name.startswith('.') or not (path.is_symlink() or path.is_dir()):
+            continue
+        try:
+            spec = _manifest(path.resolve(), {}, set(), check_exists=True)
+            rows.append((spec['name'], spec['version'], spec.get('hook') or '-', spec.get('description', '')))
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f'Invalid plugin {path.name}: {exc}', file=sys.stderr)
+    if len(rows) == 1:
+        print('No plugins installed in plugins/')
+        return
+    widths = [max(map(len, column)) for column in zip(*rows)]
+    for row in rows:
+        print('  '.join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
+
+
+def remove(folder: Path, name: str):
+    _require(IDENTIFIER.fullmatch(name), f'Invalid plugin name: {name}')
+    dest = folder / name
+    manifest = dest / 'plugin.json'
+    _require(not dest.is_symlink() and dest.is_dir() and not manifest.is_symlink() and manifest.is_file(),
+             f'Expected a real plugin directory with plugin.json: {dest}')
+    shutil.rmtree(dest)
+    print(f'Removed plugins/{name}/. Manually remove stale run.json entries and unused runtime.local.json profiles.')
 
 
 def runtime_errors(plan, runtime):

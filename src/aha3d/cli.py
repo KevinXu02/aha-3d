@@ -16,8 +16,22 @@ IMAGE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.
 
 
 def _default_root() -> Path:
-    env = os.environ.get('AHA3D_ROOT') or os.environ.get('INDOOR_PROJECT_ROOT')
-    return Path(env).resolve() if env else Path(__file__).resolve().parents[2]
+    return Path(__file__).resolve().parents[2]
+
+
+def _cmd_plugin(args, root: Path) -> int:
+    if args.root is None and not (root / 'configs/run.example.json').is_file():
+        raise ValueError('No AHA-3D checkout found. Pass aha3d --root /path/to/project plugin ...')
+    folder = root / 'plugins'
+    if folder.is_symlink():
+        raise ValueError(f'Refusing symlinked plugins directory: {folder}')
+    if args.action == 'install':
+        plugins.install(folder, args.source)
+    elif args.action == 'remove':
+        plugins.remove(folder, args.name)
+    else:
+        plugins.list_installed(folder)
+    return 0
 
 
 def _prompt(label: str, default: str | None = None) -> str:
@@ -441,10 +455,16 @@ def build_parser() -> argparse.ArgumentParser:
         description='AHA-3D: editable indoor 3D scene reconstruction CLI',
     )
     parser.add_argument(
-        '--root', type=Path, default=_default_root(),
+        '--root', type=Path, default=os.environ.get('AHA3D_ROOT') or os.environ.get('INDOOR_PROJECT_ROOT') or None,
         help='Project root directory (defaults to repo root or $AHA3D_ROOT)',
     )
     subs = parser.add_subparsers(dest='command', required=True)
+
+    plugin = subs.add_parser('plugin', help='Manage plugin directories under plugins/')
+    actions = plugin.add_subparsers(dest='action', required=True)
+    actions.add_parser('list', help='List installed plugins')
+    actions.add_parser('install', help='Copy a directory or clone an HTTPS or SSH Git URL').add_argument('source')
+    actions.add_parser('remove', help='Delete an installed plugin directory').add_argument('name')
 
     # init
     p_init = subs.add_parser('init', help='Create a machine-local runtime profile (and optional starter run.json)')
@@ -526,9 +546,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    root = args.root.resolve()
+    root = args.root.resolve() if args.root else _default_root()
     handlers = {
         'init': _cmd_init,
+        'plugin': _cmd_plugin,
         'check-config': _cmd_check_config,
         'prep': _cmd_prep,
         'run': _cmd_run,
