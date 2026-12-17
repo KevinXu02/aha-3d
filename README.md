@@ -12,7 +12,7 @@ Turn an ordinary room video or set of photos into an **editable 3D Blender scene
 ## News
 
 - **2026-12 — [Extensible Plugins](docs/PLUGINS.md)** let you use Apple RoomPlan or a 2D floor plan to guide the layout and automatically set the scale in meters from matching measurements. Replace Pi3X with your own laser scan or a unit-scale reconstruction from VGGT or COLMAP. To connect a custom tool, ask your coding agent to [build a plugin for you](.agents/skills/aha3d-plugins/SKILL.md).
-- **2026-12 — [AHA-3D 1.1](https://github.com/KevinXu02/aha-3d/tree/v1.1)** reconstructs rooms **~4× faster** with sharper geometry and cleaner materials and lighting. Across rooms with 20 to 90+ frames, the full pipeline cut depth error by ~50% compared with Minimum Mode. The [WebGL2 Showcase skills](.agents/skills/aha3d-realtime-showcase/SKILL.md) turn rooms into walkable demos with dynamic lighting, interactive objects and spatial audio.
+- **2026-12 — [AHA-3D 1.1](https://github.com/KevinXu02/aha-3d/tree/v1.1)** reconstructs rooms **~4× faster** with sharper geometry and cleaner materials and lighting. Across rooms, the full pipeline cut depth error by ~50% compared with Minimum Mode. The [WebGL2 Showcase skills](.agents/skills/aha3d-realtime-showcase/SKILL.md) turn rooms into walkable demos with dynamic lighting, interactive objects and spatial audio.
 - **2026-12 — [AHA-3D 1.0](https://github.com/KevinXu02/aha-3d/tree/v1.0)** introduced Minimum Mode for ~30-minute reconstructions, room shell fitting and standalone browser export.
 
 For the paper release, use [`v1.0`](https://github.com/KevinXu02/aha-3d/tree/v1.0) (`git checkout v1.0`). You can also switch to [`main`](https://github.com/KevinXu02/aha-3d/tree/main).
