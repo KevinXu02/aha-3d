@@ -55,11 +55,12 @@ def run(config, out, root, *, stage='all'):
     if bound.exists() and read(bound) != binding:
         raise ValueError('Pipeline configuration or input binding changed; use a new output')
     write_frozen(bound, binding)
-    normalized = out / 'observations.json'
     observations = dict(data.manifest, frames=data.frames)
-    if not normalized.is_file() or read(normalized) != observations:
-        write(normalized, observations)
-    config['frames'] = str(normalized)
+    if observations != data.manifest:
+        frame_path = out / 'observations.json'
+        if not frame_path.is_file() or read(frame_path) != observations:
+            write(frame_path, observations)
+    config['frames'] = str(frame_path)
     config['cameras'] = str(data.cameras_path)
     if artifacts := plugins.run_after_prep(config, out, data):
         config['plugin_artifacts'] = artifacts
@@ -105,7 +106,7 @@ def run(config, out, root, *, stage='all'):
             from aha3d.video_input import agent_tools
             agent_tools.candidate(handoff['candidate'], data)
             if handoff['input_binding'] != data.binding:
-                raise ValueError('Candidate scene or source binding changed')
+                raise ValueError('Candidate source binding changed')
         if geometry and not file_matches(source_scene, geometry.get('scene_file')):
             raise ValueError('Saved geometry changed before appearance')
         appearance_config = dict(config, **config.get('appearance', {}))

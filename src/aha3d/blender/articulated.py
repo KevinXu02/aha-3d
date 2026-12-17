@@ -14,6 +14,7 @@ from pathlib import Path
 import bpy
 from mathutils import Matrix, Vector
 
+from aha3d.io import file_record
 from aha3d.orientation import canonical_orientation, canonical_rotation, normalize_orientation
 
 
@@ -256,11 +257,6 @@ def _copy_export_data(mapping):
     return list(material_map.values())
 
 
-def _file_record(path):
-    stat = Path(path).stat()
-    return dict(size=stat.st_size, mtime_ns=stat.st_mtime_ns)
-
-
 def _json_value(value):
     if isinstance(value, bpy.types.ID):
         return {'object': value.name}
@@ -363,7 +359,7 @@ def export_articulated(root_object, output_directory, asset_name=None, orientati
     source_provenance = {'blend': str(source_path) if source_path else None,
                          'root': root.name, 'frame': original_frame,
                          'root_world_matrix': source_transform,
-                         'saved_file': _file_record(source_path) if source_path and source_path.is_file() else None,
+                         'saved_file': file_record(source_path) if source_path and source_path.is_file() else None,
                          'live_state_may_differ_from_saved_file': bool(bpy.data.is_dirty)}
     before = {key: set(getattr(bpy.data, key)) for key in
               ('objects', 'collections', 'meshes', 'materials', 'node_groups', 'images', 'actions')}
@@ -443,7 +439,7 @@ def export_articulated(root_object, output_directory, asset_name=None, orientati
         temporary = Path(tempfile.mkdtemp(prefix='.' + output.name + '-staging-', dir=str(output.parent)))
         bpy.data.libraries.write(str(temporary / library_name), {collection}, path_remap='RELATIVE',
                                  fake_user=True, compress=True)
-        manifest['library_file'] = _file_record(temporary / library_name)
+        manifest['library_file'] = file_record(temporary / library_name)
         (temporary / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
         (temporary / 'blender_assets.cats.txt').write_text(
             '# Blender Asset Catalog Definition File\nVERSION 1\n\n{}:{}:Cabinets\n'.format(_CATALOG_ID, _CATALOG),

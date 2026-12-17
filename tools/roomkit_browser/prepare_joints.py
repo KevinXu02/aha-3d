@@ -5,7 +5,7 @@ Run with Blender --python-exit-code 1 --python prepare_joints.py --
 Recipes enumerate root, id, parts, pivot, axis and angle_degrees (or travel_m).
 Optional replacements enumerate solid objects to remove and exact shell boxes
 (name, root, material, center, size). No membership is inferred from names.
-The recipe must record the source size and mtime_ns. Validation compares retained
+The recipe must record the source size. Validation compares retained
 world geometry and all source camera samples, without computing file hashes.
 """
 import argparse
@@ -18,11 +18,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
 from aha3d.blender import roomkit as rk
-
-
-def identity(path):
-    stat = path.stat()
-    return {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns}
+from aha3d.io import file_snapshot
 
 
 def geometry(scene):
@@ -59,9 +55,10 @@ def main():
     if args.source.resolve() == args.out.resolve() or args.out.exists():
         raise ValueError('Output must be a distinct new scene')
     recipe = json.loads(args.recipe.read_text())
-    source_identity = identity(args.source)
+    before_source = file_snapshot(args.source)
+    source_identity = dict(size=before_source[0])
     if source_identity != recipe['source_identity']:
-        raise ValueError('Source size/mtime differs from reviewed recipe')
+        raise ValueError('Source size differs from reviewed recipe')
     bpy.ops.wm.open_mainfile(filepath=str(args.source.resolve()))
     scene = bpy.context.scene
     timing = (scene.frame_start, scene.frame_end, scene.render.fps, scene.render.fps_base)
@@ -142,7 +139,7 @@ def main():
         ctrl.update_tag()
         bpy.context.view_layer.update()
         poses.append({'name': name, 'samples': samples})
-    assert identity(args.source) == source_identity, 'Source changed during authoring'
+    assert file_snapshot(args.source) == before_source, 'Source changed during authoring'
     report = {'passed': True, 'source': args.source.name, 'source_identity': source_identity,
               'output': args.out.name, 'recipe': args.recipe.name,
               'joints': poses, 'replaced_solids': sorted(removed), 'sampled_frames': frames,

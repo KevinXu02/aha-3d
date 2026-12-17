@@ -16,7 +16,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
-from aha3d.io import file_record
+from aha3d.io import file_record, file_snapshot
 
 import bpy
 from mathutils import Matrix
@@ -58,7 +58,7 @@ def main():
     args = parser.parse_args(sys.argv[sys.argv.index('--') + 1:])
     if args.out.exists():
         raise FileExistsError(args.out)
-    source_file = file_record(args.source)
+    source_snapshot = file_snapshot(args.source)
     bpy.ops.wm.open_mainfile(filepath=str(args.source))
     scene = bpy.context.scene
     scene.frame_set(scene.frame_start)
@@ -357,10 +357,10 @@ def main():
         raise ValueError('An object lost all geometry during export')
     if any(not any(m['joint'] == j['id'] for m in meshes) for j in joints):
         raise ValueError('Joint has no moving geometry')
-    if file_record(args.source) != source_file:
+    if file_snapshot(args.source) != source_snapshot:
         raise RuntimeError('Source scene changed during browser export')
     payload = {'schema_version': 1, 'title': 'RoomKit interaction lab', 'source': args.source.name,
-               'source_file': source_file, 'units': 'metres', 'world_up': 'Z',
+               'source_file': dict(size=source_snapshot[0]), 'units': 'metres', 'world_up': 'Z',
                'objects': objects, 'joints': joints, 'meshes': meshes, 'materials': materials,
                'validation': {'native_joint_samples': 5, 'max_matrix_error': max_error, 'source_unchanged': True},
                'appearance': 'Evaluated source geometry; RoomKit generated PBR recipes retained. Other source shaders use simplified base colors.'}

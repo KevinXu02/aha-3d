@@ -1,12 +1,17 @@
 """Static, calibrated first-hit review in predicted world metres."""
-from colorsys import hsv_to_rgb
-from itertools import product
+from functools import lru_cache
+from itertools import permutations
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from time import monotonic
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+try:
+    import cv2 as cv
+except (ImportError, OSError):
+    cv = None
 
 from aha3d.io import file_key, read, write
 from .adaptive_tools import blender, selected_slots
@@ -43,6 +48,7 @@ class _Side:
         with np.load(self.mesh) as data:
             self.parts, self.bounds, self.roots = data['parts'], data['bounds'], data['roots']
         self.tree = None
+        self.edges = None
         self.hits = {}
         self.samples = self.path/'measured.npz'
         try:
@@ -53,6 +59,20 @@ class _Side:
         else:
             self.backend = 'embreex'
             self.scene_type, self.mesh_type = EmbreeScene, TriangleMesh
+
+    def structure(self):
+        if self.edges is None:
+            path = self.path / 'edges.npz'
+            if path.is_file():
+                with np.load(path) as data:
+                    self.edges = dict(data)
+            else:
+                self.edges = _structure(self)
+                with TemporaryDirectory(dir=self.path) as tmp:
+                    staged = Path(tmp) / path.name
+                    np.savez(staged, **self.edges)
+                    staged.replace(path)
+        return self.edges
 
     def cast(self, origins, directions, *, max_m=30.):
         if not len(self.parts) or not len(directions):
@@ -173,40 +193,590 @@ def _summary(ids, errors, slots, paired):
     return rows, pooled
 
 
-def _contours(part, z, jump):
-    """Choose exactly the nearer pixel of each adjacent pair. No image seam."""
-    edge = np.zeros(part.shape, bool)
-    for p, depth, e in [(part, z, edge), (part.T, z.T, edge.T)]:
-        a, b = p[:-1], p[1:]
-        x, y = depth[:-1], depth[1:]
-        change = (a != b) | (np.abs(x-y) > jump)
-        e[:-1] |= change & (a >= 0) & ((b < 0) | (x <= y))
-        e[1:] |= change & (b >= 0) & ((a < 0) | (y < x))
-    return edge
+def _dot(a, b):
+    return np.einsum('...i,...i->...', a, b)
 
 
-def _color(index):
-    r, g, b = hsv_to_rgb((index*.618034+.12)%1, .85, 1)
-    # Lift dark blues toward sky blue while keeping violet distinct.
-    if b == 1:
-        g += (1-g)*(.6-.35*r)
-    return r, g, b
+def _ridges(vertices, faces):
+    """Undirected triangle adjacency, including single-sided mesh boundaries."""
+    a, b, c = vertices[faces].transpose(1, 0, 2)
+    normals = np.cross(b-a, c-a)
+    normals /= np.maximum(1e-12, np.linalg.norm(normals, axis=1, keepdims=True))
+    edges = faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+    edges.sort(axis=1)
+    keys = edges[:, 0].astype('i8') * len(vertices) + edges[:, 1]
+    order = keys.argsort(kind='stable')
+    first = np.flatnonzero(np.r_[True, np.diff(keys[order]) != 0])
+    last = np.r_[first[1:], len(order)]-1
+    n = normals[np.stack([order[first], order[last]], axis=1)//3]
+    n[first == last, 1] *= -1
+    cosine = _dot(n[:, 0], n[:, 1])
+    keep = cosine < 1-1e-6
+    ab, n, cosine = vertices[edges[order[first[keep]]]], n[keep], cosine[keep]
+    sharp = cosine <= np.cos(np.deg2rad(42))
+    # Aggregate the turn across parallel bevel strips. Keep the strongest
+    # central ridge, even if each individual step is below the threshold.
+    delta = ab[:, 1]-ab[:, 0]
+    length = np.linalg.norm(delta, axis=1)
+    ids = np.flatnonzero((length > .018) & (cosine < .995) & ~sharp)
+    if len(ids):
+        from scipy.spatial import cKDTree
+        centers = ab[ids].mean(1)
+        pairs = cKDTree(centers).query_pairs(.022, output_type='ndarray')
+        i, j = ids[pairs.T]
+        parallel = np.abs(_dot(delta[i], delta[j])) > .999*length[i]*length[j]
+        i, j = i[parallel], j[parallel]
+        turn = (n[i] @ n[j].transpose(0, 2, 1)).min((1, 2))
+        # Opposite sides of a thin board are separate corners. On a
+        # rounded corner, choose the ridge nearest the middle of the turn.
+        same = _dot(n[i].sum(1), n[j].sum(1)) > 0
+        i, j, turn = i[same], j[same], turn[same]
+        mid = ab.mean(1)
+        total = mid.copy()
+        np.add.at(total, i, mid[j])
+        np.add.at(total, j, mid[i])
+        count = 1+np.bincount(np.r_[i, j], minlength=len(ab))
+        distance = np.linalg.norm(mid-total/count[:, None], axis=1)
+        rank = cosine.round(3)+distance
+        strong = turn <= np.cos(np.deg2rad(42))
+        sharp[i[strong]] = sharp[j[strong]] = True
+        sharp[np.where(rank[i] <= rank[j], j, i)] = False
+    return ab, n, sharp
+
+
+def _structure(side):
+    """Cache part indices, independent of the names in a before/after comparison."""
+    with np.load(side.mesh) as mesh:
+        vertices, faces = mesh['vertices'], mesh['faces']
+    offsets = np.searchsorted(side.parts, np.arange(len(side.roots)+1))
+    parts, segments, normals, creases, rings, ring_parts = [], [], [], [], [], []
+    panels = {}
+    for k, (start, end) in enumerate(zip(offsets, offsets[1:])):
+        if start == end:
+            continue
+        tri = faces[start:end]
+        sample = vertices[tri[::max(1, len(tri)//384)]].reshape(-1, 3)
+        thickness, width, span = np.linalg.eigvalsh(np.cov(sample.T))
+        if width < .008**2 or span < .026**2:
+            continue  # Keep broad surfaces even when they have zero thickness.
+        pts = vertices[np.unique(tri)]
+        axes = np.linalg.eigh(np.cov(pts.T))[1]
+        xyz = pts @ axes
+        extent = np.ptp(xyz, axis=0)
+        center = ((xyz.min(0)+xyz.max(0))/2) @ axes.T
+        planar = thickness < .001**2
+        if not planar and extent[0] < .018 and extent[1] < .8*extent[2]:
+            a, b, c = (vertices[tri]-center).transpose(1, 0, 2)
+            if abs(_dot(a, np.cross(b, c)).sum()) < 1.5*extent.prod():
+                continue  # Wire handles
+        if extent[0] < .18*extent[1]:
+            radius = np.linalg.norm((pts-center) @ axes[:, 1:], axis=1)
+            if not planar and extent[1] > .15 and extent[1] > .95*extent[2] and radius.min() > .85*radius.max():
+                rings.append(pts)
+                ring_parts.append(np.full(len(pts), k, 'i'))
+                continue
+            panels.setdefault(side.roots[k], []).append((extent[2], k, center, axes, extent, pts))
+        ab, n, sharp = _ridges(vertices, tri)
+        parts.append(np.full(len(ab), k, 'i'))
+        segments.append(ab)
+        normals.append(n)
+        creases.append(sharp)
+
+    # Remove concentric inset molding, irrespective of mesh export order.
+    nested = []
+    for group in panels.values():
+        kept = []
+        for _, k, center, axes, extent, pts in sorted(group, reverse=True):
+            margins = [np.ptp(other @ axes, axis=0)[1:]-extent[1:]
+                       for c, other in kept if np.linalg.norm(c-center) < .012]
+            if any(d.min() > .004 and d.max() < .058 and np.ptp(d) < .009 for d in margins):
+                nested.append(k)
+            else:
+                kept.append((center, pts))
+    part = np.concatenate(parts, dtype='i') if parts else np.empty(0, 'i')
+    keep = ~np.isin(part, nested)
+    return dict(part=part[keep], ab=np.concatenate(segments)[keep] if parts else np.empty((0, 2, 3), 'f'),
+                normals=np.concatenate(normals)[keep] if parts else np.empty((0, 2, 3), 'f'),
+                sharp=np.concatenate(creases)[keep] if parts else np.empty(0, bool),
+                rings=np.concatenate(rings) if rings else np.empty((0, 3), 'f'),
+                ring_parts=np.concatenate(ring_parts) if rings else np.empty(0, 'i'))
+
+
+def _hull(points, origin, proj):
+    p = (points-origin) @ proj.T
+    xy = p[:, :2]/p[:, 2:].clip(.01)
+    if cv is not None:
+        return cv.convexHull(xy.astype('f'), returnPoints=False).ravel()
+    from scipy.spatial import ConvexHull
+    return ConvexHull(xy).vertices
+
+
+def _project(side, targets, origin, proj, size):
+    g = side.structure()
+    selected = np.isin(side.labels, targets)
+    offsets = np.searchsorted(g['part'], np.arange(len(selected)+1))
+    starts, ends = offsets[:-1][selected], offsets[1:][selected]
+    # Test contiguous part slices before gathering the few surviving ridges.
+    indices, contours = [], []
+    for a, b in zip(starts, ends):
+        if a == b:
+            continue
+        front = _dot(g['normals'][a:b], (origin-g['ab'][a:b, 0])[:, None]) > 0
+        rim = front[:, 0] != front[:, 1]
+        pick = np.flatnonzero(rim | (front[:, 0] & g['sharp'][a:b]))
+        indices.append(a+pick)
+        contours.append(rim[pick])
+    idx = np.concatenate(indices) if indices else np.empty(0, int)
+    contour = np.concatenate(contours) if contours else np.empty(0, bool)
+    ab, roots = g['ab'][idx], side.labels[g['part'][idx]]
+    band = np.zeros(len(ab), 'i')
+    # A circular band has one outer envelope. Connect the tangencies of
+    # stacked bands to show the sides of a wire basket without its wires.
+    for root, ids in _groups(np.where(selected[g['ring_parts']], side.labels[g['ring_parts']], -1)):
+        points, part = g['rings'][ids], g['ring_parts'][ids]
+        loops = [rows[_hull(points[rows], origin, proj)] for _, rows in _groups(part)]
+        pairs = [np.stack([loop, np.roll(loop, -1)], axis=1) for loop in loops]
+        centers = np.array([points[rows].mean(0) for _, rows in _groups(part)])
+        if len(loops) > 1 and np.ptp(centers[:, :2], axis=0).max() < .02:
+            hull = _hull(points, origin, proj)
+            links = np.stack([hull, np.roll(hull, -1)], axis=1)
+            pairs.append(links[part[links[:, 0]] != part[links[:, 1]]])
+        pairs = np.concatenate(pairs)
+        extra = points[pairs]
+        ab = np.concatenate([ab, extra])
+        roots = np.r_[roots, np.full(len(extra), root)]
+        contour = np.r_[contour, np.ones(len(extra), bool)]
+        band = np.r_[band, part[pairs[:, 0]]+1]
+
+    p = (ab-origin) @ proj.T
+    valid = p[:, :, 2].max(1) > .01
+    p, roots, contour, band = (x[valid] for x in (p, roots, contour, band))
+    for i in (0, 1):
+        low = p[:, i, 2] < .01
+        a, b = p[low, i], p[low, 1-i]
+        p[low, i] = a+(b-a)*((.01-a[:, 2:])/(b[:, 2:]-a[:, 2:]))
+    p[:, :, :2] /= p[:, :, 2:]
+    p[:, :, 2] = 1/p[:, :, 2]  # Inverse depth is affine in screen space.
+    delta = p[:, 1]-p[:, 0]
+    d = np.where(np.abs(delta[:, :2]) < 1e-9, 1e-9, delta[:, :2])
+    lo, hi = (-.5-p[:, 0, :2])/d, (np.array(size)-.5-p[:, 0, :2])/d
+    t0 = np.maximum(0, np.minimum(lo, hi).max(1))
+    t1 = np.minimum(1, np.maximum(lo, hi).min(1))
+    length = (t1-t0)*np.linalg.norm(d, axis=1)
+    ok = length > .05
+    start = p[ok, 0]+delta[ok]*t0[ok, None]
+    end = p[ok, 0]+delta[ok]*t1[ok, None]
+    return start, end, roots[ok], contour[ok], band[ok], length[ok]
+
+
+def _paths(side, targets, origin, proj, size, zone):
+    a, b, roots, contour, band, length = _project(side, targets, origin, proj, size)
+    if not len(a):
+        return {}, {}
+    n = np.ceil(length/1.5).astype(int)
+    line = np.repeat(np.arange(len(a)), n)
+    t = (np.arange(len(line))-np.repeat(n.cumsum()-n, n)+.5)/n[line]
+    delta = b-a
+    p = a[line]+delta[line]*t[:, None]
+    # Sample both sides of silhouettes inside the 8 px border. A coarse
+    # first-hit grid covers interiors, including parts omitted from the ink.
+    step = max(1, round(np.sqrt(np.prod(size)/2000)))
+    y, x = np.mgrid[step//2:size[1]:step, step//2:size[0]:step]
+    grid = np.column_stack([x.ravel(), y.ravel()])
+    probe = np.flatnonzero(contour[line] & ((np.arange(len(line)) % 4 == 0) | (n[line] < 4)))
+    edges = line[probe]
+    normal = delta[edges, 1::-1]*[-1, 1]/length[edges, None]
+    offset = normal*(1.5+(np.arange(len(probe)) % 7)[:, None])
+    xy = np.vstack([p[:, :2], grid, p[probe, :2]+offset, p[probe, :2]-offset])
+    inv = np.linalg.inv(proj)
+    rays = xy @ inv[:, :2].T+inv[:, 2]
+    hit, depth = side.cast(origin, rays)
+    z = 1/p[:, 2]
+    visible = ~(depth[:len(p)] < z-.0015)
+    owner = np.full(len(xy)-len(p), -1, 'i')
+    sampled = hit[len(p):]
+    ok = sampled >= 0
+    owner[ok] = side.labels[side.parts[sampled[ok]]]
+    if zone is not None:
+        xyz = origin+rays[:len(p)]*z[:, None]
+        visible &= ((xyz >= zone[0]) & (xyz <= zone[1])).all(1)
+        xyz = origin+rays[len(p):]*depth[len(p):, None]
+        owner[~((xyz >= zone[0]) & (xyz <= zone[1])).all(1)] = -1
+    pixels = np.rint(xy[len(p):]).astype(int)
+    inside = ((pixels >= 0) & (pixels < size)).all(1)
+    owner[~inside] = -1
+    adjacent = owner[len(grid):].reshape(2, -1)
+    outside = (adjacent != roots[edges]).any(0) & visible[probe]
+    wide = np.bincount(edges, weights=outside, minlength=len(a)) > .4*np.bincount(
+        edges, weights=visible[probe], minlength=len(a))
+
+    # Remove short isolated rim fragments across mesh vertex boundaries.
+    for _, rows in _groups(band[line]-1):
+        gaps = np.flatnonzero(~visible[rows])
+        if len(gaps):
+            ends = np.r_[gaps[1:], len(rows)+gaps[0]]
+            for i, j in zip(gaps, ends):
+                if 1 < j-i < 14:
+                    visible[rows[np.arange(i+1, j) % len(rows)]] = False
+
+    # Split at occlusions before simplifying. Short segments are essential
+    # on smooth silhouettes and tessellated structural corners.
+    cut = np.r_[0, np.flatnonzero((np.diff(line) != 0) | np.diff(visible))+1, len(line)]
+    start, end = cut[:-1], cut[1:]
+    k = line[start]
+    run = (end-start)*length[k]/n[k]
+    keep = visible[start] & (wide[k] | (band[k] > 0) | (run >= 8) | (~contour[k] & (run >= .95*length[k])))
+    start, end, k = start[keep], end[keep], k[keep]
+    first = a[k, :2]+delta[k, :2]*(t[start]-.5/n[k])[:, None]
+    last = a[k, :2]+delta[k, :2]*(t[end-1]+.5/n[k])[:, None]
+    paths, samples = {}, {}
+    # Group probe hits once even for a whole-room overlay.
+    inner_ids = dict(_groups(owner))
+    border = ((adjacent != roots[edges]) & visible[probe]).ravel() & inside[len(grid):]
+    ring_ids = dict(_groups(np.where(border, np.tile(roots[edges], 2), -1)))
+    for root in targets:
+        use = roots[k] == root
+        if not use.any():
+            continue
+        paths[root] = _simplify(first[use], last[use], wide[k[use]])
+        inner = pixels[inner_ids.get(root, [])]
+        outer = pixels[len(grid):][ring_ids.get(root, [])]
+        if not len(inner):
+            inner = np.rint(first[use]).astype(int).clip(0, np.array(size)-1)
+        samples[root] = inner, outer
+    return paths, samples
+
+
+def _simplify(p, q, wide):
+    """Prefer silhouettes and long continuous edges over parallel shoulders."""
+    length = np.linalg.norm(q-p, axis=1)
+    u = (q-p)/length[:, None]
+    keep = np.ones(len(p), bool)
+    mid = (p+q)*.5
+    for i in np.lexsort((-length, ~wide)):
+        if not keep[i] or length[i] < 8:
+            continue
+        parallel = np.abs(u @ u[i])
+        gap = np.where(wide, 1.8, 4.2)
+        matched = (parallel > .9996) & ~wide
+        gap[matched & (length[i] < 1.35*length) & (length > 60)] = 5.95
+        gap[matched & (length[i] > 2*length) & (length < 35)] = 5.1
+        dx, dy = (mid-p[i]).T
+        close = np.abs(dx*u[i, 1]-dy*u[i, 0]) < gap
+        ids = np.flatnonzero(keep & close & (parallel > .997) &
+                             ((wide[i] & ~wide) | ((wide == wide[i]) & (length <= length[i]))))
+        lo = _dot(p[i]-p[ids], u[ids])
+        hi = _dot(q[i]-p[ids], u[ids])
+        overlap = np.abs(lo.clip(0, length[ids])-hi.clip(0, length[ids]))
+        keep[ids[overlap > .58*length[ids]]] = False
+        keep[i] = True
+    xy = np.stack([p, q], axis=1)
+    return xy[keep & ~wide], xy[keep & wide]
+
+
+PALETTE = np.array([
+    [255, 15, 45], [255, 98, 0], [76, 227, 0], [0, 222, 162],
+    [0, 214, 248], [36, 120, 255], [154, 68, 255], [255, 0, 196]
+], 'u1')
+
+
+def _lab(rgb):
+    """sRGB to CIELAB with the D65 reference white."""
+    x = rgb.astype('f')/255
+    linear = np.where(x <= .04045, x/12.92, ((x+.055)/1.055)**2.4)
+    xyz = linear @ np.array([[.43395, .21267, .01776], [.37621, .71515, .10947],
+                             [.18984, .07218, .87277]], 'f')
+    x, y, z = np.where(xyz > .008856, np.cbrt(xyz), 7.787*xyz+16/116).T
+    return np.column_stack([116*y-16, 500*(x-y), 200*(y-z)])
+
+
+INK = _lab(PALETTE)
+
+
+@lru_cache(None)
+def _assignments(count, separation_min):
+    choices = np.array(list(permutations(range(len(INK)), count)))
+    i, j = np.triu_indices(count, 1)
+    separation = np.linalg.norm(INK[:, None]-INK, axis=2)
+    return choices[(separation[choices[:, i], choices[:, j]] >= separation_min).all(1)]
+
+
+def _colors(canvas, samples):
+    if not samples:
+        return {}
+    palette, ink = PALETTE, INK
+    if len(samples) > len(ink):
+        from colorsys import hsv_to_rgb
+        extra = [hsv_to_rgb((i*.618034+.12)%1, .86, 1) for i in range(len(samples))]
+        palette = np.vstack([palette, (np.array(extra)*255).astype('u1')])
+        ink = _lab(palette)
+    scores = []
+    bright = 0
+    for regions in samples.values():
+        score = np.full(len(ink), np.inf)
+        light = False
+        for xy in regions:
+            if not len(xy):
+                continue
+            x, y = xy[::max(1, len(xy)//512)].T
+            rgb = canvas[y, x]
+            delta = _lab(rgb)[None]-ink[:, None]
+            d2 = _dot(delta, delta)
+            rank = int(.15*(len(x)-1))
+            d2.partition(rank, axis=1)
+            contrast = np.sqrt(d2[:, rank])
+            if np.count_nonzero(rgb @ [.299, .587, .114] > 185) > len(rgb)/2:
+                light = True
+            score = np.minimum(score, contrast)
+        if light:
+            bright += 1
+            score[ink[:, 0] > 70] *= .35
+        scores.append(score)
+    scores = np.array(scores)
+    if len(scores) <= 6:
+        # Only three of the darker inks are mutually 50 Lab units apart.
+        choices = _assignments(len(scores), 50 if bright <= 3 else 44 if bright == 4 else 30)
+        values = scores[np.arange(len(scores)), choices]
+        minima = values.min(1)
+        best = np.flatnonzero(minima == minima.max())
+        selection = choices[best[values[best].sum(1).argmax()]]
+    else:
+        from scipy.optimize import linear_sum_assignment
+        # Find the highest feasible contrast floor without enumerating permutations.
+        thresholds = np.unique(scores)
+        lo, hi = 0, len(thresholds)
+        while lo+1 < hi:
+            mid = (lo+hi)//2
+            allowed = scores >= thresholds[mid]
+            rows, cols = linear_sum_assignment(allowed, maximize=True)
+            if allowed[rows, cols].all():
+                lo = mid
+            else:
+                hi = mid
+        _, selection = linear_sum_assignment(np.where(scores >= thresholds[lo], scores, -np.inf), maximize=True)
+    return dict(zip(samples, palette[selection]))
+
+
+def _paint(canvas, paths, palette):
+    if cv is None:
+        image = Image.fromarray(canvas)
+        for root, runs in paths.items():
+            mask = Image.new('L', (image.width*3, image.height*3))
+            draw = ImageDraw.Draw(mask)
+            for lines, width in zip(runs, (4, 6)):
+                for segment in lines:
+                    draw.line(tuple((segment*3+1).ravel()), fill=255, width=width)
+            image.paste(palette[root], (0, 0, *image.size), mask.resize(image.size, Image.Resampling.BOX))
+        canvas[:] = image
+        return
+    for root, runs in paths.items():
+        for lines, wide in zip(runs, (False, True)):
+            if not len(lines):
+                continue
+            if wide:
+                d = lines[:, 1]-lines[:, 0]
+                shift = .48*d[:, ::-1]*[-1, 1]/np.linalg.norm(d, axis=1)[:, None]
+                lines = np.concatenate([lines-shift[:, None], lines+shift[:, None]])
+            cv.polylines(canvas, np.rint(lines*16).astype('i'), False,
+                         palette[root], 1, cv.LINE_AA, shift=4)
+
+
+def _decode(path, box, size):
+    with Image.open(path) as photo:
+        # Use JPEG's scaled IDCT when even the crop has spare resolution.
+        scale = max(size[0]/(box[2]-box[0]), size[1]/(box[3]-box[1]))
+        native = photo.size
+        draft = photo.draft('RGB', tuple(max(1, round(v*scale)) for v in native))
+        if draft and photo.size != native:
+            factor = draft[1][2]/native[0]
+            box = tuple(v*factor for v in box)
+            return np.array(photo.resize(size, Image.Resampling.BICUBIC, box=box).convert('RGB'))
+        image = photo.crop(box).convert('RGB')
+        if cv is not None:
+            return cv.resize(np.asarray(image), size, interpolation=cv.INTER_AREA if scale < 1 else cv.INTER_CUBIC)
+        return np.array(image.resize(size, Image.Resampling.LANCZOS))
 
 
 def _title(image, title, keys=()):
     font = ImageFont.load_default(size=16)
-    result = Image.new('RGB', (max(image.width, 320), image.height+34), BG)
-    result.paste(image, (0, 34))
+    width = max(image.width, 320)
+    x, y = 10+font.getlength(title)+20, 17
+    items = []
+    for name, color in keys:
+        length = font.getlength(name)+36
+        if x+length > width:
+            x, y = 10, y+26
+        items.append((x, y, name, color))
+        x += length
+    result = Image.new('RGB', (width, image.height+y+17), BG)
+    result.paste(image, (0, y+17))
     draw = ImageDraw.Draw(result)
-    x = 10
-    for label, color in [(title, 'white'), *keys]:
-        label = label.replace('•', '-')
-        width = draw.textlength(label, font)
-        if x+width > result.width-8:
-            break
-        draw.text((x, 7), label, color, font)
-        x += width+22
+    draw.text((10, 17), title, 'white', font, anchor='lm')
+    for x, y, name, color in items:
+        draw.rounded_rectangle((x, y-7, x+14, y+7), 3, color)
+        draw.text((x+20, y), name, 'white', font, anchor='lm')
     return result
+
+
+# Continuous gain near zero, compressed tails. Index by signed millimetres + 400.
+_LEVELS = [-400, -150, -60, -25, -10, 10, 25, 60, 150, 400]
+_RGB = [(255, 247, 153), (255, 159, 39), (245, 71, 33), (157, 55, 59), (58, 65, 78),
+        (58, 65, 78), (38, 102, 166), (0, 180, 225), (67, 246, 219), (202, 255, 241)]
+_GAIN = np.column_stack([np.interp(np.arange(-400, 401), _LEVELS, c) for c in zip(*_RGB)]).round().astype('u1')
+_CONTEXT = _GAIN.copy()
+# Dim context below +25 mm, retaining positive evidence outside the selected roots.
+_CONTEXT[:400+25] = (_GAIN[:400+25]*.5 + [29, 33, 39]).round()
+_DEPTH_COLORS = np.vstack([_GAIN, _CONTEXT])
+_VOID = (16, 19, 28)
+
+
+def _badges(canvas, xy, owners, errors, colors):
+    """One well-supported owner per cell. Anchor on a real ray near its centroid."""
+    h, w = canvas.shape[:2]
+    nx, ny = max(1, w//132), max(1, h//108)
+    cell = (xy*[nx/w, ny/h]).astype(int) @ [1, nx]
+    groups = _groups(cell*(int(owners.max(initial=0))+1)+owners)
+    centers, taken = [], set()
+    for _, block in sorted(groups, key=lambda pair: -len(pair[1])):
+        if len(block) < 20:
+            break
+        i = block[0]
+        if cell[i] in taken:
+            continue
+        region = xy[block]
+        delta = region-region.mean(0)
+        x, y = np.rint(region[_dot(delta, delta).argmin()]).astype(int)
+        if not (27 <= x <= w-28 and 13 <= y <= h-14):
+            continue
+        if any(abs(x-a) < 57 and abs(y-b) < 26 for a, b in centers):
+            continue
+        taken.add(cell[i])
+        centers.append((x, y))
+        value = round(float(np.median(errors[block])))
+        text = f'{value:+d}' if abs(value) < 1000 else ('>999' if value > 0 else '<-999')
+        cv.rectangle(canvas, (x-25, y-10), (x+25, y+10), BG, -1)
+        cv.rectangle(canvas, (x-25, y-10), (x-22, y+10), colors[owners[i]], -1)
+        width = cv.getTextSize(text, cv.FONT_HERSHEY_SIMPLEX, .5, 1)[0][0]
+        cv.putText(canvas, text, (x+2-width//2, y+5), cv.FONT_HERSHEY_SIMPLEX, .5, (255,)*3, 1, cv.LINE_AA)
+
+
+def _depth_key(canvas, slot):
+    h, w = canvas.shape[:2]
+    width = max(w, 480)
+    image = Image.new('RGB', (width, h+114), BG)
+    image.paste(Image.fromarray(canvas), ((width-w)//2, 34))
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=15)
+    draw.text((12, 17), f'Slot {slot}    /    Model Z - source Z (mm)', 'white', font, anchor='lm')
+    draw.text((width-12, 17), 'Charcoal = no pair', '#b5cbdc', font, anchor='rm')
+    ticks = [-400, -150, -60, -25, 0, 25, 60, 150, 400]
+    x = np.linspace(26, width-26, len(ticks))
+    codes = np.interp(np.arange(26, width-25), x, ticks).round().astype(int)
+    image.paste(Image.fromarray(_GAIN[codes+400][None]).resize((len(codes), 10)), (26, h+44))
+    for p, tick in zip(x, ticks):
+        draw.text((p, h+67), f'{tick:+d}' if tick else '±10', 'white', font, anchor='mm')
+    draw.text((width//2, h+95), '- near   /   + far   /   X-ray color = local median   /   white rim >= +80 mm',
+              '#c8dce9', font, anchor='mm')
+    return image
+
+
+def _splat(shape, xy, depth, rgb, scale):
+    """Expand sparse samples by local spacing. A dilated depth rank selects one RGB per pixel."""
+    x, y = xy.T
+    nearest = np.full(shape, -np.inf, depth.dtype)
+    np.maximum.at(nearest, (y, x), depth)
+    ids = np.flatnonzero(nearest[y, x] == depth)
+    ids = ids[np.argsort(depth[ids])]
+    x, y = xy[ids].T
+    count = cv.boxFilter(np.isfinite(nearest).astype('f'), -1, (13, 13), normalize=False,
+                         borderType=cv.BORDER_CONSTANT)
+    radius = np.rint(.64*13/np.sqrt(count[y, x])+.002*scale).clip(2, 4)
+    ranks = np.arange(1, len(ids)+1, dtype='f')
+    front = np.zeros(shape, 'f')
+    for r in (2, 3, 4):
+        use = radius == r
+        centers = np.zeros(shape, 'f')
+        centers[y[use], x[use]] = ranks[use]
+        disk = cv.getStructuringElement(cv.MORPH_ELLIPSE, (2*r+1,)*2)
+        np.maximum(front, cv.dilate(centers, disk), out=front)
+    return np.take(np.vstack([np.array(BG, 'u1'), rgb[ids]]), front.astype('i'), axis=0, mode='clip')
+
+
+def _section_edges(canvas, side, hit, targets, origins, direction, limit):
+    """Draw the near side of part and depth breaks, then dashed hidden silhouettes."""
+    shape = canvas.shape[:2]
+    ids, depth = hit
+    part = np.full(len(ids), -1, 'i')
+    valid = ids >= 0
+    part[valid] = side.parts[ids[valid]]
+    owner = np.full(len(ids), -1, 'i')
+    owner[valid] = side.labels[part[valid]]
+    owner, part, depth = (a.reshape(shape) for a in (owner, part, depth))
+    edge = np.zeros(shape, bool)
+    for p, z, e in [(part, depth, edge), (part.T, depth.T, edge.T)]:
+        a, b = p[:-1], p[1:]
+        x, y = z[:-1], z[1:]
+        change = (a != b) | (np.abs(x-y) > .032)
+        e[:-1] |= change & (a >= 0) & ((b < 0) | (x <= y))
+        e[1:] |= change & (b >= 0) & ((a < 0) | (y < x))
+    canvas[edge] = (127, 140, 152)
+    for root, (color, cast, bounds) in targets.items():
+        mask = (edge & (owner == root)).astype('u1')
+        mask[cv.boxFilter(mask, cv.CV_16U, (13, 13), normalize=False) > 49] = 0
+        if cast:
+            # Trace only the target's projected area. Other parts may hide its entire footprint.
+            inside = np.ones(shape, bool)
+            for axis in np.flatnonzero(direction == 0):
+                v = origins[..., axis]
+                inside &= (v >= bounds[0, axis]) & (v <= bounds[1, axis])
+            o = origins[inside]
+            outline = np.zeros(shape, 'u1')
+            if len(o):
+                outline[inside] = cast(o, np.broadcast_to(direction, o.shape)) <= limit
+            visible = cv.dilate((owner == root).astype('u1'), None)
+            contours, _ = cv.findContours(outline, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_NONE)
+            for contour in contours:
+                x, y = contour[:, 0].T
+                show = (visible[y, x] != 0) | (np.arange(len(x)) % 12 < 7)
+                mask[y[show], x[show]] = 1
+        canvas[cv.dilate(mask, np.ones((2, 2), 'u1')) != 0] = color
+
+
+def _section_panel(side, targets, xyz, rgb, bounds, axes, scale):
+    a, b, c, sx, sy, sz = axes
+    lo, hi = bounds
+    center, span = (lo+hi)/2, hi-lo
+    w, h = np.ceil(span[[a, b]]*scale).astype(int)
+    origins = np.empty((h, w, 3), 'f')
+    origins[..., a] = center[a]+(np.arange(w)+.5-w/2)*sx/scale
+    origins[..., b] = center[b]-(np.arange(h)+.5-h/2)[:, None]*sy/scale
+    origins[..., c] = hi[c] if sz > 0 else lo[c]
+    direction = -sz*np.eye(3, dtype='f')[c]
+    hit = side.cast(origins.reshape(-1, 3), np.broadcast_to(direction, (w*h, 3)), max_m=span[c])
+    xy = (xyz[:, [a, b]]-center[[a, b]])*[sx*scale, -sy*scale]+[w/2, h/2]
+    pixels = xy.astype('i').clip((0, 0), (w-1, h-1))
+    canvas = _splat((h, w), pixels, sz*xyz[:, c], rgb, scale)
+
+    panel = Image.new('RGB', (max(340, w+70), h+76), BG)
+    draw = ImageDraw.Draw(panel)
+    font = ImageFont.load_default(size=15)
+    left = (panel.width-w)//2+10
+    label = 'Plan' if c == 2 else 'Elevation'
+    right, up = ('+' if sx > 0 else '-')+'XYZ'[a], ('+' if sy > 0 else '-')+'XYZ'[b]
+    draw.text((12, 18), f'{label}    {right} right    {up} up    {1000/scale:.1f} mm/px', 'white', font, anchor='lm')
+    grid = canvas.copy()
+    for k, sign, dim in [(a, sx, w), (b, -sy, h)]:
+        for j in range(int(np.ceil(lo[k]*10)), int(np.floor(hi[k]*10))+1):
+            p = round(dim/2-.5+sign*(j/10-center[k])*scale)
+            line = ((p, 0), (p, h-1)) if k == a else ((0, p), (w-1, p))
+            cv.line(grid, *line, (163, 203, 232) if j%5 == 0 else (84, 114, 140))
+            if j%5 == 0:
+                pos = (left+p, 54+h) if k == a else (left-7, 38+p)
+                draw.text(pos, f'{j/10:.1f}', '#bad1e5', font, anchor='mm' if k == a else 'rm')
+    cv.addWeighted(grid, .32, canvas, .68, 0, dst=canvas)
+    _section_edges(canvas, side, hit, targets, origins, direction, span[c])
+    panel.paste(Image.fromarray(canvas), (left, 38))
+    return panel
 
 
 class Review:
@@ -221,12 +791,14 @@ class Review:
                       for p in (before, scene) if p]
         self.current = self.sides[-1]
         self.names = sorted(set().union(*(side.roots.tolist() for side in self.sides)))
-        self.colors = np.array([_color(i) for i in range(len(self.names))]).reshape(-1, 3)
-        self.colors = (self.colors*255).astype('u1')
+        self.photo = lru_cache(maxsize=4)(_decode)
         for side in self.sides:
             side.labels = np.searchsorted(self.names, side.roots).astype('i')
         self.full = [0, 0, *self.s.size]
         self.rank = {}
+        self._inks = {}
+        self._pixels = lru_cache(maxsize=4)(self._project_rays)
+        self._vectors = lru_cache(maxsize=4)(self._visible_vectors)
         self.frame = np.asarray(self.s.context.get('_review_frame', np.eye(4)))
 
     def _rays(self, slot, stride):
@@ -237,7 +809,7 @@ class Review:
         z = d @ pose[:3, 2]
         return o, d[z > 0], z[z > 0]
 
-    def _measure(self, slots, stride, extra=(), *, current_only=False):
+    def _measure(self, slots, stride, *, current_only=False):
         if type(stride) is not int or stride < 1:
             raise ValueError('Expected positive integer stride')
         measured = list(slots) if self.s.grid is not None else []
@@ -259,11 +831,7 @@ class Review:
                 for i in missing:
                     o, d, depths[i] = self._rays(i, stride)
                     yield o, d, 30.
-                if side is self.current:
-                    yield from extra
-            batch = side.batch(jobs())
-            for i in missing:
-                ids, t = next(batch)
+            for i, (ids, t) in zip(missing, side.batch(jobs())):
                 z = depths.pop(i)
                 owner = np.full(len(t), -1, 'i')
                 valid = ids >= 0
@@ -278,7 +846,6 @@ class Review:
                     np.savez(path, names=self.names, ids=np.concatenate(ids), errors=np.concatenate(errors),
                              offsets=np.cumsum(list(map(len, ids)))[:-1])
                     path.replace(side.samples)
-            yield from batch
 
     def _count(self, slot, owner):
         counts = np.bincount(owner[owner >= 0])
@@ -287,7 +854,7 @@ class Review:
 
     def _reduce(self, boxes, stride, per_view=False, zone=None):
         start = monotonic()
-        rows, views, arrays = [], {}, []
+        rows, views, arrays, pooled = [], {}, [], {}
         def named(group, slot=None):
             for r, row in group.items():
                 counts = self.rank.get(r, {})
@@ -312,10 +879,9 @@ class Review:
                 break
             ids, e = map(np.stack, zip(*(s.hits[stride, i] for s in self.sides)))
             if box != self.full or zone is not None:
-                o, d, z = self._rays(i, stride)
-                p = d @ self.s.inverse[i, :3, :3].T @ self.s.k[i].T
-                uv = p[:, :2]/p[:, 2:]
-                keep = ((uv >= box[:2]) & (uv < box[2:])).all(1)
+                o, d, z, uv = self._pixels(i, stride)
+                x, y = uv.T
+                keep = (x >= box[0]) & (x < box[2]) & (y >= box[1]) & (y < box[3])
                 if zone is not None:
                     within = np.zeros(len(z), bool)
                     for err in e:
@@ -329,12 +895,11 @@ class Review:
             if per_view:
                 rows.extend(views[i]['rows'])
             arrays.append((ids, e, index))
-        pooled = {}
-        if arrays:
+        if len(arrays) > 1:
             ids, e, index = (np.concatenate(a, axis=-1) for a in zip(*arrays))
             group, pooled = _summary(ids, e, index, len(ids) == 2)
-            if not per_view:
-                rows = list(named(group))
+        if arrays and not per_view:
+            rows = list(named(group))
         self.times['reduce'] += _ms(start)
         return rows, views, pooled
 
@@ -358,9 +923,9 @@ class Review:
         write(details, dict(inputs=inputs, policy=policy, stride=stride, scenes=[str(s.scene) for s in self.sides],
               measured=self.s.grid is not None, pooled=pooled, views=views, rows=rows,
               boxes=boxes, sources=[self.s.frames[i] for i in boxes], images=images, notes=notes,
-              colors=dict(zip(self.names, self.colors.tolist())), backend=self.current.backend))
+              backend=self.current.backend))
         result = dict(status='ok' if images or pooled.get('rays') else 'unavailable',
-                      images=[im['path'] for im in images], rows=top, omitted=len(rows)-len(top),
+                      images=list(images), rows=top, omitted=len(rows)-len(top),
                       details=str(details), timings_ms=self.times.copy(), backend=self.current.backend,
                       pooled=pooled, sign=SIGN, notes=list(notes))
         if per_view:
@@ -371,9 +936,9 @@ class Review:
     def depth_table(self, stride=2):
         out = Path(mkdtemp(prefix='depth_', dir=self.out))
         boxes = dict.fromkeys(range(len(self.s.frames)), self.full)
-        list(self._measure(boxes, stride))
+        self._measure(boxes, stride)
         if stride != 2 and not self.rank:
-            list(self._measure(boxes, 2))
+            self._measure(boxes, 2)
         return self._result(out, boxes, stride=stride)
 
     def _fit_rays(self, stride, part_name, names):
@@ -384,7 +949,7 @@ class Review:
         directions = np.vstack([d for _, d, _ in rays])
         z = np.concatenate([depth for _, _, depth in rays])
         if part_name is None:
-            list(self._measure(slots, stride, current_only=True))
+            self._measure(slots, stride, current_only=True)
             owner, errors = (np.concatenate(a) for a in zip(*(side.hits[stride, i] for i in slots)))
             t = 1 + errors/(1000*z)
         else:
@@ -459,98 +1024,99 @@ class Review:
         pad = .15*(b-a)
         return np.r_[np.maximum(0, np.floor(a-pad)), np.minimum(self.s.size, np.ceil(b+pad))].astype(int).tolist()
 
-    def _photo(self, slot, box):
-        a, b = np.array(box).reshape(2, 2)
-        size = b-a
+    def _size(self, box):
+        size = np.subtract(box[2:], box[:2])
         limit = 1120 if box == self.full else 768
         w, h = np.maximum(1, np.rint(size*limit/size.max()).astype(int))
         if box == self.full:
             w, h = w+w%2, h+h%2
-        y, x = np.indices((h, w), dtype='f')
-        pixels = np.stack([a[0]+(x+.5)*size[0]/w, a[1]+(y+.5)*size[1]/h, np.ones_like(x)], -1)
-        pose = self.s.poses[slot]
-        d = pixels.reshape(-1, 3) @ (pose[:3, :3] @ self.s.inv_k[slot]).T
-        return (w, h), (pose[:3, 3], d.astype('f'), 30.)
+        return int(w), int(h)
 
-    def _draw(self, canvas, hit, jump, targets=(), mask=None, *, casing=False):
-        ids, z = hit
-        part = np.full(len(ids), -1, 'i')
-        valid = ids >= 0
-        if mask is not None:
-            valid &= mask
-        part[valid] = self.current.parts[ids[valid]]
-        root = np.full_like(part, -1)
-        root[valid] = self.current.labels[part[valid]]
-        part, root, z = (a.reshape(canvas.shape[:2]) for a in (part, root, z))
-        edge_all = _contours(part, z, jump)
-        edge_root = _contours(root, z, jump)
-        if targets:
-            edge_all &= np.isin(root, np.flatnonzero(np.isin(self.names, targets)))
-            edge_root &= edge_all
-        if casing:
-            halo = np.zeros_like(edge_root)
-            halo[1:] |= edge_root[:-1]
-            halo[:-1] |= edge_root[1:]
-            halo[:, 1:] |= edge_root[:, :-1]
-            halo[:, :-1] |= edge_root[:, 1:]
-            halo &= ~edge_all
-            canvas[halo] = .38*canvas[halo] + .62*np.array([10, 12, 16])
-        seams = edge_all & ~edge_root
-        canvas[seams] = .8*self.colors[root[seams]] + .2*canvas[seams]
-        canvas[edge_root] = self.colors[root[edge_root]]
-        counts = np.bincount(root[edge_all])
-        return [int(r) for r in np.argsort(-counts) if counts[r]]
-
-    def _overlay(self, slot, box, size, hit, roots, zone):
+    def _visible_vectors(self, slot, box, size, roots, zone):
+        """Test projected vectors at subpixel positions, independent of raster hits."""
         frame = self.s.frames[slot]
-        with Image.open(frame['path']) as photo:
-            image = photo.crop(box).convert('RGB').resize(size, Image.Resampling.LANCZOS)
-        canvas = (np.asarray(image)*.78).astype('u1')
-        mask = None
-        if zone is not None:
-            o, d, _ = self._photo(slot, box)[1]
-            xyz = o+d*hit[1][:, None]
-            mask = ((xyz >= zone[0]) & (xyz <= zone[1])).all(1)
-        visible = self._draw(canvas, hit, .05, roots, mask, casing=True)
-        keys = [(self.names[r].removeprefix('object:'), tuple(self.colors[r])) for r in visible[:6]]
-        title = f"Slot {slot}   /   frame {frame['timeline_frame']}"
-        return _title(Image.fromarray(canvas), title, keys), [self.names[r] for r in visible]
+        scale = np.array(size) / np.subtract(box[2:], box[:2])
+        crop = np.diag([*scale, 1.])
+        crop[:2, 2] = -scale*box[:2]-.5
+        proj = crop @ self.s.k[slot] @ self.s.inverse[slot, :3, :3]
+        origin = self.s.poses[slot, :3, 3]
+        photo = self.photo(frame['path'], box, size)
+        targets = [self.names.index(r) for r in dict.fromkeys(roots or self.names) if r in self.names]
+        paths, samples = _paths(self.current, targets, origin, proj, size, zone)
+        return paths, {r: tuple(map(int, c)) for r, c in _colors(photo, samples).items()}
 
-    def _sections(self, bounds, slot):
-        inv = np.linalg.inv(self.frame)
-        points = np.array(list(product(*bounds.T))) @ inv[:3, :3].T + inv[:3, 3]
-        lo, hi = points.min(0), points.max(0)
-        center = (hi+lo)/2
-        margin = np.maximum(.035, (hi-lo)*.06)
-        lo, hi = lo-margin, hi+margin
-        camera = inv[:3, :3] @ self.s.poses[slot, :3, 3]+inv[:3, 3]-center
-        axis = int(np.argmax(np.abs(camera[:2])))
-        for t in (2, axis):
-            u, v = (0, 1) if t == 2 else (1-t, 2)
-            sign = 1 if t == 2 or camera[t] >= 0 else -1
-            flip = 1 if t == 2 else sign*(1 if t == 0 else -1)
-            low, high = lo.copy(), hi.copy()
-            if t == 2 and min((hi-lo)[:2]) > 3 and hi[2]-lo[2] > 2:
-                low[2] += margin[2]+.12
-                high[2] -= margin[2]+.28
-            scale = min(536/(hi[u]-lo[u]), 460/(hi[v]-lo[v]))
-            y, x = np.indices((480, 560), dtype='f')
-            origin = np.empty((480, 560, 3), 'f')
-            origin[..., u] = center[u]+(x+.5-280)*flip/scale
-            origin[..., v] = center[v]-(y+.5-240)/scale
-            origin[..., t] = high[t] if sign > 0 else low[t]
-            o = origin.reshape(-1, 3) @ self.frame[:3, :3].T+self.frame[:3, 3]
-            d = np.broadcast_to(-sign*self.frame[:3, t], o.shape)
-            job = o.astype('f'), d.astype('f'), high[t]-low[t]
-            yield job, (u, v, t, flip, sign, scale, low, high)
+    def _overlay(self, slot, box, size, roots, zone):
+        frame = self.s.frames[slot]
+        clip = tuple(map(tuple, zone)) if zone is not None else None
+        paths, palette = self._vectors(slot, tuple(box), tuple(size), tuple(roots), clip)
+        canvas = self.photo(frame['path'], tuple(box), tuple(size)).copy()
+        _paint(canvas, paths, palette)
+        keys = [(self.names[r], color) for r, color in palette.items()]
+        title = f"Slot {slot}   /   frame {frame['timeline_frame']}"
+        image = _title(Image.fromarray(canvas), title, keys)
+        return image, dict(keys)
+
+    def _project_rays(self, slot, stride):
+        o, d, z = self._rays(slot, stride)
+        p = d @ self.s.inverse[slot, :3, :3].T @ self.s.k[slot].T
+        return o, d, z, p[:, :2]/p[:, 2:]
+
+    def _depth_map(self, slot, box, size, palette):
+        """Rasterize current first hits, including non-target foreground discrepancies."""
+        _, _, z, uv = self._pixels(slot, 2)
+        owner, error = self.current.hits[2, slot]
+        x, y = uv.T
+        ids = np.flatnonzero((owner >= 0) & (x >= box[0]) & (y >= box[1]) & (x < box[2]) & (y < box[3]))
+        if not len(ids):
+            return None
+        # Resolve collisions by nearest measured Z on the processed grid.
+        scale = np.array(self.s.grid.valid.shape[1:][::-1])/self.s.size
+        start = np.floor(box[:2]*scale)
+        w, h = (np.ceil(box[2:]*scale)-start).astype(int)
+        x, y = (uv[ids]*scale-start).astype('i').T
+        front = np.full((h, w), np.inf, z.dtype)
+        np.minimum.at(front, (y, x), z[ids])
+        win = front[y, x] == z[ids]
+        samples = np.full((h, w), -1, 'i')
+        samples[y[win], x[win]] = ids[win]
+
+        # Bridge stride-two gaps without interpolating across depth discontinuities.
+        empty = samples < 0
+        dist, labels = cv.distanceTransformWithLabels(empty.astype('u1'), cv.DIST_L2, 5,
+                                                      labelType=cv.DIST_LABEL_PIXEL)
+        support = cv.morphologyEx((dist <= 1.5).astype('u1'), cv.MORPH_CLOSE, None)
+        # DIST_LABEL_PIXEL numbers the seed pixels from one in scan order.
+        ray = samples[~empty][labels-1]
+        mm = error[ray]
+        colors = {self.names.index(name): rgb for name, rgb in palette.items()}
+        target = np.isin(owner, list(colors))
+        codes = np.rint(mm).astype('i').clip(-400, 400)+400
+        codes += (~target[ray])*len(_GAIN)
+        field = np.take(_DEPTH_COLORS, codes, axis=0, mode='clip')
+        valid = (support != 0) & (dist <= 2)
+        core = cv.morphologyEx((valid & (mm >= 80)).astype('u1'), cv.MORPH_OPEN, None)
+        field[core > cv.erode(core, None)] = (255, 255, 248)
+        field[~valid] = _VOID
+
+        extent = np.subtract(box[2:], box[:2])
+        step = scale*extent/size
+        affine = np.column_stack((np.diag(step), scale*box[:2]-start+.5*step-.5))
+        canvas = cv.warpAffine(field, affine, size, flags=cv.WARP_INVERSE_MAP | cv.INTER_NEAREST,
+                               borderMode=cv.BORDER_REPLICATE)
+        ids = ids[target[ids]]
+        _badges(canvas, (uv[ids]-box[:2])*(size/extent), owner[ids], error[ids], colors)
+        return _depth_key(canvas, slot)
 
     def _cloud(self, bounds):
         if self.s.grid is None:
-            return np.empty((0, 3)), np.empty((0, 3))
+            return np.empty((0, 3)), np.empty((0, 3), 'u1')
         points, colors = [], []
         for i, frame in enumerate(self.s.grid.frames()):
             xyz = frame['xyz']
-            inside = frame['valid'] & ((xyz >= bounds[0]) & (xyz <= bounds[1])).all(2)
+            inside = frame['valid'].copy()
+            for axis, (lo, hi) in enumerate(bounds.T):
+                v = xyz[..., axis]
+                inside &= (v >= lo) & (v <= hi)
             if not inside.any():
                 continue
             p = xyz[inside]
@@ -564,94 +1130,130 @@ class Review:
                 with Image.open(self.s.frames[i]['path']) as photo:
                     colors.append(np.asarray(photo.convert('RGB'))[xy[:, 1], xy[:, 0]])
         if not points:
-            return np.empty((0, 3)), np.empty((0, 3))
-        inv = np.linalg.inv(self.frame)
-        return np.vstack(points) @ inv[:3, :3].T+inv[:3, 3], np.vstack(colors)
+            return np.empty((0, 3)), np.empty((0, 3), 'u1')
+        return np.vstack(points), np.vstack(colors)
 
-    def _sheet(self, bounds, panels, batch):
-        margin = np.maximum(.035, np.ptp(bounds, axis=0)*.06)
-        xyz, colors = self._cloud(bounds+np.array([-margin, margin]))
-        result = Image.new('RGB', (1120, 514), BG)
-        for i, (_, (u, v, t, flip, sign, scale, low, high)) in enumerate(panels):
-            canvas = np.full((480, 560, 3), BG, 'u1')
-            center = (high+low)*.5
-            px = ((xyz[:, [u, v]]-center[[u, v]])*[flip*scale, -scale]+[280, 240]).astype(int)
-            keep = ((xyz >= low) & (xyz <= high)).all(1)
-            selected = np.flatnonzero(keep)
-            x, y = px[selected].T
-            depth = sign*xyz[selected, t]
-            nearest = np.full(canvas.shape[:2], -np.inf)
-            np.maximum.at(nearest, (y, x), depth)
-            selected = selected[nearest[y, x] == depth]
-            x, y = px[selected].T
-            canvas[y, x] = (colors[selected]*.58+22).astype('u1')
-            o, d, limit = panels[i][0]
-            hit = next(batch)
-            local = (o-self.frame[:3, 3]) @ self.frame[:3, :3]
-            mask = ((local[:, [u, v]] >= low[[u, v]]) & (local[:, [u, v]] <= high[[u, v]])).all(1)
-            self._draw(canvas, hit, .032, mask=mask)
-            label = 'Plan' if not i else 'Elevation'
-            axes = 'XYZ'
-            title = (f"{label}   {'+' if flip > 0 else '-'}{axes[u]} right  +{axes[v]} up    "
-                     f"{axes[t]} {low[t]:.2f}..{high[t]:.2f} m    {1000/scale:.1f} mm/px")
-            result.paste(_title(Image.fromarray(canvas), title), (560*i, 0))
+    def sections(self, roots_or_bbox, slot=None):
+        """World-axis plan and elevation. The camera selects the side of the long elevation."""
+        from aha3d.engine.evidence import display
+        roots, bounds, zone = self._targets(roots_or_bbox)
+        if slot is None:
+            views = self.s.best_views(bounds, k=1)
+            slot = views[0]['slot'] if views else 0
+        selected_slots(self.s, [slot])
+        if cv is None:
+            raise RuntimeError('Sections require OpenCV')
+        side = self.current
+        colors = self._inks.get(slot, {})
+        if roots and colors.keys().isdisjoint(roots) and 'path' in self.s.frames[slot]:
+            # A separate helper invocation has no preceding X-ray. Match the calibrated crop.
+            box = self._box(slot, bounds)
+            clip = tuple(map(tuple, zone)) if zone is not None else None
+            _, palette = self._vectors(slot, tuple(box), self._size(box), tuple(roots), clip)
+            colors = {self.names[r]: color for r, color in palette.items()}
+        inks = list(map(tuple, PALETTE.tolist()))
+        unused = [c for c in inks if c not in colors.values()]
+        targets = {}
+        with np.load(side.mesh) as mesh:
+            if side.backend == 'embreex':
+                vertices, faces = mesh['vertices'], mesh['faces']
+                labels = side.labels[side.parts]
+            for name in dict.fromkeys(roots):
+                if name not in side.roots:
+                    continue
+                root = self.names.index(name)
+                color = colors.get(name) or (unused.pop(0) if unused else inks[len(targets) % len(inks)])
+                cast = None
+                if side.backend == 'embreex':
+                    tri = faces[labels == root]
+                    if len(tri):
+                        start = tri.min()
+                        cast = side._target_cast(vertices[start:tri.max()+1], tri-start)
+                targets[root] = (color, cast, self._bounds([name]))
+        margin = np.maximum(.065, np.ptp(bounds, axis=0)*.06)
+        slab = bounds+np.array([-margin, margin])
+        xyz, rgb = self._cloud(slab)
+        span = slab[1]-slab[0]
+        u = int(np.argmax(span[:2]))
+        t = 1-u
+        sign = 1 if self.s.poses[slot, t, 3] >= slab[:, t].mean() else -1
+        flip = sign*(1 if t == 0 else -1)
+        elevation = (u, 2, t, flip, 1, sign)
+        stack = span[u] > 1.22*span[2]
+        if stack:
+            plan = (u, t, 2, flip, flip*(1 if u == 0 else -1), 1)
+            scales = [min(1030/span[u], 958/(span[t]+span[2]), 650)]*2
+        else:
+            plan = (t, u, 2, 1, 1 if t == 0 else -1, 1)
+            scales = [min(510/span[t], 730/span[u]), min(590/span[u], 730/span[2])]
+        top, front = [_section_panel(side, targets, xyz, rgb, slab, axes, scale)
+                      for axes, scale in zip((plan, elevation), scales)]
+        w = max(top.width, front.width) if stack else top.width+front.width
+        h = top.height+front.height if stack else max(top.height, front.height)
+        sheet = Image.new('RGB', (max(600, w), h), BG)
+        sheet.paste(top, ((sheet.width-top.width)//2 if stack else 0, 0))
+        sheet.paste(front, ((sheet.width-front.width)//2, top.height) if stack else (top.width, 0))
+        palette = {self.names[r]: item[0] for r, item in targets.items()}
+        title = '10 cm grid   /   50 cm ticks in metres   /   gray context'
+        if side.backend == 'embreex':
+            title += '   /   dashed hidden edges'
+        image = _title(sheet, title, palette.items())
+        out = Path(mkdtemp(prefix='sections_', dir=self.out))
+        path = display(image, out / 'sections.jpg', overlay=True)
+        record = dict(role='section', path=path, slot=slot, colors=palette, bounds=slab.tolist(), grid_m=.1)
+        result = dict(status='ok', images=[record], timings_ms=self.times.copy(), backend=side.backend)
+        self.times.update(dict.fromkeys(self.times, 0.))
         return result
 
-    def _query(self, boxes, roots, *, bounds=None, zone=None, k=None, visual=True, per_view=False, shared=None):
+    def _query(self, boxes, roots, *, zone=None, k=None, visual=True, per_view=False):
         from aha3d.engine.evidence import display
         out = Path(mkdtemp(prefix='views_' if per_view else 'objects_', dir=self.out))
         notes, images = [], []
-        panels = list(self._sections(bounds, next(iter(boxes), 0))) if visual and bounds is not None and boxes else []
-        def jobs():
-            if visual:
-                for i, box in boxes.items():
-                    if k and len(chosen) == k:
-                        break
-                    if shared and shared.get((i, tuple(box))) is not None:
-                        continue
-                    sizes[i], job = self._photo(i, box)
-                    yield job
-                for job, _ in panels:
-                    yield job
-        sizes = {}
-        batch = self._measure(range(len(self.s.frames)), 2, jobs())
-        chosen = {}
-        if visual:
-            for i, box in boxes.items():
-                if k and len(chosen) == k and self.current.backend == 'embreex':
-                    break
-                key = (i, tuple(box))
-                if shared and shared.get(key) is not None:
-                    sizes[i], hit = shared[key]
+        self._measure(range(len(self.s.frames)), 2)
+
+        def save_view(i, box, size, image, colors):
+            start = monotonic()
+            path = display(image, out / f'slot_{i}.jpg', overlay=True)
+            images.append(dict(slot=i, role='xray', path=path, visible=list(colors), box=box, colors=colors))
+            self._inks[i] = colors
+            if len(images) == 1 and self.s.grid is not None and cv is not None:
+                depth = self._depth_map(i, box, size, colors)
+                if depth is None:
+                    notes.append(f'Slot {i}: no paired depth samples.')
                 else:
-                    hit = next(batch)
-                    if shared and key in shared:
-                        shared[key] = sizes[i], hit
-                if k and len(chosen) == k:
-                    continue
+                    path = display(depth, out / 'depth_map.jpg', overlay=True)
+                    images.append(dict(slot=i, role='depth_map', path=path, box=box))
+            self.times['encode'] += _ms(start)
+
+        if visual:
+            chosen = 0
+            fallback = None
+            for i, box in boxes.items():
+                if k and chosen == k:
+                    break
                 start = monotonic()
-                image, visible = self._overlay(i, box, sizes[i], hit, roots, zone)
-                if roots and not visible:
+                size = self._size(box)
+                image, colors = self._overlay(i, box, size, roots, zone)
+                self.times['encode'] += _ms(start)
+                if roots and not colors:
                     notes.append(f'Slot {i}: no visible target contours')
                     if k and zone is None and len(self.sides) == 1:
+                        if fallback is None:
+                            fallback = i, box, size, image, colors
                         continue
-                path = display(image, out / f'slot_{i}.jpg', overlay=True)
-                images.append(dict(slot=i, role='xray', path=path, visible=visible, box=box))
-                chosen[i] = box
-                self.times['encode'] += _ms(start)
-            if panels:
-                section_hits = iter([next(batch) for _ in panels])
-                start = monotonic()
-                image = self._sheet(bounds, panels, section_hits)
-                path = display(image, out / 'sections.jpg', overlay=True)
-                images.insert(2, dict(role='section', path=path, bounds=bounds.tolist()))
-                self.times['encode'] += _ms(start)
-        list(batch)
-        if k and len(chosen) < k and visual:
-            notes.append(f'{len(chosen)}/{k} views available')
+                save_view(i, box, size, image, colors)
+                chosen += 1
+            if not chosen and fallback:
+                save_view(*fallback)
+                chosen = 1
+            if k and chosen < k:
+                notes.append(f'{chosen}/{k} views available')
         if self.s.grid is None:
             notes.append('No measured grid. Model contours only.')
-        return self._result(out, chosen if visual else boxes, targets=roots, images=images,
+        elif visual and cv is None:
+            notes.append('Signed depth maps require OpenCV.')
+        # Contours select illustrations only. All queried crops contribute measured hits.
+        return self._result(out, boxes, targets=roots, images=images,
                             per_view=per_view, zone=zone, notes=notes)
 
     def xray_view(self, slot_or_slots, *, roots=None, crop=False):
@@ -660,10 +1262,10 @@ class Review:
         bounds = self._bounds(roots) if roots and crop else None
         return self._query({i: self._box(i, bounds) for i in slots}, roots or [], per_view=True)
 
-    def inspect_objects(self, roots_or_bbox, *, k=3):
+    def _targets(self, roots_or_bbox):
         zone = None
-        if isinstance(roots_or_bbox, str) or len(roots_or_bbox) == 0 or k < 1:
-            raise ValueError('Provide roots or XYZ bounds and a positive view count')
+        if isinstance(roots_or_bbox, str) or len(roots_or_bbox) == 0:
+            raise ValueError('Provide roots or XYZ bounds')
         if isinstance(roots_or_bbox[0], str):
             roots = roots_or_bbox
             bounds = self._bounds(roots)
@@ -676,10 +1278,16 @@ class Review:
             parts = self.current.bounds
             keep = ((parts[:, 0] <= bounds[1]) & (parts[:, 1] >= bounds[0])).all(1)
             roots = sorted(set(self.current.roots[keep].tolist()))
+        return roots, bounds, zone
+
+    def inspect_objects(self, roots_or_bbox, *, k=3):
+        if k < 1:
+            raise ValueError('Provide a positive view count')
+        roots, bounds, zone = self._targets(roots_or_bbox)
         views = self.s.best_views(bounds, k=2*k, pad=.15)
         if self.current.backend == 'embreex':
-            list(self._measure(range(len(self.s.frames)), 2))
+            self._measure(range(len(self.s.frames)), 2)
         counts = [self.rank.get(r, {}) for r in np.flatnonzero(np.isin(self.names, roots))]
         views.sort(key=lambda v: not any(c.get(v['slot']) for c in counts))
         boxes = {v['slot']: v['bbox_xyxy'] for v in views}
-        return self._query(boxes, roots, bounds=bounds, zone=zone, k=k)
+        return self._query(boxes, roots, zone=zone, k=k)

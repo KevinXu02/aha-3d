@@ -152,14 +152,17 @@ try {
         player.place(v.position, v.yaw, v.pitch)
         slider.value = 1
         const f = lights.fixtures[id]
+        f.override = null
+        settle()
+        const rated = f.power.value
         f.override = 0
         settle()
         const off = luminance()
         const control = cfg.props.find((p) => p.fixture === id)
         if (control) actions.activate(control)
-        else f.override = 1
+        else lights.toggle(id)
         settle()
-        check(f.power.value > 0.99, 'Switch power ' + id)
+        check(f.override === null && Math.abs(f.power.value - rated) < 1e-6, 'Switch power ' + id)
         deltas[id] = luminance() - off
         check(deltas[id] > (v.minimum ?? 0.05), 'No luminance increase ' + id + ' ' + deltas[id])
       }

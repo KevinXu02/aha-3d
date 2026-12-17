@@ -1,6 +1,6 @@
 import * as T from 'three'
 import { HDRLoader } from 'three/addons/loaders/HDRLoader.js'
-import { atmosphere } from './time.js'
+import { atmosphere, ratedPower } from './time.js'
 
 const vec = (a) => new T.Vector3(...a)
 const literal = (a) => 'vec3(' + a.map((x) => x.toFixed(7)).join(',') + ')'
@@ -222,11 +222,17 @@ export async function lighting(scene, view, cfg, parts) {
     })
     fitRoom(textures)
   }
-  let last
+  let last, auto = atmosphere(cfg.time, cfg.day).auto
+  function toggle(id) {
+    const x = fixtures[id]
+    const lit = (x.override ?? auto) >= 0.1
+    x.override = lit ? 0 : auto >= 0.1 ? null : ratedPower
+  }
   function update(t, dt) {
     const a = atmosphere(t, cfg.day)
     if (t !== last) {
       last = t
+      auto = a.auto
       solar.value.copy(a.direction)
       tint.value.copy(a.tint)
       sun.position.copy(sun.target.position).addScaledVector(a.direction, 2 * radius)
@@ -245,5 +251,5 @@ export async function lighting(scene, view, cfg, parts) {
     }
     for (const fn of weights) fn()
   }
-  return { patch, update, fixtures }
+  return { patch, update, toggle, fixtures }
 }

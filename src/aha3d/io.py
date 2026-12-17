@@ -34,28 +34,28 @@ def signature(value):
 
 def file_record(path):
     """Cheap file metadata, not evidence of content identity."""
+    return dict(size=Path(path).stat().st_size)
+
+
+def file_snapshot(path):
+    """Transient cache key or mutation guard. Never persist in a binding."""
     stat = Path(path).stat()
-    return dict(size=stat.st_size, mtime_ns=stat.st_mtime_ns)
+    return stat.st_size, stat.st_mtime_ns
 
 
 def file_key(path):
     """Short cache filename from a path and its metadata, never file contents."""
-    return signature(dict(path=str(Path(path).resolve()), file=file_record(path)))[:24]
+    size, mtime_ns = file_snapshot(path)
+    return signature(dict(path=str(Path(path).resolve()), file=dict(size=size, mtime_ns=mtime_ns)))[:24]
 
 
-def file_matches(path, recorded):
-    """Check available metadata; legacy checksum-only records check existence only.
-
-    Legacy digests are ignored, not recalculated or represented as verified.
-    Actual format/semantic validation belongs to the consuming stage.
-    """
+def file_matches(path, recorded, *, required=False):
+    """Check existence and size, allowing absent metadata only for optional bindings."""
     path = Path(path)
-    if not path.is_file():
-        return False
-    if not isinstance(recorded, dict):
-        return True
-    actual = file_record(path)
-    return all(actual[key] == recorded[key] for key in actual if key in recorded)
+    if recorded is None:
+        return not required and path.is_file()
+    return (isinstance(recorded, dict) and type(recorded.get('size')) is int
+            and path.is_file() and recorded['size'] == path.stat().st_size)
 
 
 def write(path, value, *, compact=False):

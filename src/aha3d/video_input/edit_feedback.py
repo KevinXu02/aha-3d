@@ -83,7 +83,7 @@ def _contact_pairs(placements, scope):
                 continue
             a, b = sorted((root, partner))
             key = ('contact', contact['code'], a, b)
-            depth = contact.get('depth_m')
+            depth = None if contact['code'] == 'surface_overlap' else contact.get('depth_m')
             pair = pairs.setdefault(key, dict(depth_m=depth, escape_by_object={}))
             # A valid mirror must not hide an invalid depth on the other endpoint.
             if not _finite_nonneg(depth):
@@ -99,14 +99,18 @@ def _availability(placement):
     return value if value in ('available', 'partial') else 'unavailable'
 
 
-def _contact_coverage(placements, endpoints):
+def _contact_coverage(placements, endpoints, code, pair):
+    # A verified crossing on either endpoint proves presence. Absence needs both surfaces checked.
+    if code == 'surface_overlap' and pair:
+        return 'available'
     coverage = 'available'
     for root in endpoints:
         placement = placements.get(root, {})
         availability = _availability(placement)
         if availability == 'unavailable' or not isinstance(placement.get('contacts'), list):
             return 'unavailable'
-        if availability == 'partial':
+        # Open components lack containment tests, but their triangles are still checked.
+        if availability == 'partial' and code != 'surface_overlap':
             coverage = 'partial'
     return coverage
 
@@ -149,11 +153,11 @@ def _compare_contacts(buckets, before, after, scope, added, removed):
         prior = None if is_added else old.get(key)
         current = new.get(key)
         row = dict(kind=kind, code=code, objects=endpoints)
-        if (prior and prior['depth_m'] is None) or (current and current['depth_m'] is None):
+        if code != 'surface_overlap' and any(pair and pair['depth_m'] is None for pair in (prior, current)):
             buckets['unknown_comparisons'].append(dict(row, reason='invalid_depth_measurement'))
             continue
-        before_cov = _contact_coverage(before, endpoints)
-        after_cov = _contact_coverage(after, endpoints)
+        before_cov = _contact_coverage(before, endpoints, code, prior)
+        after_cov = _contact_coverage(after, endpoints, code, current)
         if after_cov == 'unavailable' or (not is_added and before_cov == 'unavailable'):
             buckets['unknown_comparisons'].append(dict(row, reason='unavailable_coverage'))
             continue

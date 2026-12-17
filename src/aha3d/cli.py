@@ -5,6 +5,7 @@ import argparse
 from contextlib import nullcontext
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -341,8 +342,7 @@ def _export_browser(
         return 0
     devices = rt_helpers.gpu_choices(runtime_cfg)
     env = dict(os.environ, **rt_helpers.gpu_env(devices[0] if devices else None))
-    subprocess.run(cmd, cwd=root, env=env, check=True)
-    return 0
+    return subprocess.run(cmd, cwd=root, env=env).returncode
 
 
 def _cmd_export_browser(args, root: Path) -> int:
@@ -433,16 +433,13 @@ def _cmd_run(args, root: Path) -> int:
             )
             if not final_scene:
                 raise ValueError('Browser export requested, but no output scene was produced')
-            _export_browser(
-                Path(final_scene),
-                Path(export_cfg['out']),
-                runtime_cfg,
-                root,
-                bake_lighting=bool(export_cfg.get('bake_lighting', False)),
-                bake_indirect=bool(export_cfg.get('bake_indirect', False)),
-                no_albedo_bake=bool(export_cfg.get('no_albedo_bake', False)),
-                static=bool(export_cfg.get('static', False)),
-            )
+            options = {k: bool(export_cfg.get(k)) for k in ('bake_lighting', 'bake_indirect', 'no_albedo_bake', 'static')}
+            if _export_browser(Path(final_scene), Path(export_cfg['out']), runtime_cfg, root, **options):
+                retry = ['aha3d', 'export-browser', '--scene', str(final_scene), '--out', export_cfg['out'] + '_retry']
+                retry.extend(['--runtime', str(cfg.resolve_runtime_path(root, runtime_spec))])
+                retry.extend('--' + k.replace('_', '-') for k, enabled in options.items() if enabled)
+                raise RuntimeError('Reconstructed geometry was already saved. Retry browser export independently '
+                                   'in a new directory with ' + shlex.join(retry))
             result['browser_demo'] = str(Path(export_cfg['out']) / 'demo.html')
 
     print(json.dumps(result, indent=2))

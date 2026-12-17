@@ -12,7 +12,7 @@ import subprocess
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from aha3d.io import file_record, read, signature, write
+from aha3d.io import file_record, read, write
 from aha3d.preview_size import blender_preview_size, preview_size
 
 HERE = Path(__file__).resolve().parent
@@ -134,11 +134,7 @@ def reference_input(config):
     if not manifest_path.is_file():
         return dict(unavailable, reason='Reference provenance manifest is missing', path=str(path), file=checksum)
     manifest = read(manifest_path)
-    expected = manifest.get('layers_file')
-    encoded_record = 'file-record-v1:%s:%s' % (checksum['size'],checksum['mtime_ns'])
-    if expected is None and manifest.get('layers_sha256') == encoded_record:
-        expected = checksum  # This saved Pi3X record encodes metadata, not a byte digest.
-    if expected != checksum:
+    if manifest.get('layers_file') != checksum:
         return dict(unavailable, reason='Reference file metadata differs from its provenance manifest', path=str(path), file=checksum)
     result = dict(status='available', path=str(path), file=checksum,
                   provenance=str(manifest_path), provenance_file=file_record(manifest_path),
@@ -199,7 +195,7 @@ def render_xray(config, data, scene_path, slots, out, *, validate_cameras=False)
         frame = data.frames[slot]
         photo = Path(frame['path']).resolve(); checksum = file_record(photo)
         if frame.get('file') and frame['file'] != checksum:
-            raise ValueError('Source photo hash identity changed: ' + str(photo))
+            raise ValueError('Source photo size changed: ' + str(photo))
         frames.append(dict(slot=slot, source_frame=frame['source_frame'],
             timeline_frame=frame.get('timeline_frame', frame['source_frame'] + 1),
             photo=str(photo), photo_file=checksum,

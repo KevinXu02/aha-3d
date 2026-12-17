@@ -32,10 +32,8 @@ export function interactions(canvas, scene, camera, cfg, parts, lights, walk, ev
     if (p.eye) return walk.sit(p)
     if (p.rooms?.some((id) => !resident.has(id))) return
     if (p.kind === 'player') return events.onMusicControl('toggle')
-    if (p.fixture) {
-      const f = lights.fixtures[p.fixture]
-      f.override = 1 - Math.round(f.override ?? f.power.value)
-    } else q.target = 1 - q.target
+    if (p.fixture) lights.toggle(p.fixture)
+    else q.target = 1 - q.target
     events.onInteract(!q.target && p.closeClip ? p.closeClip : p.clip, q.group, p)
   }
   function update(dt) {

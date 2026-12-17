@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from aha3d.config import identifier
-from aha3d.io import read, write
+from aha3d.io import file_record, read, write
 
 
 def binding_path(root, session):
@@ -11,9 +11,7 @@ def binding_path(root, session):
 
 def stamp(path):
     path = Path(path).resolve()
-    stat = path.stat()
-    return dict(path=str(path), size=stat.st_size, mtime_ns=stat.st_mtime_ns,
-                ctime_ns=stat.st_ctime_ns, inode=stat.st_ino, device=stat.st_dev)
+    return dict(path=str(path), **file_record(path))
 
 
 def cached_result(out):

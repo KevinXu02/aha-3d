@@ -8,7 +8,7 @@ import uuid
 
 import numpy as np
 
-from aha3d.io import file_record, read, write
+from aha3d.io import file_matches, file_record, file_snapshot, read, write
 from aha3d.engine.geometry import compile_script
 from aha3d.video_input import adaptive_tools as atomic
 from aha3d.video_input import agent_policy, context_query, depth_review, fixed_inputs, image_errors, object_context, pose_icp, shell_fit
@@ -22,20 +22,41 @@ HERE = Path(__file__).resolve().parent
 
 def candidate(path, data):
     record = read(path)
-    if record['source'] != data.binding or file_record(record['scene']) != record['scene_file']:
-        raise ValueError('Candidate scene or source binding changed')
-    if file_record(record['camera']) != record['camera_file']:
+    if record['source'] != data.binding:
+        raise ValueError('Candidate source binding changed')
+    if not file_matches(record['scene'], record.get('scene_file'), required=True):
+        raise ValueError('Candidate scene file changed')
+    if not file_matches(record['camera'], record.get('camera_file'), required=True):
         raise ValueError('Candidate camera record changed')
-    for resource,expected in record.get('dependencies',{}).items():
-        if file_record(resource)!=expected:raise ValueError('Candidate external dependency changed: '+resource)
-    if record.get('shell_layout'):
+    dependencies = record.get('dependencies', {})
+    if not isinstance(dependencies, dict):
+        raise ValueError('Candidate dependencies must map files to size records')
+    for resource, expected in dependencies.items():
+        if not file_matches(resource, expected, required=True):
+            raise ValueError('Candidate external dependency changed: ' + resource)
+    if 'shell_layout' in record or 'shell_state' in record:
         for key in ('shell_layout', 'shell_state'):
             bound = record.get(key)
-            if not bound or file_record(bound['path']) != bound['file']:
+            if not bound or not file_matches(bound['path'], bound.get('file'), required=True):
                 raise ValueError('Candidate protected ' + key + ' changed')
         if read(record['shell_state']['path']).get('shell_layout') != record['shell_layout']:
             raise ValueError('Candidate protected shell state belongs to another layout; migrate the binding explicitly')
     return record
+
+
+def candidate_snapshot(path, record):
+    paths = [record['scene'], record['camera'], *record.get('dependencies', {})]
+    if path:
+        paths.append(path)
+    paths.extend(record[key]['path'] for key in ('shell_layout', 'shell_state', 'aperture_manifest')
+                 if record.get(key))
+    return {p: file_snapshot(p) for p in paths}
+
+
+def check_snapshots(snapshots):
+    for path, original in snapshots.items():
+        if file_snapshot(path) != original:
+            raise ValueError(f'Input changed during operation: {path}')
 
 
 def save_candidate(scene, camera, objects, data, out, parent=None):
@@ -63,7 +84,7 @@ def native_source(data, request, out):
     missing = sorted(set(wanted) - prepared.keys())
     decoded = {}
     if missing:
-        if not source or not data.manifest.get('source_file') or file_record(source) != data.manifest['source_file']:
+        if not source or not data.manifest.get('source_file') or not file_matches(source, data.manifest['source_file']):
             raise ValueError('Extra RGB frames require the original bound video')
         capture = cv2.VideoCapture(str(source))
         pending, index = set(missing), 0
@@ -158,7 +179,10 @@ def adopt(config,data,request,out,root):
     """Copy a native-script artifact into host-owned immutable candidate storage."""
     previous=candidate(request['candidate'],data)
     source=Path(request['scene']).resolve()
-    original=file_record(source)
+    snapshots = candidate_snapshot(request['candidate'], previous)
+    for scene, _ in config.get('_coverage_replacements', []):
+        snapshots[scene] = file_snapshot(scene)
+    original=file_snapshot(source)
     objects=resolve_edit_objects(previous,request)
     out=Path(out);out.mkdir(parents=True,exist_ok=True)
     scope = request['edit_scope']
@@ -174,12 +198,12 @@ def adopt(config,data,request,out,root):
              '-P',HERE/'adopt_blender.py','--',out/'adopt.json',out/'built'],out/'adopt.log',
             timeout=config.get('blender_timeout',2400),env=dict(os.environ,CUDA_VISIBLE_DEVICES='',
             PYTHONPATH=str(Path(root)/'src')))
-    if file_record(source)!=original: raise ValueError('Submitted scene changed while copying')
-    candidate(request['candidate'],data)
+    if file_snapshot(source)!=original: raise ValueError('Submitted scene changed while copying')
+    check_snapshots(snapshots)
     saved=save_candidate(out/'built/room.blend',out/'built/camera.json',objects,data,out,previous['candidate_id'])
     record=read(saved)
     record['dependencies']=read(out/'built/dependencies.json')
-    record['native_submission']=dict(path=str(source),file=original)
+    record['native_submission']=dict(path=str(source),file=dict(size=original[0]))
     if not request.get('edit_scope',{}).get('structural'):
         for key in ('shell_layout','shell_state','structural_revision','aperture_manifest','authoring_frame'):
             if key in previous:record[key]=previous[key]
@@ -207,10 +231,13 @@ def build(config, data, request, out, root, previous=None):
     out=Path(out);out.mkdir(parents=True,exist_ok=True)
     # A reviewed structural revision belongs to this candidate, not the older
     # configuration that originally prepared the room.
+    snapshots = candidate_snapshot(request.get('candidate'), previous) if previous else {}
     shell = previous.get('shell_layout') if previous is not None else config.get('_agent_shell')
     if shell and not request.get('edit_scope',{}).get('structural'):
         from aha3d.video_input.geometry_support import structure
-        return structure.build(config, data, request, out, root, previous=previous, shell=shell)
+        result = structure.build(config, data, request, out, root, previous=previous, shell=shell)
+        check_snapshots(snapshots)
+        return result
     from .reconstruction_scripts import build_source
     script = compile_script(build_source(request))
     objects = resolve_edit_objects(previous, request)
@@ -231,6 +258,7 @@ def build(config, data, request, out, root, previous=None):
              '--script', path, '--context', out / 'context.json', '--out', out / 'built'],
             out / 'build.log', timeout=config.get('blender_timeout', 2400),
             env=dict(os.environ, CUDA_VISIBLE_DEVICES='', PYTHONPATH=str(Path(root) / 'src')))
+    check_snapshots(snapshots)
     folder = out / 'built'
     saved = save_candidate(folder / 'room.blend', folder / 'camera.json', objects, data, out,
                            previous['candidate_id'] if previous else None)
@@ -335,6 +363,7 @@ def run(operation, config, data, request, out, root):
     out.mkdir(parents=True, exist_ok=False)
     write(out / 'request.json', dict(operation=operation, request=request))
     record = candidate(request['candidate'], data) if request.get('candidate') else None
+    snapshots = candidate_snapshot(request['candidate'], record) if record and operation != 'edit_scene' else {}
     bound = _legacy(record) if record else None
     if operation not in ('create_scene', 'read_source_view', 'build_object_context', 'read_context', 'fit_shell') and not record:
         raise ValueError('Operation requires a saved candidate')
@@ -363,6 +392,8 @@ def run(operation, config, data, request, out, root):
         result = atomic.suggest_views(config, data, bound, request, out)
     elif operation == 'compare_depth':
         before = candidate(request['before'], data) if request.get('before') else None
+        if before:
+            snapshots.update(candidate_snapshot(request['before'], before))
         review = None if 'slots' in request else atomic.room_review(config, data, record, out, before)
         if review and all(side.meta['static'] for side in review.sides):
             result = dict(review.depth_table(request.get('stride', 2)), room_table=True)
@@ -506,7 +537,7 @@ def run(operation, config, data, request, out, root):
                                                  record['candidate_id'])
     if operation=='apply_pose_fit' and result.get('candidate') and record.get('dependencies'):
         saved=read(result['candidate']);saved.setdefault('dependencies',record['dependencies']);write(result['candidate'],saved)
-    if record: candidate(request['candidate'], data)  # Input remains unchanged after the operation.
+    check_snapshots(snapshots)
     from . import receipt_dependencies
     from aha3d.engine.evidence import display, pair
     raw = images(dict(operation=operation, result=result))

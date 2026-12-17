@@ -6,7 +6,8 @@ s = Survey.open("../context.json")
 hits = s.best_views(((0.059, -1.598, .494), (.153, -1.508, .498)), k=5)
 ```
 
-`best_views` searches every camera for XYZ bounds or a point (default `radius_m=.05`).
+`best_views` searches all cameras to select the best complementary views observing
+XYZ bounds or a point (default `radius_m=.05`), especially useful on captures with many views.
 Results include zero-based slot, source frame, timeline frame and native integer half-open
 `bbox_xyxy` with 10% padding. Use `pad=0` for the projected crop. Matches suggest visibility,
 not identity. Unknown depth is a fallback. For preview crops apply `fixed_inputs.scale_box`

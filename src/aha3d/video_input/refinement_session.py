@@ -54,9 +54,33 @@ def selected(state):
                  if p and s['revisions'].get(p, {}).get('integrity') == 'valid'), None)
 
 
+def reaudit_episode(state):
+    """Workers and material returns skip queue snapshots even in later rounds."""
+    s = initialize(state)
+    active = s['active_episode']
+    if active is not None and active >= 1 and 'queue_snapshots' in s['episodes'][active]:
+        return s['episodes'][active]
+
+
+def snapshot_queue(episode, candidate, queue):
+    """None records that the candidate had no queue before this episode."""
+    snapshots = episode.setdefault('queue_snapshots', {})
+    if candidate not in snapshots:
+        snapshots[candidate] = copy.deepcopy(queue)
+
+
+def ensure_reopened(state, candidate):
+    from . import coverage_dispatch
+    episode = reaudit_episode(state)
+    queue = state.get('coverage_queues', {}).get(candidate)
+    if episode is not None and queue is not None:
+        coverage_dispatch.reopen(state, candidate, episode)
+
+
 def select(state, candidate, reason):
     require_valid(state, candidate)
     if not isinstance(reason, str) or not reason.strip(): raise ValueError('Explain candidate selection')
+    ensure_reopened(state, candidate)
     s = initialize(state)
     s.update(selected=candidate, working=candidate)
     state['active_candidate'] = candidate
@@ -67,7 +91,9 @@ def begin(config, state, candidate, reason, *, refresh_depth=None):
     from . import coverage_dispatch
     require_valid(state, candidate)
     s = initialize(state)
-    if s['active_episode'] is not None: return s['episodes'][s['active_episode']]
+    if s['active_episode'] is not None:
+        ensure_reopened(state, candidate)
+        return s['episodes'][s['active_episode']]
     limit = config.get('max_refinement_rounds')
     if limit is not None and len(s['episodes']) >= limit: raise ValueError('Authorized episode budget exhausted')
     if not isinstance(reason, str) or not reason.strip(): raise ValueError('Describe the repair purpose')
@@ -77,12 +103,12 @@ def begin(config, state, candidate, reason, *, refresh_depth=None):
     queue = state.get('coverage_queues', {}).get(candidate)
     exhausted = queue is not None and queue['cursor'] == len(queue['groups'])
     if (s['episodes'] or exhausted) and not config.get('_material_return') and not state.get('coverage_assignment'):
-        if s['episodes'] and refresh_depth:
-            refresh_depth(candidate)
+        if s['episodes']:
+            snapshot_queue(row, candidate, queue)
+            if refresh_depth:
+                refresh_depth(candidate)
         if candidate in state.get('coverage_queues', {}):
-            previous = coverage_dispatch.reopen(state, candidate, row)
-            if previous is not None:
-                row['pre_reopen_queue'] = previous
+            coverage_dispatch.reopen(state, candidate, row)
     row['coverage_cursor'] = state.get('coverage_queues', {}).get(candidate, {}).get('cursor', 0)
     s['episodes'].append(row); s['active_episode'] = row['id']
     return row
@@ -107,12 +133,16 @@ def close(state, candidate=None, reason='', status='selected'):
     if candidate: select(state, candidate, reason)
     if s['active_episode'] is None: return dict(status='no_active_episode')
     row = s['episodes'][s['active_episode']]
+    snapshots = row.pop('queue_snapshots', {})
     if status == 'aborted':
         select(state, row['baseline'], reason)
-        if 'pre_reopen_queue' in row:
-            state.setdefault('coverage_queues', {})[row['baseline']] = row.pop('pre_reopen_queue')
-    else:
-        row.pop('pre_reopen_queue', None)
+        for path, queue in snapshots.items():
+            if queue is None:
+                state.get('coverage_queues', {}).pop(path, None)
+            else:
+                state['coverage_queues'][path] = queue
+    elif snapshots.get(row['baseline']) is not None:
+        row['prior_dispositions'] = snapshots[row['baseline']]['dispositions']
     row.update(status=status, selected=selected(state), reason_closed=reason, ended_at=time.time())
     s['active_episode'] = None
     return copy.deepcopy(row)

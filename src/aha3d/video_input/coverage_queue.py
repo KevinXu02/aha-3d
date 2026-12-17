@@ -159,7 +159,9 @@ def _zones(units, boxes, q):
     effort = q['effort']
     loads = {tuple(unit): sum(effort[i] for i in unit) for unit in units}
     total = sum(loads.values())
-    count = min(q['max_zones'], len(units), max(1, round(total / 60)))
+    count = min(q['max_zones'], len(units))
+    if not q.get('parallel_reaudit'):
+        count = min(count, max(1, round(total / 60)))
     if count == len(units):
         return units
     if count == 1:
@@ -205,17 +207,43 @@ def _zones(units, boxes, q):
     return [list(group) for group in sorted(loads)]
 
 
+def priorities(state, q, depths):
+    """Advisory routing only. A depth residual may belong to a different surface."""
+    tags = defaultdict(list)
+    for i in q['audit']:
+        tags[i].append('unresolved')
+    for key, finding in state.get('concerns', {}).items():
+        if finding.get('status') != 'resolved' or finding.get('resolved_on') != q['candidate']:
+            for i in finding.get('object_ids') or [key]:
+                tags[i].append('concern')
+    for i, decisions in q['dispositions'].items():
+        if any(d['status'] == 'deferred' for d in decisions.values()):
+            tags[i].append('deferred')
+    for code, a, b, _ in q['measurements']:
+        for i in ([a] if code.startswith('support_') else [a, b]):
+            tags[i].append('placement')
+    for i in depths:
+        tags[i].append('depth')
+    for i in q.get('unreviewed', []):
+        tags[i].append('missing coverage')
+    return {i: ', '.join(dict.fromkeys(values)) for i, values in tags.items() if i in q['effort']}
+
+
 def order_groups(groups, q, depths):
     from .repair_priorities import rank_key
     furniture = {i for unit in q['furniture_units'] for i in unit}
     penetrating = {i for code, a, b, _ in q['measurements'] if code == 'penetration' for i in (a, b)}
 
+    flagged = q.get('priorities', {})
+
     def priority(group):
         members = furniture.intersection(group)
         tier = 0 if not penetrating.isdisjoint(members) else 1 if members else 2
-        return tier, min((rank_key(depths[i]) for i in group if i in depths), default=(float('inf'),))
+        depth = min((rank_key(depths[i]) for i in group if i in depths), default=(float('inf'),))
+        return not any(i in flagged for i in group), depth, tier
 
-    return sorted(groups, key=priority)
+    return [sorted(g, key=lambda i: (i not in flagged, i not in depths, rank_key(depths[i]) if i in depths else ()))
+            for g in sorted(groups, key=priority)]
 
 
 def draft(ids, q, boxes, *, depths, open_groups=()):
@@ -241,6 +269,12 @@ def preview(q):
                 break
         load = sum(effort[i] for i in group)
         lines.append(f"{index}  {labels}  {len(group)} roots  effort {load:g}  {', '.join(anchors.values())}")
+        tags = q.get('priorities', {})
+        focus = [f'{i} ({tags[i]})' for i in group if i in tags]
+        if focus:
+            lines.append(f"   Priority ({len(focus)})  " + ', '.join(focus[:5]))
+    if q.get('omissions'):
+        lines.append('Possibly missing from the scene  ' + ', '.join(q['omissions'][:8]))
     lines.append(f"Choose 1..{q['max_zones']} zones. Dispatch up to {q['max_zones']} with dispatch_coverage "
                  "or merge/repartition with update_coverage(groups=...). Keep coupled targets together. "
                  "For a small room or light tail, handle one group directly without workers. "
@@ -268,6 +302,8 @@ def refresh_with_owners(state, candidate, record, *, dispatch_basis=None, owner_
     from .refinement_workflow import shell_ids
     revision = session.require_valid(state, candidate)
     queues = state.setdefault('coverage_queues', {})
+    if episode := session.reaudit_episode(state):
+        session.snapshot_queue(episode, candidate, queues.get(candidate))
     parent = revision['parent']
     existing = queues.get(candidate) if dispatch_basis is None else None
     previous = existing or queues.get(parent, {})
@@ -276,6 +312,7 @@ def refresh_with_owners(state, candidate, record, *, dispatch_basis=None, owner_
     kinds = {o['id']: diagnostic_schedule.kind(o) for o in record['objects']}
     assignment = state.get('coverage_assignment')
     parallel = 'parallel_workers' in state
+    # The single controller reviews shell roots directly. Parallel workers leave them to the coordinator.
     ids = kinds.keys() - shell if parallel or assignment else set(kinds)
     rows = state.get('object_audit', {}).get(candidate, {}).get('objects', {})
     boxes = _bounds(record, revision)
@@ -309,6 +346,11 @@ def refresh_with_owners(state, candidate, record, *, dispatch_basis=None, owner_
             prior_support[i] = baseline['support'][i]
     fresh.update(i for i, value in support.items() if i in prior_support and _support_trigger(prior_support[i], value))
     changed = set(revision.get('change_report', {}).get('changed_ids', []))
+    if not existing and dispatch_basis is None:
+        for i in changed:
+            decisions = previous.get('dispositions', {}).get(i, {})
+            if any(d['status'] == 'deferred' for d in decisions.values()):
+                fresh.add(i)
     events = set()
     residuals = {tuple(key) for key in previous.get('protected_residuals', []) if tuple(key) in pairs}
     # Compare once per distinct endpoint baseline and keep only its decisions.
@@ -333,7 +375,7 @@ def refresh_with_owners(state, candidate, record, *, dispatch_basis=None, owner_
     cursor = previous.get('cursor', 0)
     prior_groups = previous.get('groups', [])
     splits = []
-    # Later rounds keep closed siblings as context. Only open targets need a common owner.
+    # After a merge, already reviewed siblings can stay closed as context.
     whole_units = parallel and len(session.initialize(state)['episodes']) <= 1
     if previous.get('clusters') != clusters:
         splits = _split_clusters(prior_groups if whole_units else prior_groups[cursor:], clusters, include_new=whole_units)
@@ -349,8 +391,11 @@ def refresh_with_owners(state, candidate, record, *, dispatch_basis=None, owner_
         issue: dict(d, candidate=candidate, inherited_from=parent) for issue, d in decisions.items()}
         for i, decisions in previous.get('dispositions', {}).items() if i in ids}
     q = dict(candidate=candidate, max_zones=state.get('parallel_workers', DEFAULT_PARALLEL_WORKERS),
+             excluded_shell_ids=sorted(shell - ids),
              clusters=clusters, regions=regions, effort={i: _effort(kinds[i]) for i in ids},
              working_parent=previous.get('working_parent', candidate),
+             reopened_episode=previous.get('reopened_episode'),
+             required_roots=previous.get('required_roots', []),
              last_closed_episode=previous.get('last_closed_episode'),
              closed_episodes={i: ep for i, ep in previous.get('closed_episodes', {}).items() if i in ids},
              groups=groups, cursor=cursor, dispositions=dispositions, measurements=measurements,
@@ -368,13 +413,16 @@ def refresh_with_owners(state, candidate, record, *, dispatch_basis=None, owner_
     else:
         from .repair_priorities import routed
         depths = routed(state, candidate)
+        q['parallel_reaudit'] = previous.get('parallel_reaudit', False)
+        q['unreviewed'] = sorted(set(previous.get('unreviewed', [])) & (ids - closed))
+        q['priorities'] = priorities(state, q, depths)
         tail = groups[cursor:]
         changed_draft = parallel and (previous.get('regions') != regions or previous.get('max_zones') != q['max_zones'])
         if new or changed_draft or splits:
             groups[cursor:] = draft(new.union(*tail), q, boxes, depths=depths)
         elif previous.get('repartitioned'):
             q['repartitioned'] = True
-        elif depths:
+        elif depths or q['priorities'] != previous.get('priorities'):
             groups[cursor:] = order_groups(tail, q, depths)
     # Keep the displayed seams across identical refreshes, including after a repartition.
     if existing and before == pairs:
@@ -401,6 +449,7 @@ def refresh_with_owners(state, candidate, record, *, dispatch_basis=None, owner_
     q['omissions'] = [identity for identity, entry in sorted(inventory.items())
                       if entry.get('status') != 'excluded' and kinds.keys().isdisjoint(entry.get('model_root_ids', [identity]))]
     queues[candidate] = q
+    session.ensure_reopened(state, candidate)
     return q, fresh
 
 
@@ -431,6 +480,7 @@ def single_group(groups):
 
 
 def update(state, q, request, *, parallel=False):
+    session.ensure_reopened(state, q['candidate'])
     groups = request.get('groups')
     if groups is not None:
         tail = [i for group in q['groups'][q['cursor']:] for i in group]
@@ -509,5 +559,9 @@ def packet(q, rows, *, parallel=False):
         placement = row.get('placement', {})
         details[i] = dict(status=row.get('status', 'pending'), reason=row.get('reason'),
                           placement=placement, disposition=q['dispositions'].get(i))
+        if i in q['needs_decision']:
+            details[i]['needs_decision'] = True
+        if i in q.get('priorities', {}):
+            details[i]['priority'] = q['priorities'][i]
     return dict(cursor=q['cursor'], group_count=len(q['groups']), assigned=details,
                 working_parent=q['working_parent'], cross_group_pairs=q['seams'])

@@ -77,19 +77,27 @@ decodes and discard stale results so only the latest selection starts.
 
 Use a dedicated media GainNode before the dry/wet split (reference 0.8).
 Sweep it while checking ambience, footsteps and physical object levels stay
-constant. Master mute fades the complete mix from 0.72. Keep mechanical detail
+constant. Master mute preserves the selected level (default 0.72). Keep mechanical detail
 tight (send 0.04). Feed media through 18 ms pre-delay and a warm high shelf
 into the shared stereo convolver. Expect about 0.34–0.36 send close up,
 rising toward 0.50–0.56 with distance and door occlusion.
 
 ## Window perspective
 
-After unlock, run a quiet nonspatial `room_tone` bed and paired HRTF
-`exterior_day` and `exterior_night` loops per measured window. Stagger playback
-offsets between panes. Crossfade continuously with time, filtering through glass
-and applying distance and door transmission per window. At fixed listener pose,
-time and aperture, window gain and room tone stay constant as music starts,
-stops or changes volume. Keep ambience independent of transport and ducking.
+After unlock, route quiet nonspatial `room_tone` and staggered HRTF window
+loops through `ambienceGain` into master. Crossfade restrained, chirp-free
+`exterior_day` and `exterior_night` beds. For closed double glazing, roll the
+low-pass cutoff from 1050 to 750 Hz with distance in-room and from 420 to
+660 Hz as intervening doors open.
+
+For sparse detail, point `audio.ambience.accents.clip` at short real CC0
+takes. Schedule one distant call every 9–18 s at a randomly chosen pane,
+upstream of glass, door transmission and ambience trim. Use normalized
+`fadeStart` and `fadeEnd` to fade even an active call to zero by afternoon.
+Omit accents for beds alone.
+
+Sweep Ambience from silence to full. Confirm media, footsteps and foley stay
+constant and master mute preserves the chosen trim.
 
 ## Safari playback
 

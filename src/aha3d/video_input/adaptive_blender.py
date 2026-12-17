@@ -10,7 +10,7 @@ import numpy as np
 from mathutils import Matrix, Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from aha3d.io import file_record, read, write
+from aha3d.io import file_snapshot, read, write
 from aha3d.video_input import camera, review_runner, surface_depth_blender as surface
 from aha3d.video_input.pose_icp_blender import camera_record
 
@@ -339,7 +339,7 @@ def render_preview(scene, spec, out, rows):
     if mode not in ('material', 'gray'):
         raise ValueError('Geometry diagnostic_mode must be material or gray')
     source = Path(bpy.data.filepath)
-    before = file_record(source)
+    before = file_snapshot(source)
     old_compositing, old_sequencer = scene.render.use_compositing, scene.render.use_sequencer
     try:
         scene.render.use_compositing = scene.render.use_sequencer = False
@@ -359,7 +359,7 @@ def render_preview(scene, spec, out, rows):
             renderer.update(graphics_metadata())
     finally:
         scene.render.use_compositing, scene.render.use_sequencer = old_compositing, old_sequencer
-    if file_record(source) != before:
+    if file_snapshot(source) != before:
         raise ValueError('Saved source scene changed during geometry preview')
     write(out / 'worker.json', dict(purpose='geometry_diagnostic', roots=rows, renderer=renderer, basic_color_extraction=extraction,
         scene_saved=False, source_scene_unchanged=True, material_overrides_restored=True,
@@ -378,7 +378,7 @@ def render_material_preview(scene, spec, out, rows):
         if 'nvidia' not in (graphics['vendor'] + ' ' + graphics['renderer']).lower():
             raise RuntimeError('EEVEE material preview requires the admitted NVIDIA GPU context; software fallback is disabled')
     source = Path(bpy.data.filepath)
-    before = file_record(source)
+    before = file_snapshot(source)
     color = dict(view_transform=scene.view_settings.view_transform, look=scene.view_settings.look,
                  exposure=scene.view_settings.exposure, gamma=scene.view_settings.gamma)
     overrides = [(layer, layer.material_override) for layer in scene.view_layers]
@@ -407,7 +407,7 @@ def render_material_preview(scene, spec, out, rows):
         for layer, override in overrides:
             layer.material_override = override
         scene.render.use_compositing, scene.render.use_sequencer = compositing, sequencer
-    if file_record(source) != before:
+    if file_snapshot(source) != before:
         raise ValueError('Saved source scene changed during material preview')
     write(out / 'worker.json', dict(purpose='material_preview', roots=rows, renderer=renderer, scene_saved=False,
         source_scene_unchanged=True, material_overrides_restored=True,

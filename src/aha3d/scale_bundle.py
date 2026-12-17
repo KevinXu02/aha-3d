@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from aha3d.io import file_record, read, write, write_frozen
+from aha3d.io import file_matches, file_record, read, write, write_frozen
 
 
 def _scale(data, scale):
@@ -29,11 +29,12 @@ def _scale(data, scale):
 def _rebind(src, dst, camera, bundle, dense):
     meta = json.loads(src.read_text(), object_hook=lambda d: {k: v for k, v in d.items() if not k.endswith('_sha256')})
     original = read(camera)
-    expected = dict(cameras_file=file_record(camera), frame_indices=[f['source_frame'] for f in original['frames']])
+    frame_indices = [f['source_frame'] for f in original['frames']]
     world = original['world_transform']
     if (Path(meta.get('cameras') or camera).resolve() != camera.resolve() or
             (bundle and Path(meta.get('bundle') or bundle).resolve() != bundle) or
-            any(meta[k] != expected[k] for k in expected.keys() & meta.keys()) or
+            ('cameras_file' in meta and not file_matches(camera, meta['cameras_file'])) or
+            ('frame_indices' in meta and meta['frame_indices'] != frame_indices) or
             not np.allclose(meta.get('world_transform', world), world, atol=1e-6, rtol=0)):
         raise ValueError('Reference producer differs from the supplied cameras or bundle')
     scaled = dst.with_name('cameras.json')

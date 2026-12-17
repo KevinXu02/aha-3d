@@ -12,6 +12,9 @@ POLICY=session.POLICY
 OPERATIONS=('inspect_basis','inspect_coarse','review_coarse','propose_object_views',
             'query_object_evidence','review_objects','query_repair_priorities')
 PROMPT=session.PROMPT
+REAUDIT = ('All editable roots are open again. Recheck every zone, starting with unresolved, deferred, '
+           'placement and depth warnings. Look for missing objects and details, and compare silhouettes '
+           'and structural corners in calibrated X-rays. Use concurrent workers where available or regroup freely.')
 
 
 def initialize(state):
@@ -175,11 +178,12 @@ def quality_findings(state,candidate):
     closed = {i for group in queue.get('groups', [])[:queue.get('cursor', 0)] for i in group}
     closed.intersection_update(queue.get('dispositions', {}))
     closed.difference_update(queue.get('needs_decision', []))
+    skip_pending = closed.union(queue.get('excluded_shell_ids', []))
     # A disposition closes coverage only. Keep explicit issues and uncertainty even on closed roots.
     rows = [dict(kind='object', id=i, status=r.get('status', 'uncertain'),
                  reason=r.get('reason', 'Not reviewed on this revision'))
             for i, r in audit.get('objects', {}).items()
-            if r.get('status') != 'supported' and not (r.get('status') == 'pending' and i in closed)]
+            if r.get('status') != 'supported' and not (r.get('status') == 'pending' and i in skip_pending)]
     placement = audit.get('placement', {})
     for code, count in placement.get('counts', {}).items():
         if not count:

@@ -52,7 +52,7 @@ def _measure(path, size, mtime_ns, bbox):
                 usable_pixels=usable, area_fraction=pixels / (width * height),
                 ranking_score=score * usable, bbox=list(box), source_size_wh=[width, height],
                 measured_size_wh=[int(grey.shape[1]), int(grey.shape[0])],
-                file=dict(size=size, mtime_ns=mtime_ns))
+                file=dict(size=size))
 
 
 def image_quality(path, bbox=None):

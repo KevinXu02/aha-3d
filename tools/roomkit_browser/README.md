@@ -252,7 +252,7 @@ The candidate pool is discovered from registered chair-category assets with
 trusted orientation metadata. No scene names or fixed asset lists select it.
 Metadata is measured from
 evaluated geometry; named seat parts must be inspected in the asset review.
-Each template records the library file size and modification time.
+Each template records the library file size.
 
 The versioned `chairs-grouped-v3` seed stream is independent of tabletop generation.
 Slots sharing the original catalog `family_id` form a replacement group across
@@ -370,7 +370,7 @@ without changing static-room overview framing; check actual mesh framing visuall
 ## Completing legacy interaction metadata
 
 `prepare_interactions.py` authors an explicit JSON recipe into a distinct saved
-Blender file. Recipes record the source file size and modification time, enumerate complete object
+Blender file. Recipes record the source file size, enumerate complete object
 members, and declare seating frames/types with evidence. Existing geometry is
 compared at the source first, middle and final frames before saving. This step
 is separate from automatic discovery and must be visually reviewed before
@@ -393,14 +393,14 @@ A minimal metadata recipe has this shape (object names are exact Blender names):
 
 ```json
 {
-  "source_file": {"size": 123456, "mtime_ns": 1735689600000000000},
+  "source_file": {"size": 123456},
   "groups": [{"name": "Table interaction root", "id": "table-1",
     "class": "furniture/tables", "objects": ["Top", "Base"]}],
   "chairs": []
 }
 ```
 
-Fill `source_file` with the input file's `stat().st_size` and `stat().st_mtime_ns`. Use `root` instead of `name` to update an existing semantic root. A chair entry
+Fill `source_file` with the input file's `stat().st_size`. Use `root` instead of `name` to update an existing semantic root. A chair entry
 names its `root`, supplies `yaw` in radians, `seating_type`, `source_model_id`
 and an `evidence` description of the reviewed seat/back direction. `floor_z`
 defaults to zero. Child world geometry is retained when authoring the frame.

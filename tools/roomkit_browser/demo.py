@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """One-command saved Blender scene -> validated standalone browser demo."""
 import argparse
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -90,31 +91,44 @@ def main():
     def save():
         (out/'run.json').write_text(json.dumps(report,indent=2))
     save()
+    log_path = out/'pipeline.log'
+
+    def run_stage(cmd):
+        stage = Path(cmd[1]).name if cmd[0] == 'node' else 'export_scene.py'
+        with log_path.open('a+', errors='replace') as log:
+            start = log.tell()
+            try:
+                subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, cwd=ROOT)
+            except (subprocess.CalledProcessError, OSError) as error:
+                log.seek(start)
+                tail = ''.join(deque(log, maxlen=25)).strip()
+                hint = f'Check the {stage} output in {log_path}.'
+                if cmd[0] == 'node' and any(text in tail for text in (
+                        'MODULE_NOT_FOUND', 'Cannot find package', 'Cannot find module', 'esbuild')):
+                    hint += ' Install browser dependencies with npm ci --prefix tools/roomkit_browser'
+                detail = f'exit code {error.returncode}' if isinstance(error, subprocess.CalledProcessError) else str(error)
+                print(f'Browser export failed at {stage} ({detail}). {hint}\n{tail}', file=sys.stderr)
+                raise
+
     try:
-        with (out/'pipeline.log').open('w') as log:
-            for cmd in ([a.blender,'--background','--factory-startup','--python-exit-code','1','--python',str(HERE/'export_scene.py'),'--','--source',str(source),'--out',str(out/'scene.json'),'--auto'] + (['--tabletop'] if a.tabletop else []) + (['--chairs'] if a.chairs else []) + (['--bake-indirect'] if a.bake_indirect else []) + (['--no-albedo-bake'] if a.no_albedo_bake else []) + (['--bake-lighting'] if a.bake_lighting else []) + (['--static'] if a.static else []),
-                        ['node',str(HERE/'build.mjs'),str(out/'scene.json'),str(out/'demo.html')],
-                        ['node',str(HERE/'qa-lighting.mjs'),str(out/'demo.html'),str(out)],
-                        ['node',str(HERE/'qa-generic.mjs'),str(out/'demo.html'),str(out)],
-                        ['node',str(HERE/'qa-scene-graph.mjs'),str(out/'demo.html'),str(out)],
-                        ['node',str(HERE/'qa-streaming.mjs'),str(out/'demo-fast.html'),str(out)]):
-                subprocess.run(cmd,env=env,stdout=log,stderr=subprocess.STDOUT,check=True,cwd=ROOT)
+        for cmd in ([a.blender,'--background','--factory-startup','--python-exit-code','1','--python',str(HERE/'export_scene.py'),'--','--source',str(source),'--out',str(out/'scene.json'),'--auto'] + (['--tabletop'] if a.tabletop else []) + (['--chairs'] if a.chairs else []) + (['--bake-indirect'] if a.bake_indirect else []) + (['--no-albedo-bake'] if a.no_albedo_bake else []) + (['--bake-lighting'] if a.bake_lighting else []) + (['--static'] if a.static else []),
+                    ['node',str(HERE/'build.mjs'),str(out/'scene.json'),str(out/'demo.html')],
+                    ['node',str(HERE/'qa-lighting.mjs'),str(out/'demo.html'),str(out)],
+                    ['node',str(HERE/'qa-generic.mjs'),str(out/'demo.html'),str(out)],
+                    ['node',str(HERE/'qa-scene-graph.mjs'),str(out/'demo.html'),str(out)],
+                    ['node',str(HERE/'qa-streaming.mjs'),str(out/'demo-fast.html'),str(out)]):
+            run_stage(cmd)
         payload = json.loads((out/'scene.json').read_text())
         if 'albedo_atlases' in payload:
-            with (out/'pipeline.log').open('a') as log:
-                subprocess.run(['node', str(HERE/'qa-albedo.mjs'), str(out/'demo.html'), str(out)] + ([str(a.albedo_cameras.resolve())] if a.albedo_cameras else []),
-                               env=env, stdout=log, stderr=subprocess.STDOUT, check=True, cwd=ROOT)
+            run_stage(['node', str(HERE/'qa-albedo.mjs'), str(out/'demo.html'), str(out)]
+                      + ([str(a.albedo_cameras.resolve())] if a.albedo_cameras else []))
         if a.tabletop:
-            with (out/'pipeline.log').open('a') as log:
-                subprocess.run(['node', str(HERE/'qa-tabletop.mjs'), str(out/'demo.html'), str(out)], env=env, stdout=log, stderr=subprocess.STDOUT, check=True, cwd=ROOT)
+            run_stage(['node', str(HERE/'qa-tabletop.mjs'), str(out/'demo.html'), str(out)])
         if a.chairs:
-            with (out/'pipeline.log').open('a') as log:
-                subprocess.run(['node', str(HERE/'qa-chairs.mjs'), str(out/'demo.html'), str(out)], env=env, stdout=log, stderr=subprocess.STDOUT, check=True, cwd=ROOT)
-        if a.chairs:
+            run_stage(['node', str(HERE/'qa-chairs.mjs'), str(out/'demo.html'), str(out)])
             chair_check = json.loads((out/'chair-validation.json').read_text())
             if chair_check.get('alternativeToSourceAssetExercised'):
-                with (out/'pipeline.log').open('a') as log:
-                    subprocess.run(['node', str(HERE/'qa-chair-interaction.mjs'), str(out/'demo.html'), str(out)], env=env, stdout=log, stderr=subprocess.STDOUT, check=True, cwd=ROOT)
+                run_stage(['node', str(HERE/'qa-chair-interaction.mjs'), str(out/'demo.html'), str(out)])
         # Persist discovery separately so callers need not read geometry payloads.
         (out/'discovery.json').write_text(json.dumps(payload.get('discovery',{}),indent=2))
         report.update(status='validated',objects=len(payload['objects']),joints=len(payload['joints']),actors=len((payload.get('animation') or {}).get('actors',[])),source_file=payload['source_file'])
@@ -127,4 +141,7 @@ def main():
 
 
 if __name__=='__main__':
-    main()
+    try:
+        main()
+    except subprocess.CalledProcessError:
+        sys.exit(1)

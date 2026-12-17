@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image
 
 from aha3d.engine.budget import BudgetStop
-from aha3d.io import file_record, signature, write
+from aha3d.io import file_snapshot, signature, write
 from aha3d.video_input import adaptive_tools as atomic
 from aha3d.video_input import pose_icp
 
@@ -166,7 +166,7 @@ def proposals(config, data, record, slots, fits, out):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
     scene = record['scene']['path']
-    original = file_record(scene)
+    original = file_snapshot(scene)
     config = dict(config, _diagnostic_frames=config.get('_diagnostic_frames') or out / 'frames')
     before = render(config, data, record, slots, out / 'before')
     rows = []
@@ -186,7 +186,7 @@ def proposals(config, data, record, slots, fits, out):
         after = render(config, data, bound, slots, out / ('proposal_' + identity) / 'after')
         rows.append(dict(row, status='available', after=after,
                          delta_after_minus_before=difference(before, after)))
-    if file_record(scene) != original:
+    if file_snapshot(scene) != original:
         raise ValueError('Source candidate changed during proposal diagnostics')
     report = dict(policy=POLICY, status='available', before=before, proposals=rows,
                   proposal_applied=False,

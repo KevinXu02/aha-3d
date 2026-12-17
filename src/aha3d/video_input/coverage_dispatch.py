@@ -45,10 +45,19 @@ def seed(host, parent, ids, instructions=()):
     q = deepcopy(host_q)
     q.update(groups=[ids], cursor=0, last_closed_episode=None, closed_episodes={},
              dispositions={}, needs_decision=list(ids), working_parent=parent)
+    round_number = len(host['refinement_session']['episodes'])
+    brief = (f'Round {round_number} re-audit. Recheck every assigned root, including prior acceptances. '
+             'Start with unresolved issues, missing details and X-ray offsets.' if round_number >= 2 else
+             'Round 1. Align positions, footprints and heights before closing.')
+    brief += (' For major furniture, doors, appliances and edits, match calibrated quick_review X-rays to source photos '
+              'within ~3–5 px across complementary views. Check silhouettes, structural corners, drawer/panel gaps, '
+              'profiles, legs, rims and orientation. Fix or flag visible offsets >5 px. Workbench pairs alone can hide shifts. '
+              'Check the paired signed depth error map for gradients from depth or rotation errors and white-rimmed '
+              'patches (>= +80 mm) that may indicate missing foreground.')
     state = dict(control_policy=session.POLICY, decision_prefix='action_' + uuid.uuid4().hex[:12],
                  candidates=[parent], delivered_receipts={}, receipts=[], next_turn=0, findings=[],
                  pending_receipt=None, observation=None, repairs=0, coverage_assignment=ids,
-                 parent_instructions=list(instructions), coverage_queues={parent: q}, source_inventory=deepcopy(host['source_inventory']),
+                 parent_instructions=[brief, *instructions], coverage_queues={parent: q}, source_inventory=deepcopy(host['source_inventory']),
                  object_audit={parent: deepcopy(host['object_audit'].get(parent, {}))},
                  inventory_support=deepcopy(host.get('inventory_support', {})))
     audit = state['object_audit'][parent]
@@ -57,6 +66,10 @@ def seed(host, parent, ids, instructions=()):
                                 for i in ids if i in rows and rows[i].get('status') != 'pending'}
     depths = repair_priorities.routed(host, parent)
     for i in ids:
+        if round_number >= 2 and i in host_q['dispositions']:
+            state['parent_findings'].setdefault(i, {})['prior_dispositions'] = host_q['dispositions'][i]
+        if i in host_q.get('priorities', {}):
+            state['parent_findings'].setdefault(i, {})['priority'] = host_q['priorities'][i]
         if i in depths:
             state['parent_findings'].setdefault(i, {})['depth_priorities'] = [
                 dict(depths[i], finding='Model surface in a signed depth residual region')]
@@ -366,11 +379,10 @@ def summarize(rows):
     return summary
 
 
-def round_target_sets(state, candidate, record):
+def round_target_sets(state, candidate):
     """Return the pending editable roots and the roots requiring review each round."""
-    from . import refinement_workflow as workflow
     q = state['coverage_queues'][candidate]
-    editable = {o['id'] for o in record['objects']} - set(workflow.shell_ids(record))
+    editable = q['effort'].keys()
     pending = {i for group in q['groups'][q['cursor']:] for i in group}
     issues = {i for i, row in state.get('object_audit', {}).get(candidate, {}).get('objects', {}).items()
               if row.get('status') == 'issue'}
@@ -408,46 +420,55 @@ def boundary_roots(state, candidate, units, persistent):
 
 
 def reopen(state, candidate, episode):
-    """Draft the next episode from its open tail and current revision's repair targets."""
+    """Reopen the whole scene once per later episode. Keep endpoint obligations separate."""
     q = state['coverage_queues'][candidate]
+    if q.get('reopened_episode') == episode['id']:
+        return
     record = read(candidate)
     cursor = q['cursor']
     tail = q['groups'][cursor:]
-    pending, persistent = round_target_sets(state, candidate, record)
-    later_round = episode.get('id') != 0
-    required = boundary_roots(state, candidate, q['furniture_units'], persistent) if later_round else persistent
-    if later_round:
+    pending, persistent = round_target_sets(state, candidate)
+    depths = repair_priorities.routed(state, candidate)
+    if episode['id'] >= 1:
+        required = boundary_roots(state, candidate, q['furniture_units'], persistent)
         # One hop only. Include a target's support, not every prop resting on that support.
         partners = {q['support'][i][2] for i in required}
         for code, a, b, _ in q['measurements']:
             if code == 'penetration' and (a in required or b in required):
                 partners.update((a, b))
         required.update(partners.intersection(coverage_queue.cluster_context(q, required)))
-    elif 'parallel_workers' in state:
-        coverage_queue.expand_units(required, q['clusters'])
-    if 'parallel_workers' not in state:
-        pending = {i for group in tail for i in group}
-    if later_round:
-        episode['required_roots'] = sorted(required)
-    ids = required - pending
-    depths = repair_priorities.routed(state, candidate)
+        if candidate == episode['baseline']:
+            episode['required_roots'] = sorted(required)
+        session.snapshot_queue(episode, candidate, q)
+        ids = set(q['effort'])
+        q.update(cursor=0, working_parent=candidate, last_closed_episode=None,
+                 reopened_episode=episode['id'], required_roots=sorted(required),
+                 reopened=sorted(ids), needs_decision=sorted(ids),
+                 parallel_reaudit='parallel_workers' in state, unreviewed=sorted(pending | (ids - q['dispositions'].keys())))
+        q['priorities'] = coverage_queue.priorities(state, q, depths)
+        boxes = coverage_queue._bounds(record, session.require_valid(state, candidate))
+        q['groups'] = coverage_queue.draft(ids, q, boxes, depths=depths)
+        coverage_queue.remap_seams(q)
+        return
+    if 'parallel_workers' in state:
+        coverage_queue.expand_units(persistent, q['clusters'])
+    ids = persistent - pending
     if not ids:
         ordered = coverage_queue.order_groups(tail, q, depths)
         if ordered == tail:
             return None
-        previous_q = deepcopy(q)
+        session.snapshot_queue(episode, candidate, q)
         q['groups'][cursor:] = ordered
         coverage_queue.remap_seams(q)
-        return previous_q
+        return
 
-    previous_q = deepcopy(q)
+    session.snapshot_queue(episode, candidate, q)
     boxes = coverage_queue._bounds(record, session.require_valid(state, candidate))
     groups = coverage_queue.draft(ids | pending, q, boxes, depths=depths)
     q['groups'] = [[i for i in g if i not in ids] for g in q['groups'][:cursor]] + groups
     q['needs_decision'] = sorted(set(q['needs_decision']) | ids)
     q['reopened'] = sorted(set(q.get('reopened', [])) | ids)
     coverage_queue.remap_seams(q)
-    return previous_q
 
 
 def apply(state, candidate, record, rows):

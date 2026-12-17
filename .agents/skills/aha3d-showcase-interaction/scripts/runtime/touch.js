@@ -5,7 +5,7 @@ export function touch(canvas, get, walk, actions, isTouchDevice) {
   if (isTouchDevice) {
     for (const type of ['gesturestart', 'gesturechange', 'gestureend'])
       document.addEventListener(type, (e) => e.preventDefault(), { passive: false })
-    for (const button of document.querySelectorAll('button')) {
+    for (const button of document.querySelectorAll('button:not(#playlist button)')) {
       // Secondary fingers lack a compatibility click while another thumb steers.
       button.onpointerup = (e) => {
         if (e.pointerType === 'touch' && !e.isPrimary && document.elementFromPoint(e.clientX, e.clientY) === button)

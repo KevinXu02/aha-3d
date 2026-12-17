@@ -13,7 +13,7 @@ import sys
 import time
 
 from aha3d import owned_process
-from aha3d.io import read, signature, write
+from aha3d.io import file_record, file_snapshot, read, signature, write
 from aha3d.runtime import gpu_lease_fds
 
 POLICY = 'rgb_native_crop_no_mask'
@@ -42,9 +42,7 @@ def cache_environment(runtime):
 
 def image_binding(path):
     path = Path(path).resolve()
-    stat = path.stat()
-    return dict(path=str(path), file=dict(size=stat.st_size, mtime_ns=stat.st_mtime_ns,
-                                         inode=stat.st_ino, device=stat.st_dev))
+    return dict(path=str(path), file=file_record(path))
 
 
 class _PacketError(ValueError):
@@ -87,20 +85,24 @@ def crop_regions(inventory,size):
         old=roots[root];roots[root]=box if old is None else [min(old[0],box[0]),min(old[1],box[1]),max(old[2],box[2]),max(old[3],box[3])]
     return {'__full__':[0,0,w,h],**roots}
 
+def _score_inputs(packet, binding, runtime):
+    from aha3d.appearance import scoring
+    source = packet['source']
+    return dict(policy=POLICY, scorer=scoring.SCORER, runtime=runtime,
+                source=source, candidate=binding,
+                snapshots=[file_snapshot(image['path']) for image in (source, binding)])
+
+
 def candidate_score_cache(out, packet, binding, runtime):
     """Per-candidate rows of one view, keyed by everything they depend on: the source and candidate image
     paths and file metadata, the regions, the crop policy and the scorer. A candidate scored in an earlier comparison of the same
     view (the incumbent, or an option compared again) reuses its exact rows instead of being scored again."""
-    from aha3d.appearance import scoring
-    key=signature(dict(policy=POLICY,scorer=scoring.SCORER,runtime=runtime,source=packet['source'],
-                       candidate=binding,regions=packet['regions']))
+    key = signature(dict(_score_inputs(packet, binding, runtime), regions=packet['regions']))
     return Path(out).parent.parent.parent/'by_candidate'/(key+'.json')
 
 def region_score_cache(out, packet, binding, runtime):
     """Rows shared by all region selections for one source and candidate pair."""
-    from aha3d.appearance import scoring
-    key = signature(dict(policy=POLICY, scorer=scoring.SCORER, runtime=runtime,
-                         source=packet['source'], candidate=binding))
+    key = signature(_score_inputs(packet, binding, runtime))
     return Path(out).parent.parent.parent / 'by_candidate' / ('regions_' + key + '.json')
 
 

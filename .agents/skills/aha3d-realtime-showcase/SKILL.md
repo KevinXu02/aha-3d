@@ -50,7 +50,7 @@ the assembly input, manifest, dependencies, final site integration, QA and ZIP.
 Use separate `checks/<discipline>/` for specialist evidence.
 [main.js](scripts/runtime/main.js) owns the render clock and resident room IDs.
 Interaction registers groups by ID in `parts`, writes spring state and normalized
-`open`, and sets fixture overrides. Visual owns fixture power, shadows and
+`open`, and calls Visual’s `toggle(id)`. Visual owns fixture power, shadows and
 device flags. Sound owns playback and exposes callbacks directly to Interaction.
 
 | Signal | Producer and consumer |
@@ -58,9 +58,10 @@ device flags. Sound owns playback and exposes callbacks directly to Interaction.
 | `onStep(position, room, metres)` | Walk sends actual ground displacement to Sound. |
 | `onInteract(clip, group, record)`, `motor(record, group, speed)` | Interaction supplies a moving transform and clip or normalized speed. |
 | `onDoorAngle(id, radians)` | Interaction sends signed rotation to Sound. Visual reads the same leaf's openness for spill. |
-| `onMusicControl(command)`, `onMusicVolume(0…1)`, `onMute()` | HUD or player sends `prev`, `toggle` or `next` to Sound. Mute returns the new boolean. |
+| `onMusicControl(command)` | HUD or player sends `prev`, `toggle`, `next` or a zero-based track index to Sound. |
+| `setVolume(v)`, `onMusicVolume(v)`, `setAmbienceVolume(v)`, `onMute()` | HUD sets master, media or ambience independently (0…1). Mute toggles master. |
 | `onTimeChange(t)` | Main forwards the HUD clock to Sound on change and drives Visual every frame. Day, Sunset and Night correspond to 0, 0.5 and 1. |
-| `musicState()` | Sound returns zero-based track, playing, musicVolume and muted for HUD sync. |
+| `musicState()` | Sound returns track, playing, volume, musicVolume, ambienceVolume and muted for HUD sync. |
 
 ## Phase 1 · Parallel execution
 

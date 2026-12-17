@@ -10,7 +10,7 @@ import numpy as np
 from chair_geometry import forward_table_distance
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
-from aha3d.io import file_record
+from aha3d.io import file_record, file_snapshot
 
 
 def prepare(scene):
@@ -62,10 +62,11 @@ def prepare(scene):
         while identity in used_ids:
             identity += '-'
         used_ids.add(identity)
+        snapshot = file_snapshot(card['library'])
         place_asset(asset, instance_id=identity, project_root=project)
         templates.append({'id': identity, 'asset_id': asset, 'label': label,
                           'seating_type': entry.get('seating_type'), 'model_id': entry['family_id'],
-                          'library_file': card['library_file'],
+                          'library_file': card['library_file'], 'library_snapshot': snapshot,
                           'library': str(card['library']), 'orientation': {k:v for k,v in card['orientation'].items() if k != 'evidence'}})
     bpy.context.view_layer.update()
     return {'schema_version': 2, 'slots': slots, 'templates': templates,
@@ -121,7 +122,7 @@ def finish(payload, spec):
     for template in templates:
         parts = [m for m in payload['meshes'] if m['owner'] == template['id']]
         template['meshes'], template['proxies'], template['specification'] = normalize(parts, np.eye(4))
-        if file_record(template['library']) != template['library_file']:
+        if file_snapshot(template['library']) != template.pop('library_snapshot'):
             raise ValueError('Chair library changed during export: '+template['asset_id'])
         template.pop('library')
     for slot in slots:

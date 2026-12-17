@@ -26,7 +26,11 @@ function paths(parts, room) {
 
 export function audio(cfg, parts, isTouchDevice) {
   const { clips, ir, stride, player, playlist } = cfg.audio
-  const masterLevel = 0.72, musicReference = 0.8
+  const musicReference = 0.8
+  let masterLevel = 0.72, ambienceVolume = 1
+  const accents = cfg.audio.ambience?.accents
+  const panes = [], calls = []
+  let ambienceGain, accentGain, nextAccent, callIndex = 0
   const buffers = new Map(), last = new Map(), voices = new Set(), motors = new Map()
   const queue = [], errors = [], listener = new Vector3(...cfg.start)
   let ctx, master, meter, reverb, contactFilter, delay, inline, routes, room, partCount
@@ -100,6 +104,9 @@ export function audio(cfg, parts, isTouchDevice) {
       document.addEventListener('visibilitychange', recover)
       master = ctx.createGain()
       master.gain.value = muted ? 0 : masterLevel
+      ambienceGain = ctx.createGain()
+      ambienceGain.gain.value = ambienceVolume
+      ambienceGain.connect(master)
       meter = ctx.createAnalyser()
       master.connect(meter).connect(ctx.destination)
       reverb = ctx.createConvolver()
@@ -144,8 +151,8 @@ export function audio(cfg, parts, isTouchDevice) {
       hops === 1 ? 65 + 10 * far + 10 * (1 - through) : 105 + 10 * far + 15 * (1 - through)
     let volume = gain * v.volume
     if (v.window) {
-      low = hops ? 500 + 350 * through : 2300 - 700 * far
-      volume *= key === 'exterior_day' ? 1 - night : night
+      low = hops ? 420 + 240 * through : 1050 - 300 * far
+      v.trim.gain.setTargetAtTime(key === 'exterior_day' ? 1 - night : night, now, 0.15)
     }
     if (v.detail) volume *= 1 - M.smoothstep(d, 0.6, 2.5)
     if (v.music) {
@@ -173,7 +180,7 @@ export function audio(cfg, parts, isTouchDevice) {
     source.loop = loop
     if (foot) source.playbackRate.value = 0.96 + 0.08 * Math.random()
     lp.type = 'lowpass'
-    lp.frequency.value = foot ? (key === 'soft' ? 170 : 220) : 18000
+    lp.frequency.value = options.window ? 1050 : foot ? (key === 'soft' ? 170 : 220) : 18000
     lp.Q.value = foot ? 0.6 : 0.707
     hp.type = 'highpass'
     hp.frequency.value = 32
@@ -185,9 +192,9 @@ export function audio(cfg, parts, isTouchDevice) {
     send.gain.value = contact ? irSends[foot ? 0 : 1] : options.detail ? 0.04 : 0.34
     level.gain.value = loop || options.music ? 0 : volume
     const trim = ctx.createGain()
-    trim.gain.value = options.music ? musicVolume / musicReference : 1
+    trim.gain.value = options.window ? 0 : options.music ? musicVolume / musicReference : 1
     source.connect(trim).connect(hp).connect(lp).connect(level).connect(pan)
-    pan.connect(master)
+    pan.connect(options.window ? ambienceGain : master)
     if (!options.window) pan.connect(send).connect(contact ? contactFilter : options.music ? delay : reverb)
     const v = { ...options, contact, trim, source, pan, lp, hp, level, group, anchor, foot, volume, key, send, started: ctx.currentTime }
     spatial(v)
@@ -206,12 +213,18 @@ export function audio(cfg, parts, isTouchDevice) {
   }
 
   async function ambience() {
+    if (accents)
+      for (const url of clips[accents.clip])
+        load(url).then((buffer) => { if (buffer) calls.push(buffer) })
     let index = 0
     for (const r of cfg.rooms) {
       for (const w of r.windows) {
         const p = new Vector3(...w.center)
-        const opts = { loop: true, window: true, volume: 0.26, room: r.id, offset: index++ * 3.71 }
-        play('exterior_day', null, p, opts)
+        const opts = { loop: true, window: true, volume: 0.15, room: r.id, offset: index++ * 3.71 }
+        play('exterior_day', null, p, opts).then((v) => {
+          // Enter after the day crossfade, before glass, transmission and HRTF.
+          if (v && accents) panes.push(v.hp)
+        })
         play('exterior_night', null, p, opts)
       }
     }
@@ -221,9 +234,30 @@ export function audio(cfg, parts, isTouchDevice) {
     air.gain.value = 0
     source.buffer = buffer
     source.loop = true
-    source.connect(air).connect(master)
+    source.connect(air).connect(ambienceGain)
     source.start()
     air.gain.setTargetAtTime(0.055, ctx.currentTime, 0.15)
+  }
+
+  function accentLevel() {
+    return 1 - M.smoothstep(night, accents.fadeStart, accents.fadeEnd)
+  }
+  function updateAccents() {
+    if (!panes.length || !calls.length || !accentLevel()) return
+    const now = ctx.currentTime
+    nextAccent ??= now + 9 + Math.random() * 9
+    if (now < nextAccent || accentGain) return
+    nextAccent = null
+    const source = ctx.createBufferSource()
+    source.buffer = calls[callIndex++ % calls.length]
+    accentGain = ctx.createGain()
+    accentGain.gain.value = accentLevel()
+    source.connect(accentGain).connect(panes[Math.floor(Math.random() * panes.length)])
+    source.onended = () => {
+      accentGain.disconnect()
+      accentGain = null
+    }
+    source.start()
   }
 
   function fade(v) {
@@ -240,7 +274,8 @@ export function audio(cfg, parts, isTouchDevice) {
       if (music) offset = ctx.currentTime - music.started + music.offset
     } else {
       buffers.delete(playlist[track].url)
-      track = (track + (command === 'next' ? 1 : -1) + playlist.length) % playlist.length
+      track = Number.isInteger(command) ? command :
+        (track + (command === 'next' ? 1 : -1) + playlist.length) % playlist.length
       playing = true
       offset = 0
     }
@@ -260,6 +295,14 @@ export function audio(cfg, parts, isTouchDevice) {
   function onMusicVolume(value) {
     musicVolume = M.clamp(value, 0, 1)
     music?.trim.gain.setTargetAtTime(musicVolume / musicReference, ctx.currentTime, 0.04)
+  }
+  function setAmbienceVolume(v) {
+    ambienceVolume = M.clamp(v, 0, 1)
+    ambienceGain?.gain.setTargetAtTime(ambienceVolume, ctx.currentTime, 0.04)
+  }
+  function setVolume(v) {
+    masterLevel = M.clamp(v, 0, 1)
+    if (!muted) master?.gain.setTargetAtTime(masterLevel, ctx.currentTime, 0.025)
   }
   function onMute() {
     muted = !muted
@@ -302,6 +345,13 @@ export function audio(cfg, parts, isTouchDevice) {
   }
   function onTimeChange(t) {
     night = t
+    if (accents && !accentLevel()) nextAccent = null
+    if (accentGain) {
+      const gain = accentGain.gain
+      gain.cancelScheduledValues(ctx.currentTime)
+      gain.setValueAtTime(gain.value, ctx.currentTime)
+      gain.linearRampToValueAtTime(accentLevel(), ctx.currentTime + 0.04)
+    }
   }
   function update(camera) {
     listener.copy(camera.position)
@@ -318,6 +368,7 @@ export function audio(cfg, parts, isTouchDevice) {
       routes = null
     }
     if (!master) return
+    if (accents) updateAccents()
     const forward = camera.getWorldDirection(new Vector3())
     const up = camera.up.clone().applyQuaternion(camera.quaternion)
     for (const [key, p] of Object.entries({ position: listener, forward, up }))
@@ -325,7 +376,7 @@ export function audio(cfg, parts, isTouchDevice) {
     for (const v of voices) spatial(v)
   }
   function musicState() {
-    return { track, playing, musicVolume, muted }
+    return { track, playing, volume: masterLevel, musicVolume, ambienceVolume, muted }
   }
   function state() {
     const data = new Float32Array(meter?.fftSize ?? 1)
@@ -338,11 +389,11 @@ export function audio(cfg, parts, isTouchDevice) {
       voices: [...voices].map((v) => ({
         low: v.lp.frequency.value, high: v.hp.frequency.value,
         position: ['X', 'Y', 'Z'].map((k) => v.pan['position' + k].value),
-        gain: v.level.gain.value, send: v.window ? 0 : v.send.gain.value,
+        gain: v.level.gain.value * (v.window ? v.trim.gain.value : 1), send: v.window ? 0 : v.send.gain.value,
         foot: v.foot, key: v.key,
       })),
     }
   }
   return { onMute, onInteract, motor, onStep, onTimeChange, onDoorAngle,
-    onMusicVolume, onMusicControl, musicState, update, state, play }
+    setVolume, setAmbienceVolume, onMusicVolume, onMusicControl, musicState, update, state, play }
 }

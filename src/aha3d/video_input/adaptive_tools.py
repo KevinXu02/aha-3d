@@ -3,7 +3,7 @@ from pathlib import Path
 import os
 import sys
 import numpy as np
-from aha3d.io import file_record, file_matches, read, write
+from aha3d.io import file_record, file_matches, file_snapshot, read, write
 from aha3d.video_input import context_query, depth_review, mesh_xray
 from aha3d.video_input.geometry_review import process
 HERE = Path(__file__).resolve().parent
@@ -47,16 +47,10 @@ def diagnostic_mode(config, value=None):
         raise ValueError('Geometry diagnostic_mode must be material (base colors) or gray')
     return mode
 
-def identity(path):
-    stat = Path(path).stat()
-    # Some shared mounts advance ctime while writing back atime after a read.
-    return dict(size=stat.st_size, mtime_ns=stat.st_mtime_ns, inode=stat.st_ino, device=stat.st_dev)
-
-
 
 def verify_files(files):
     for path, expected in files.items():
-        if not Path(path).is_file() or identity(path) != expected:
+        if not Path(path).is_file() or file_record(path) != expected:
             raise ValueError('Bound file changed or is missing: ' + path)
 
 
@@ -344,9 +338,10 @@ def _diagnostic_start(policy, data, record, slots, out, options):
              HERE / 'gpu_xray_blender.py', HERE / 'diagnostic_worker.py', HERE / 'diagnostic_worker_blender.py', HERE.parent/'workbench_runtime.py',
              HERE / 'geometry_review.py', HERE / 'review_runner.py',
              HERE.parents[0] / 'appearance' / 'source_texture_blender.py']
+    snapshots = {str(p): file_snapshot(p) for p in paths}
     binding = dict(policy=policy, candidate_id=record.get('candidate_id'),
                    scene=str(paths[0]), size=list(data.size), views=views(data, slots),
-                   options=options, files={str(p): identity(p) for p in paths})
+                   options=options, files={p: dict(size=size) for p, (size, _) in snapshots.items()})
     existing = out / 'binding.json'
     if existing.exists():
         if read(existing) != binding:
@@ -354,23 +349,25 @@ def _diagnostic_start(policy, data, record, slots, out, options):
         if not (out / 'result.json').is_file() or not (out / 'artifacts.json').is_file():
             raise ValueError('Diagnostic output is incomplete; preserve it and use a distinct output')
         verify_files(read(out / 'artifacts.json'))
-        return out, binding, read(out / 'result.json')
+        return out, snapshots, read(out / 'result.json')
     # A legacy producer directory must never be silently promoted to this policy.
     if (out / 'xray').exists() or (out / 'visibility').exists() or (out / 'result.json').exists():
         raise ValueError('Unbound diagnostic output already exists; use a distinct output')
     write(existing, binding)
-    return out, binding, None
+    return out, snapshots, None
 
 
-def _diagnostic_finish(out, binding, result):
-    verify_files(binding['files'])
+def _diagnostic_finish(out, snapshots, result):
+    for path, snapshot in snapshots.items():
+        if file_snapshot(path) != snapshot:
+            raise ValueError('Diagnostic input changed during processing: ' + path)
     result = dict(result, binding=str(out / 'binding.json'), report=str(out / 'result.json'))
     write(out / 'result.json', result)
     paths = [result['binding'], result['report'], result.get('ranking_report')]
     paths.extend(row['path'] for row in result.get('images', []))
     for row in result.get('target_images', []):
         paths.extend([row['path'], row.get('data'), row.get('sample_path'), row.get('feature_edges_path')])
-    write(out / 'artifacts.json', {p: identity(p) for p in set(paths) if p})
+    write(out / 'artifacts.json', {p: file_record(p) for p in set(paths) if p})
     return result
 
 

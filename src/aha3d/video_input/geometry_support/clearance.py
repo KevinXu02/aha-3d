@@ -9,7 +9,7 @@ from copy import deepcopy
 from pathlib import Path
 import shutil
 import numpy as np
-from aha3d.io import file_record, read, write
+from aha3d.io import file_record, file_snapshot, read, write
 
 
 def _wall_geometry(wall):
@@ -291,7 +291,7 @@ def prepare_manifest(data, shell_record, accepted_manifest_record, target_apertu
     """Write an unreviewed manifest and numeric evidence in a new claimed folder.
 
     Caller must own/claim out before calling; this pure numeric factory has no
-    reconstruction acceptance scope. Every *_record is {path, file:{size,mtime_ns}}. The existing accepted manifest
+    reconstruction acceptance scope. Every *_record is {path, file:{size}}. The existing accepted manifest
     is checked with aperture_stage.load_reviewed. All untargeted aperture objects
     are preserved exactly. Caller then uses the ordinary native build/review path.
     """
@@ -299,8 +299,10 @@ def prepare_manifest(data, shell_record, accepted_manifest_record, target_apertu
     out = Path(out).resolve()
     if out.exists() and any(out.iterdir()):
         raise ValueError('Clearance proposal needs a new distinct output folder')
-    layout = _checked(shell_record)
     producer = _record(__file__)
+    snapshots = {r['path']: file_snapshot(r['path']) for r in
+                 (shell_record, accepted_manifest_record, reviewed_clear_record, reviewed_solid_record, producer)}
+    layout = _checked(shell_record)
     accepted = aperture_stage.load_reviewed(accepted_manifest_record, data.binding, shell_record)
     if accepted.get('status') != 'source_reviewed':
         raise ValueError('Seed manifest must be source reviewed')
@@ -332,13 +334,13 @@ def prepare_manifest(data, shell_record, accepted_manifest_record, target_apertu
                    shell=shell_record, aperture_id=target_aperture_id, wall_id=wall['id'],
                    inputs=inputs, coverage='Every integer native pixel center inside every reviewed disk; no continuous-disk or camera-uncertainty guarantee')
     # Recheck source files after computation and before emitting a bound manifest.
-    for record in (shell_record, *inputs.values()):
-        if file_record(record['path']) != record['file']:
+    for path, snapshot in snapshots.items():
+        if file_snapshot(path) != snapshot:
             raise ValueError('Clearance input changed during proposal')
     # Preserve the actual producer for future code revisions; no content hashes.
     out.mkdir(parents=True, exist_ok=True)
     shutil.copy2(__file__, out/'clearance_producer.py')
-    if file_record(out/'clearance_producer.py') != producer['file'] or file_record(__file__) != producer['file']:
+    if file_record(out/'clearance_producer.py') != producer['file'] or file_snapshot(__file__) != snapshots[producer['path']]:
         raise ValueError('Producer metadata changed during snapshot')
     inputs['producer'] = _record(out/'clearance_producer.py')
     write(out/'numeric.json', numeric)

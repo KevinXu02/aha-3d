@@ -38,7 +38,7 @@ class Inputs:
                 if image.size != self.size:
                     raise ValueError('Source frame raster differs: ' + str(path))
             actual = file_record(path)
-            if frame.get('file') and frame['file'] != actual:
+            if frame.get('file') and frame['file'].get('size') != actual['size']:
                 raise ValueError('Source image metadata differs: ' + str(path))
             frame.update(path=str(path), file=actual)
             images.append(dict(slot=slot, source_frame=identity, file=actual))

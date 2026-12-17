@@ -4,7 +4,6 @@ Independent producers persist partial results. Missing depth/X-ray is a diagnost
 never an edit gate. RGB metrics use plain renders, never the overlays.
 """
 import argparse
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from contextvars import copy_context
@@ -84,17 +83,14 @@ def _static(review, config, data, candidate, before, units, out, root, *, slots,
         visual = 'xray' in requested
         if automatic and not visual:
             boxes = dict(list(boxes.items())[:count])
-        plans.append((row, boxes, bounds, zone, automatic, chosen, explicit, cohort))
-    counts = Counter((i, tuple(b)) for row, boxes, *_ in plans if 'xray' in row['requested_modalities']
-                     for i, b in boxes.items())
-    shared = {key:None for key, n in counts.items() if n > 1}
-    for row, boxes, bounds, zone, automatic, chosen, explicit, cohort in plans:
+        plans.append((row, boxes, zone, automatic, chosen, explicit, cohort))
+    for row, boxes, zone, automatic, chosen, explicit, cohort in plans:
         requested, members = row['requested_modalities'], row['object_ids']
         visual = 'xray' in requested
         if visual or 'signed_depth' in requested:
             try:
-                result = review._query(boxes, members, bounds=bounds, zone=zone,
-                    k=count if automatic and visual else None, visual=visual, shared=shared)
+                result = review._query(boxes, members, zone=zone,
+                    k=count if automatic and visual else None, visual=visual)
                 row['review'] = result['details']
                 info = read(result['details'])
                 boxes = {int(i): box for i, box in info['boxes'].items()}
@@ -106,7 +102,7 @@ def _static(review, config, data, candidate, before, units, out, root, *, slots,
                         kind, slot = im['role'], im.get('slot')
                         row['evidence_catalog'].append(dict(id=f'{kind}:{slot}', kind=kind, slot=slot,
                             view_mode=view_mode, path=im['path']))
-                    row['images'].extend(result['images'])
+                    row['images'].extend(im['path'] for im in result['images'])
                 if 'signed_depth' in requested:
                     measurements = [r for r in info['rows'] if r['rays'] and (not members or r['root'] in members)]
                     row['rows'] = measurements
@@ -543,7 +539,7 @@ def merge_rois(existing, additional):
     return merged
 
 
-CANDIDATE_VISUALS = {'section', 'comparison', 'change_xray', 'render', 'depth', 'xray'}
+CANDIDATE_VISUALS = {'depth_map', 'comparison', 'change_xray', 'render', 'depth', 'xray'}
 
 
 def preview_images(result, request, image_limit):
@@ -779,10 +775,10 @@ def query(value,request,out):
                 default_kinds=['source','render'] if fallback else ['comparison']
                 mode=request.get('view_mode','full' if fallback else 'zoom')
             if 'rows' in r.get('metrics', {}):
-                default_kinds, mode = ['xray', 'section', 'render'], request.get('view_mode')
+                default_kinds, mode = ['xray', 'depth_map', 'render'], request.get('view_mode')
             kinds=request.get('kinds',default_kinds)
-            images=[x for x in catalog if x['kind'] in kinds and (x['kind']=='section' or
-                    ((mode is None or x.get('view_mode')==mode) and x.get('slot') in request.get('slots',r['slots'])))]
+            images = [x for x in catalog if x['kind'] in kinds and (mode is None or x.get('view_mode') == mode)
+                      and x.get('slot') in request.get('slots', r['slots'])]
             image_rows.extend(dict(object_id=r['id'],path=x['path'],kind=x['kind'],slot=x.get('slot')) for x in images)
             item['image_status']='available' if images else 'unavailable'
         output['objects'].append(item)

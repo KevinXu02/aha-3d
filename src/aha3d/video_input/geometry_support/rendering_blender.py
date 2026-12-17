@@ -18,7 +18,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[4]
 sys.path[:0] = [str(ROOT), str(ROOT / 'src')]
-from aha3d.io import file_record, read, write
+from aha3d.io import file_record, file_snapshot, read, write
 from aha3d.blender.workbench import graphics_metadata, neutral
 from aha3d.video_input.adaptive_blender import check_render_camera, frame_camera
 
@@ -140,7 +140,7 @@ def render(spec, out):
         raise ValueError('Workbench outputs already exist; use a distinct output')
     if bpy.context.scene.camera is None or not bpy.data.filepath:
         raise ValueError('Open a saved scene with its native source camera before rendering')
-    source = Path(bpy.data.filepath).resolve(); before_file = file_record(source)
+    source = Path(bpy.data.filepath).resolve(); before_file = file_snapshot(source)
     scene = bpy.context.scene
     rows = []
     started = time.monotonic()
@@ -183,13 +183,13 @@ def render(spec, out):
             CUDA_VISIBLE_DEVICES=os.environ.get('CUDA_VISIBLE_DEVICES'),
             LIBGL_ALWAYS_SOFTWARE=os.environ.get('LIBGL_ALWAYS_SOFTWARE'))
         renderer.update(graphics_metadata())
-    if file_record(source) != before_file:
+    if file_snapshot(source) != before_file:
         raise ValueError('Saved input scene changed during Workbench rendering')
     result = dict(status='available', renderer=renderer, images=rows,
         material_colors=colors, basic_color_extraction=extraction,
         material_overrides_restored=True, native_bindings=dict(size=views[0]['source_wh'], preview_size=list(size), percent=percent,
             slots=[v['slot'] for v in views], camera_policy='Exact saved source camera checked before and after each render'),
-        source_scene=dict(path=str(source), file=before_file), source_scene_unchanged=True,
+        source_scene=dict(path=str(source), file=dict(size=before_file[0])), source_scene_unchanged=True,
         scene_saved=False, geometry_edited=False, camera_fitted=False,
         elapsed_seconds=time.monotonic()-started,
         interpretation='Geometry/basic-color diagnostic; not photometric material fidelity or formal acceptance.')

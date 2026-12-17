@@ -1,5 +1,7 @@
 import { Color, Vector3, MathUtils as M } from 'three'
 
+export const ratedPower = 0.88
+
 export function atmosphere(value, day) {
   const t = M.clamp(value, 0, 1)
   const dusk = M.smoothstep(t, 0, 0.5), night = M.smoothstep(t, 0.5, 1)
@@ -15,6 +17,6 @@ export function atmosphere(value, day) {
     tint: rgb([0.97, 0.97, 0.93], [0.28, 0.38, 0.61], [0.032, 0.071, 0.175]),
     reflection: mix(0.67, 0.34, 0.114),
     exposure: mix(1.18, 1.12, 1.21),
-    auto: mix(0, 0.2, 0.88),
+    auto: mix(0, 0.2, ratedPower),
   }
 }

@@ -10,14 +10,14 @@ import numpy as np
 from mathutils import Matrix,Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
-from aha3d.io import file_record
+from aha3d.io import file_snapshot
 
 
 def main():
  p=argparse.ArgumentParser();p.add_argument('--source',type=Path,required=True);p.add_argument('--recipe',type=Path,required=True);p.add_argument('--out',type=Path,required=True)
  a=p.parse_args(sys.argv[sys.argv.index('--')+1:]);assert a.source.resolve()!=a.out.resolve();assert not a.out.exists()
- recipe=json.loads(a.recipe.read_text());source_file=file_record(a.source)
- if source_file!=recipe['source_file']:raise ValueError('Source size or modification time differs from the recipe')
+ recipe=json.loads(a.recipe.read_text());source=file_snapshot(a.source);source_file=dict(size=source[0])
+ if source_file!=recipe['source_file']:raise ValueError('Source size differs from the recipe')
  bpy.ops.wm.open_mainfile(filepath=str(a.source));scene=bpy.context.scene
  def geometry():
   result={}
@@ -62,7 +62,7 @@ def main():
  if maximum>2e-5:raise ValueError('Metadata authoring moved native geometry: '+str(maximum))
  scene.frame_set(scene.frame_start);a.out.parent.mkdir(parents=True,exist_ok=True)
  bpy.ops.wm.save_as_mainfile(filepath=str(a.out))
- assert file_record(a.source)==source_file
+ assert file_snapshot(a.source)==source
  (a.out.parent/'metadata-validation.json').write_text(json.dumps(dict(passed=True,source=a.source.name,source_file=source_file,recipe=a.recipe.name,maximum_world_vertex_error_m=maximum,sampled_frames=sorted(set(k[0] for k in before)),objects_checked=len(before),chairs=frames,groups=[{k:v for k,v in group.items() if k in ('id','name','class','root','objects','movable')} for group in recipe['groups']]),indent=2))
  print('METADATA_VALIDATED',a.out,maximum)
 

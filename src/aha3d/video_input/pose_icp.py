@@ -7,7 +7,7 @@ import tempfile
 
 import numpy as np
 
-from aha3d.io import file_record, read, write
+from aha3d.io import file_record, file_snapshot, read, write
 from aha3d.video_input import depth_review
 
 
@@ -677,14 +677,14 @@ def inspect_contacts(config, scene, object_ids, out, *, offset=0, limit=12, sele
         if up.shape != (3,) or not np.isfinite(up).all() or np.linalg.norm(up) < 1e-8:
             raise ValueError('Support candidate ranking needs a finite working up direction')
         working_up = (up / np.linalg.norm(up)).tolist()
-    scene=Path(scene).resolve();out=Path(out).resolve();before=file_record(scene);out.mkdir()
+    scene=Path(scene).resolve();out=Path(out).resolve();before=file_snapshot(scene);out.mkdir()
     write(out/'input.json',dict(object_ids=object_ids,offset=offset,limit=limit,policy=PLANE_POLICY,
         selection=selection, working_up=working_up, components=components))
     command=[config['runtime']['blender'],'-b',str(scene),'-t','4','--disable-autoexec','--python-exit-code','1',
              '-P',str(Path(__file__).with_name('pose_icp_blender.py')),'--','contacts',str(out)]
     process(command,out/'contacts.log',env=dict(os.environ,CUDA_VISIBLE_DEVICES='',PYTHONPATH=str(Path(__file__).resolve().parents[2])),
             timeout=config.get('blender_timeout',2400))
-    if file_record(scene)!=before:raise ValueError('Contact inspection source scene changed')
+    if file_snapshot(scene)!=before:raise ValueError('Contact inspection source scene changed')
     return dict(read(out/'contacts.json'),source_scene_unchanged=True,scene_saved=False)
 
 
@@ -711,7 +711,8 @@ def prepare(config, data, index, authored, scene, out, supported=(), *, constrai
     source = depth_review.source_spec(config)
     code = [Path(__file__).with_name(name) for name in
             ('pose_icp.py','pose_icp_blender.py','review_runner.py','depth_review.py')]
-    binding = dict(schema_version=2, scene=str(scene), file=file_record(scene), data=data.binding,
+    before = file_snapshot(scene)
+    binding = dict(schema_version=2, scene=str(scene), file=dict(size=before[0]), data=data.binding,
                    cohort=cohort, source=source, batch_size=batch_size,
                    code={path.name:file_record(path) for path in code},
                    observations={v[k]:file_record(v[k]) for o in cohort for v in o['views'] for k in ('mask','points')})
@@ -802,7 +803,7 @@ def prepare(config, data, index, authored, scene, out, supported=(), *, constrai
         result = dict(binding=binding, proposals=candidates, images=images, image=images[0] if images else None,
                       admissions=admissions, batches=batches, qualified_count=len(cohort),
                       files={str(out/p.relative_to(tmp)):file_record(p) for p in files})
-        if file_record(scene) != binding['file']:
+        if file_snapshot(scene) != before:
             raise ValueError('Saved ICP source scene changed during preparation; prepare a fresh output')
         write(tmp/'review.json', result)
         # The generated evidence becomes visible together after both Blender passes finish.
@@ -826,7 +827,8 @@ def apply_saved(config, scene, selections, out):
     ids = [fit['id'] for fit in selections]
     if len(set(ids)) != len(ids):
         raise ValueError('ICP selections contain duplicate object IDs')
-    binding = dict(schema_version=1, scene=str(scene), file=file_record(scene), selections=selections,
+    before = file_snapshot(scene)
+    binding = dict(schema_version=1, scene=str(scene), file=dict(size=before[0]), selections=selections,
                    code={name:file_record(Path(__file__).with_name(name))
                          for name in ('pose_icp.py', 'pose_icp_blender.py')})
     for fit in selections:
@@ -860,7 +862,7 @@ def apply_saved(config, scene, selections, out):
                    '--', 'apply', str(tmp)]
         env = dict(os.environ, CUDA_VISIBLE_DEVICES='', PYTHONPATH=str(Path(__file__).resolve().parents[2]))
         process(command, tmp/'apply.log', env=env, timeout=config.get('blender_timeout', 2400))
-        if file_record(scene) != binding['file']:
+        if file_snapshot(scene) != before:
             raise ValueError('Saved ICP source scene changed during application; prepare fresh proposals')
         rows = read(tmp/'results.json')
         skipped = [row for row in rows if row['status'].startswith('skipped:')]

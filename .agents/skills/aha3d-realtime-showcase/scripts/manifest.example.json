@@ -167,6 +167,10 @@
     ],
     "player": {"room": "room_a", "position": [-1, 0.9, -1.5], "motor": "detail"},
     "musicVolume": 0.8,
+    "ambienceVolume": 1,
+    "ambience": {
+      "accents": {"clip": "morning_calls", "fadeStart": 0.2, "fadeEnd": 0.4}
+    },
     "ir": "assets/audio/ir.wav",
     "stride": 0.64,
     "clips": {
@@ -174,6 +178,7 @@
       "soft": ["assets/audio/s1.wav", "assets/audio/s2.wav"],
       "move": ["assets/audio/move.wav"],
       "click": ["assets/audio/click.wav"],
+      "morning_calls": ["assets/audio/call1.wav", "assets/audio/call2.wav"],
       "room_tone": ["assets/audio/room.wav"],
       "exterior_day": ["assets/audio/day.wav"],
       "exterior_night": ["assets/audio/night.wav"],

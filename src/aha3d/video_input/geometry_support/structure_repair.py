@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from aha3d.engine.improved import CheckedThread
-from aha3d.io import file_record, lock, read, write, write_frozen
+from aha3d.io import file_record, file_snapshot, lock, read, write, write_frozen
 from aha3d.video_input import shell_corners, shell_fit, shell_validation, wall_geometry
 
 
@@ -102,6 +102,7 @@ def run(config,data,out,root,*,seed,thread=None):
     config=dict(config,project_root=str(root),model=model,author_model=model,
                 evidence_limits='log_only')
     saved=load_seed(config,data,seed)
+    snapshots = {path: file_snapshot(path) for path in saved['files']}
     out.mkdir(parents=True,exist_ok=True)
     binding=dict(shell_fit.shell_inputs(config, data), mode='prepared_shell_repair',
                  model=model,effort=structure.effort(config, 'd0_shell_review_00'),
@@ -151,8 +152,8 @@ def run(config,data,out,root,*,seed,thread=None):
             with fit_policy(config,data,evidence):
                 layout=shell_fit.validate_layout(stage,saved['proposal'],evidence,clouds)
             structure.check_corrections(layout,config)
-            for path,expected in saved['files'].items():
-                if file_record(path)!=expected:raise ValueError('Recovery source changed during review: '+path)
+            for path,expected in snapshots.items():
+                if file_snapshot(path)!=expected:raise ValueError('Recovery source changed during review: '+path)
             slots=read(layout['validation'])['slots']
             layout.update(source_evidence=evidence,source_layout_slots=list(dict.fromkeys([*saved['plan']['selected'],*slots])),
                           numeric_support=dict(path=str(out/'numeric_support.json'),file=file_record(out/'numeric_support.json')),

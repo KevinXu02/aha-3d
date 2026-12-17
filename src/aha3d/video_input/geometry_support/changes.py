@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from aha3d.io import file_record, read, write
+from aha3d.io import file_record, file_snapshot, read, write
 from aha3d.video_input import adaptive_tools, agent_tools
 from aha3d.video_input.geometry_support.feedback import coverage_slots
 
@@ -34,13 +34,6 @@ def _candidate(value, data):
                 camera_file=file_record(record['camera']))
 
 
-def _unchanged_inputs(records):
-    for record in records:
-        for field in ('scene', 'camera', 'candidate'):
-            if record.get(field) and file_record(record[field]) != record[field + '_file']:
-                raise ValueError('Comparison input changed while reading: ' + record[field])
-
-
 def compare(config, data, before_candidate, after_candidate, out, root, shell_ids, slots=None):
     """Return actual original-parent -> final-candidate changes and neighbors.
 
@@ -51,6 +44,8 @@ def compare(config, data, before_candidate, after_candidate, out, root, shell_id
     Use a distinct output for every comparison, including failed attempts.
     """
     before, after = _candidate(before_candidate, data), _candidate(after_candidate, data)
+    snapshots = {record[k]: file_snapshot(record[k]) for record in (before, after)
+                 for k in ('scene', 'camera', 'candidate') if record[k]}
     shell_ids = list(shell_ids)
     if (any(not isinstance(i, str) or not i for i in shell_ids)
             or len(set(shell_ids)) != len(shell_ids)):
@@ -91,7 +86,9 @@ def compare(config, data, before_candidate, after_candidate, out, root, shell_id
                 env=dict(os.environ,CUDA_VISIBLE_DEVICES='',PYTHONPATH=str(root/'src')))
         if not report_path.is_file():
             raise RuntimeError('Change comparison produced no report; see ' + str(log))
-    _unchanged_inputs((before, after))
+    for path, snapshot in snapshots.items():
+        if file_snapshot(path) != snapshot:
+            raise ValueError('Comparison input changed while reading: ' + path)
     result = read(report_path)
     if not result['ownership_valid']:
         raise ValueError('Unowned renderable geometry changed: %s; report %s' %

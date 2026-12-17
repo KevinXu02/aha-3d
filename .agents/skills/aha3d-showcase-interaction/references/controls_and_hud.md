@@ -55,9 +55,15 @@ only a rotating platter a speed in radians per second.
 Keep both top controls on frosted glass inside safe areas. Stack them on
 narrow screens. On the right, scrub Day ↔ Sunset ↔ Night continuously
 (Q/E on desktop), mute with M and expand settings from Menu. On the left,
-show Now Playing with previous, play/pause and next (N). Reflect playback
-changes from the physical player in the same pill. Sync both music ranges
-from the audio state and isolate pointer and touch events on each range.
+use the Now Playing title and chevron to toggle a frosted drawer directly
+below the pill. Cap height at `min(52vh, 380px)`. Highlight and reveal the
+current row on open or track change. Keep the Room picker, physical player
+and previous/play/next (N) in sync. Transport and volume drags leave the
+drawer state alone. Close on selection, outside press, Escape or Walk lock.
+
+In Room settings, bind Sound Volume, Media Volume and Ambience to independent
+0–100% trims. Mirror media trim in the pill. Contain wheel and pointer events
+within the HUD and allow native vertical touch scrolling on playlist rows.
 
 Use the renderer's touch classification, including wide tablets. Reserve
 the canvas for gestures and suppress Safari callouts, overscroll and zoom

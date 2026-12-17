@@ -3,7 +3,7 @@ from pathlib import Path
 import sys,time
 import bpy,bmesh,numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
-from aha3d.io import read,write,file_record
+from aha3d.io import read,write,file_record,file_snapshot
 from aha3d.video_input.adaptive_blender import frame_camera,roots,root_metadata,static_room
 from aha3d.video_input.review_runner import owner,GEOMETRY
 from aha3d.appearance.source_texture_blender import instance_key,render_instance_visibility
@@ -102,7 +102,7 @@ def geometry(scene, targets, angle, *, features=True):
 def main():
     spec_path,output=sys.argv[sys.argv.index('--')+1:]
     spec=read(spec_path);out=Path(output);out.mkdir(parents=True,exist_ok=True)
-    scene=bpy.context.scene;original=file_record(bpy.data.filepath)
+    scene=bpy.context.scene;original=file_snapshot(bpy.data.filepath)
     started=time.monotonic();static=static_room(scene);cached=None;frames=[];rows=[];metadata={}
     for view in spec['views']:
         k,pose=frame_camera(scene,spec['size'],view)
@@ -135,7 +135,7 @@ def main():
             targets[identity]=dict(path=str(target_path),bbox_xyxy=box,object_ids=sorted(ids[identity]))
         frames.append(dict(slot=view['slot'],view=view,data=str(path),K=k.tolist(),c2w=pose.tolist(),near=near,far=far,targets=targets))
         print('GPU_VISIBILITY_DONE',view['slot'],flush=True)
-    assert file_record(bpy.data.filepath)==original
+    assert file_snapshot(bpy.data.filepath)==original
     result=dict(geometry_worker=file_record(__file__),evaluated_instance_lifetime='consume_within_iterator_step',policy=spec['policy'],rows=rows,frames=frames,target_metadata=metadata,source_unchanged=True,scene_saved=False,GPU_used=True,renderer=renderer(),elapsed_seconds=time.monotonic()-started,full_scene_sample_count=len(spec['views']))
     write(out/'worker.json',result)
 

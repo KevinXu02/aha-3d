@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from aha3d.io import file_record, read, write
+from aha3d.io import file_record, file_snapshot, read, write
 
 POLICY = 'source_bound_structural_basis_v1'
 
@@ -162,19 +162,20 @@ def inspect(config, data, candidate, out, root):
     from . import agent_tools, geometry_review
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
     record = agent_tools.candidate(candidate, data)
+    snapshots = agent_tools.candidate_snapshot(candidate, record)
     gravity, source, files = gravity_reference(config, data)
     semantic, semantic_files = sam_floor_evidence(record, data)
     files.update(semantic_files)
     producer = Path(__file__).with_name('refinement_basis_blender.py')
     spec = dict(objects=record['objects'], scene=record['scene'])
     write(out / 'request.json', spec)
+    snapshots.update({p: file_snapshot(p) for p in (*files, data.cameras_path, producer, out / 'request.json')})
     geometry_review.process([config['runtime']['blender'], '-b', record['scene'], '-t', '2',
         '--disable-autoexec', '--python-exit-code', '1', '-P', producer, '--',
         '--spec', out / 'request.json', '--out', out / 'planes.json'], out / 'blender.log',
         env=dict(os.environ, CUDA_VISIBLE_DEVICES='', PYTHONPATH=str(Path(root)/'src')),
         timeout=config.get('blender_timeout', 2400))
-    if agent_tools.candidate(candidate, data) != record:
-        raise ValueError('Candidate changed during basis inspection')
+    agent_tools.check_snapshots(snapshots)
     measured = read(out / 'planes.json')
     result = classify(measured['planes'], gravity)
     result.update(candidate=candidate, candidate_id=record['candidate_id'],

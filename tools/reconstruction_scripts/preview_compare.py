@@ -18,7 +18,7 @@ import zlib
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'src'))
 
-from aha3d.io import read, signature, write
+from aha3d.io import file_snapshot, read, signature, write
 from aha3d.owned_process import cancel_event
 
 
@@ -42,12 +42,12 @@ def _open_regular_png(path, *, buffering=-1):
 
 
 def _file_identity(stat):
-    return dict(file=dict(size=stat.st_size, mtime_ns=stat.st_mtime_ns),
+    return dict(file=dict(size=stat.st_size), mtime_ns=stat.st_mtime_ns,
                 dev=stat.st_dev, ino=stat.st_ino, ctime_ns=stat.st_ctime_ns)
 
 
 def _same_file_metadata(first, second):
-    return all(first.get(key) == second.get(key) for key in ('file', 'dev', 'ino'))
+    return all(first.get(key) == second.get(key) for key in ('file', 'mtime_ns', 'dev', 'ino'))
 
 
 def _png_matches(recorded, stat, *, resolved=None, path=None):
@@ -179,7 +179,7 @@ def _png_path_stat(raw):
     return alias_stat, after
 
 
-def _dependency(raw):
+def _dependency(raw, snapshots=None):
     resolved = Path(raw).resolve()
     record = dict(resolved=str(resolved), file=None)
     try:
@@ -187,15 +187,18 @@ def _dependency(raw):
     except (FileNotFoundError, NotADirectoryError):
         return record
     if S_ISREG(stat.st_mode):
-        record.update(_file_identity(stat))
+        record['file'] = dict(size=stat.st_size)
+        if snapshots is not None:
+            snapshots[raw] = (stat.st_size, stat.st_mtime_ns)
     return record
 
 
 def _dependencies():
     import bpy
 
-    return {str(Path(raw)): _dependency(raw)
-            for raw in bpy.utils.blend_paths(absolute=True, packed=False) if raw}
+    paths = bpy.utils.blend_paths(absolute=True, packed=False)
+    snapshots = {}
+    return {str(Path(raw)): _dependency(raw, snapshots) for raw in paths if raw}, snapshots
 
 
 def _static_geometry(scene):
@@ -240,8 +243,8 @@ def _inspect(scene, spec):
 def _inspect_and_render(spec, folder):
     import bpy
 
-    deps_before = _dependencies()
-    if deps_before:
+    dependencies, snapshots = _dependencies()
+    if dependencies:
         # Blender's initial load may have read linked data before the snapshot.
         bpy.ops.wm.open_mainfile(filepath=spec['scene'], load_ui=False, use_scripts=False)
     scene = bpy.context.scene
@@ -280,9 +283,9 @@ def _inspect_and_render(spec, folder):
         destination.mkdir(exist_ok=True)
         render_spec = dict(spec['settings'], size=spec['render_size'], views=spec['render_views'], percent=100)
         adaptive_blender.render_views(scene, render_spec, destination)
-    if deps_before and _dependencies() != deps_before:
+    if dependencies and _dependencies() != (dependencies, snapshots):
         raise ValueError('Scene external dependency changed during preview production')
-    write(folder/'geometry.json', dict(frames=frames, dependencies=deps_before))
+    write(folder/'geometry.json', dict(frames=frames, dependencies=dependencies))
 
 
 def _slots(spec, data):
@@ -426,6 +429,35 @@ def _produce(config, binding, spec, folder):
     return geometry, images
 
 
+def _saved_image(row):
+    """Keep filesystem identity local to the current read or render."""
+    identity = row['identity']
+    return dict(row, identity=dict(resolved=identity['resolved'], sha256=identity['sha256']))
+
+
+def _resume_image(row):
+    current, resolved = _png_path_stat(row['path'])
+    if current is None or row['identity']['resolved'] != resolved or row['file'] != dict(size=current.st_size):
+        return None
+    if 'sha256' not in row['identity']: return None
+    else:
+        stream = _open_regular_png(row['path'], buffering=0)
+        if stream is None:
+            return None
+        with stream:
+            digest, current = _hash_png(stream, _file_identity(current))
+        if current is None or digest != row['identity']['sha256']:
+            return None
+    return dict(row, identity=dict(row['identity'], **_file_identity(current)))
+
+
+def _cache_key(binding):
+    # Saved previews are portable. Only live render and bounds reuse depends on mtimes.
+    paths = [binding['scene'], binding['blender']]
+    paths.extend(raw for raw, info in binding['dependencies'].items() if info['file'] is not None)
+    return signature({path: file_snapshot(path) for path in paths})
+
+
 def _manifest(path, binding):
     if path is not None and path.is_file():
         manifest = read(path)
@@ -433,7 +465,8 @@ def _manifest(path, binding):
         dependencies = recorded['dependencies']
         if (recorded == dict(binding, dependencies=dependencies)
                 and all(_dependency(raw) == info and info['file'] is not None
-                        for raw, info in dependencies.items())):
+                        for raw, info in dependencies.items())
+                and manifest.get('cache_key') == _cache_key(recorded)):
             return manifest
     return {}
 
@@ -490,7 +523,7 @@ def _copy_verified(source, expected, destination):
             partial.unlink(missing_ok=True)
 
 
-def _store(cache_dir, binding, cached_renders, cached_bounds, images, bounds, views):
+def _store(cache_dir, binding, cache_key, cached_renders, cached_bounds, images, bounds, views):
     if images:
         manifest = cache_dir/'renders.json'
         prior = cached_renders or (read(manifest) if manifest.is_file() else {})
@@ -507,10 +540,10 @@ def _store(cache_dir, binding, cached_renders, cached_bounds, images, bounds, vi
                 identity = _copy_verified(row['path'], row['identity'], path)
                 if not identity:
                     raise ValueError(f"Produced PNG changed during cache copy: {row['path']}")
-                published[key] = dict(row, path=str(path), file=identity['file'], identity=identity)
+                published[key] = _saved_image(dict(row, path=str(path), file=identity['file'], identity=identity))
             existing = prior_images if cached_renders.get('binding') == binding else {}
             updated = existing | published
-            write(manifest, dict(binding=binding, images=updated))
+            write(manifest, dict(binding=binding, cache_key=cache_key, images=updated))
         except Exception:
             for path in destinations:
                 path.unlink(missing_ok=True)
@@ -522,47 +555,40 @@ def _store(cache_dir, binding, cached_renders, cached_bounds, images, bounds, vi
     if bounds:
         if cached_bounds.get('binding') != binding:
             cached_bounds = {}
-        write(cache_dir/'bounds.json', dict(binding=binding, bounds=cached_bounds.get('bounds', {}) | bounds,
+        write(cache_dir/'bounds.json', dict(binding=binding, cache_key=cache_key,
+                                           bounds=cached_bounds.get('bounds', {}) | bounds,
                                            views=cached_bounds.get('views', {}) | {k: views[k] for k in bounds}))
 
 
-def _prepare_scene(config, binding, roots, views, render_views, folder, baseline, cache_dir):
-    if (_dependency(binding['scene']) != binding['scene_file']
-            or _dependency(binding['blender']) != binding['blender_file']):
+def _prepare_scene(config, binding, snapshots, roots, views, render_views, folder, baseline, cache_dir):
+    if any(file_snapshot(path) != snapshot for path, snapshot in snapshots.items()):
         raise ValueError('Scene or Blender changed during preview')
     cached_renders = _manifest(cache_dir/'renders.json', binding) if cache_dir else {}
     cached_bounds = _manifest(cache_dir/'bounds.json', binding) if cache_dir else {}
     previous = _manifest(Path(baseline), binding) if baseline else {}
     images, bounds = {}, {}
-    used_dependencies = []
+    used_inputs = []
     for manifest in (cached_renders, previous):
         for key, view in render_views.items():
             row = manifest.get('images', {}).get(key)
             if key in images or not row or row['view'] != view:
                 continue
-            identity = row.get('identity')
-            if not isinstance(identity, dict) or row.get('file') != identity.get('file'):
+            row = _resume_image(row)
+            if row is None:
                 continue
             if folder is not None and manifest is cached_renders:
                 path = folder/'render'/f"slot_{view['slot']:06d}.png"
                 path.parent.mkdir(exist_ok=True)
-                identity = _copy_verified(row['path'], identity, path)
+                identity = _copy_verified(row['path'], row['identity'], path)
                 if not identity:
                     continue
                 row = dict(row, path=str(path), file=identity['file'], identity=identity)
-            else:
-                current, resolved = _png_path_stat(row['path'])
-                verified = _verify_png_stat(identity, current, resolved=resolved, path=row['path'])
-                if verified is None:
-                    continue
-                if verified.st_ctime_ns != identity.get('ctime_ns'):
-                    row = dict(row, identity=dict(identity, ctime_ns=verified.st_ctime_ns))
             images[key] = row
-            used_dependencies.append(manifest['binding']['dependencies'])
+            used_inputs.append((manifest['binding']['dependencies'], manifest['cache_key']))
     for key, view in views.items():
         if cached_bounds.get('views', {}).get(key) == view:
             bounds[key] = cached_bounds['bounds'][key]
-            used_dependencies.append(cached_bounds['binding']['dependencies'])
+            used_inputs.append((cached_bounds['binding']['dependencies'], cached_bounds['cache_key']))
     if previous and (geometry_path := Path(baseline).with_name('geometry.json')).is_file():
         geometry = read(geometry_path)
         deps = previous['binding']['dependencies']
@@ -571,12 +597,12 @@ def _prepare_scene(config, binding, roots, views, render_views, folder, baseline
             for key, view in views.items():
                 if key not in bounds and geometry['views'].get(key) == view:
                     bounds[key] = geometry['frames'][key]['boxes']
-                    used_dependencies.append(deps)
+                    used_inputs.append((deps, previous['cache_key']))
 
     missing_images = render_views.keys() - images.keys()
     missing_bounds = views.keys() - bounds.keys()
-    dependencies = used_dependencies[0] if used_dependencies else {}
-    if any(deps != dependencies for deps in used_dependencies):
+    dependencies, cache_key = used_inputs[0] if used_inputs else ({}, None)
+    if any(inputs != used_inputs[0] for inputs in used_inputs):
         raise ValueError('Scene or dependencies changed during preview')
     if missing_images or missing_bounds:
         with (TemporaryDirectory(dir=cache_dir) if folder is None else nullcontext(folder)) as work:
@@ -589,17 +615,17 @@ def _prepare_scene(config, binding, roots, views, render_views, folder, baseline
             geometry, produced = _produce(config, binding, spec, Path(work))
             dependencies = geometry['dependencies']
             new_bounds = {k: geometry['frames'][k]['boxes'] for k in views if k in missing_bounds}
-            if (_dependency(binding['scene']) != binding['scene_file']
-                    or _dependency(binding['blender']) != binding['blender_file']
+            full_binding = dict(binding, dependencies=dependencies)
+            cache_key = _cache_key(full_binding)
+            if (any(file_snapshot(path) != snapshot for path, snapshot in snapshots.items())
                     or any(_dependency(raw) != info for raw, info in dependencies.items())
-                    or (used_dependencies and used_dependencies[0] != dependencies)):
+                    or (used_inputs and used_inputs[0] != (dependencies, cache_key))):
                 raise ValueError('Scene, Blender or dependencies changed during preview')
             if cache_dir:
-                full_binding = dict(binding, dependencies=dependencies)
                 cancel = cancel_event.get()
                 if cancel is not None and cancel.is_set():
                     raise CancelledError()
-                _store(cache_dir, full_binding, cached_renders, cached_bounds, produced, new_bounds, views)
+                _store(cache_dir, full_binding, cache_key, cached_renders, cached_bounds, produced, new_bounds, views)
             images.update(produced)
             bounds.update(new_bounds)
     if folder is None:
@@ -609,13 +635,13 @@ def _prepare_scene(config, binding, roots, views, render_views, folder, baseline
     for key in views:
         boxes = bounds[key]
         frames[key] = dict(boxes={r: boxes[r] for r in roots if r in boxes})
-    if (_dependency(binding['scene']) != binding['scene_file']
-            or _dependency(binding['blender']) != binding['blender_file']
+    if (any(file_snapshot(path) != snapshot for path, snapshot in snapshots.items())
             or any(_dependency(raw) != info for raw, info in dependencies.items())):
         raise ValueError('Scene, Blender or dependencies changed during preview')
     write(folder/'geometry.json', dict(frames=frames, dependencies=dependencies, roots=roots, views=views))
     manifest = folder/'renders.json'
-    write(manifest, dict(binding=dict(binding, dependencies=dependencies), images=images))
+    write(manifest, dict(binding=dict(binding, dependencies=dependencies), cache_key=cache_key,
+                         images={key: _saved_image(row) for key, row in images.items()}))
     return dict(images=images, frames=frames, manifest=str(manifest))
 
 
@@ -637,14 +663,15 @@ def _scene(config, data, scene, roots, slots, folder, baseline=None):
             raise FileNotFoundError(f'Blender executable {blender!r} not found on PATH')
         blender = found
     resolved_blender = str(Path(blender).resolve())
-    binding = dict(scene=str(scene), scene_file=_dependency(scene), raster=list(data.size),
+    snapshots = {}
+    binding = dict(scene=str(scene), scene_file=_dependency(scene, snapshots), raster=list(data.size),
                    render_size=list(render_size), settings=settings, device=device, blender=resolved_blender,
-                   blender_file=_dependency(resolved_blender))
+                   blender_file=_dependency(resolved_blender, snapshots))
     views = {str(v['slot']): v for v in atomic.views(data, slots)}
     render_views = {str(v['slot']): v for v in render_views}
     cache_root = config.get('_preview_cache')
     if not cache_root:
-        return _prepare_scene(config, binding, roots, views, render_views, folder, baseline, None)
+        return _prepare_scene(config, binding, snapshots, roots, views, render_views, folder, baseline, None)
     cancel = cancel_event.get()
     if cancel is not None and cancel.is_set():
         raise CancelledError()
@@ -662,7 +689,7 @@ def _scene(config, data, scene, roots, slots, folder, baseline=None):
                     cancel.wait(.1)
             if cancel.is_set():
                 raise CancelledError()
-        return _prepare_scene(config, binding, roots, views, render_views, folder, baseline, cache_dir)
+        return _prepare_scene(config, binding, snapshots, roots, views, render_views, folder, baseline, cache_dir)
 
 
 def prefetch_candidate(config, data, candidate_path, slots, *, cancel=None):
@@ -885,18 +912,10 @@ def _saved_scenes(renders, data, slots):
                 raise ValueError(f'Saved {side} preview is missing slot {slot}')
             if img['view'] != view:
                 raise ValueError(f'Saved {side} view differs for slot {slot}')
-            current, resolved = _png_path_stat(img['path'])
-            observed = _file_identity(current) if current is not None else None
-            changed = f'Saved {side} image missing or modified for slot {slot}'
-            if observed is None or observed['file'] != img['file']:
-                raise ValueError(changed)
-            if 'identity' not in img:
-                manifest['images'][str(slot)] = dict(img, identity=dict(observed, resolved=resolved))
-            else:
-                verified = _verify_png_stat(img['identity'], current, resolved=resolved, path=img['path'])
-                if verified is None:
-                    raise ValueError(changed)
-                img['identity'].update(dev=verified.st_dev, ctime_ns=verified.st_ctime_ns)
+            row = _resume_image(img)
+            if row is None:
+                raise ValueError(f'Saved {side} image missing or modified for slot {slot}')
+            manifest['images'][str(slot)] = row
         scenes[side] = manifest
     return scenes
 

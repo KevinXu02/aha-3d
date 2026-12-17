@@ -27,7 +27,7 @@ from aha3d.video_input.fixed_selection import overview
 from aha3d.video_input.frames import spread
 from aha3d.video_input.survey import Survey, render_sections
 
-OPERATION_RULES_VERSION = 'atomic_tools_v25_first_hits'
+OPERATION_RULES_VERSION = 'atomic_tools_v26_reaudit'
 
 OPERATIONS = (*agent_tools.OPERATIONS, *workflow.OPERATIONS, *session.OPERATIONS, 'update_inventory', 'update_coverage', 'dispatch_coverage', 'sync_workflow', 'stop_partial')
 
@@ -48,11 +48,15 @@ Model real shapes and ordinary colors/lights. Keep artwork and screens flat. No 
 Use source_views.json for native photos and cameras. Predicted depth and projections are uncertain.
 Return one operation with arguments_json, concise observations and unresolved findings. Stay below 24k characters.
 Use create_scene or edit_scene with a build(ctx) script_path, or adopt_scene for a saved copy.
-Reuse calibrated evidence. Avoid equivalent shell probes and repeat diagnostics only for changed or missing evidence.
+In Round 1 align positions, footprints and heights before marking roots accepted or fixed. Workbench pairs alone can hide shifts.
+Before accepting major furniture, doors, appliances or edits, match calibrated X-rays to source photos within ~3–5 px across complementary views.
+Check silhouettes, structural corners, drawer/panel gaps, profiles, legs, rims and orientation. Fix or flag visible offsets >5 px.
+Pair X-rays with the signed depth error map. Look for gradients from depth or rotation errors and check white rims (>= +80 mm) for missing foreground.
+In Round 2+ re-audit all zones, including accepted roots. Prioritize unresolved issues, missing objects/details and remaining offsets.
 Use compare_depth {candidate,before?,stride?:2} for room triage.
 For a calibrated contour use inspect_xray {candidate,slots,object_ids?,crop?}. Slots are zero-based.
 diagnose {candidate,object_ids?|group_ids?|bbox?,before?,slots?,modalities?,per_object?} returns
-visible contours, sections and signed optical Z (+ farther / − nearer). A group or world XYZ box is context only.
+V5b X-rays and signed optical Z (+ farther / − nearer). A group or world XYZ box is context only.
 Valid modalities are xray, signed_depth and rgb. Example per_object: {"root_id": {"slots": [0], "modalities": ["xray", "rgb"]}}.
 Request rgb for omissions and color regressions. Explicit pose:true requests ICP. Never infer contact from projection.
 For edits use diagnostic_decision {decision:"trigger",reason,object_ids,modalities?} or {decision:"skip",reason}.
@@ -83,11 +87,13 @@ Operation arguments (encode an object as arguments_json; paths returned by host 
 dispatch_coverage (parallel coverage mode only): {candidate,groups?:integer}. During an active episode,
 choose 1..{parallel_workers} zones. Dispatch all remaining zones or limit the batch with groups.
 For direct work, consolidate the remaining IDs into one group with update_coverage(groups=...).
+Use parallel workers freely for a whole-scene recheck or repartition with update_coverage(groups=...).
 Inspect the merged revision, child dispositions, failures and cross-group seams. Open groups stay together.
 update_coverage: {candidate,dispositions?:[{id,status:"fixed"|"accepted"|"deferred",issue,reason}],close?:true,
  finish?:true,reason?:string,groups?:[[remaining assigned IDs],...]}. Work through coverage.assigned on the current verified revision.
 Only coverage workers may opt into finish=true with close=true. The top-level reason requires finish=true.
 For accepted contacts identify the pair and source basis in issue/reason. The disposition only covers that issue.
+To supersede a deferred finding on a reopened root, reuse its exact issue text.
 Closing requires a disposition per assigned ID. Only review_objects records evidence-backed audit judgments.
 Each episode must close at least one coverage group before end_refinement/finish unless the queue is exhausted.
 Include each remaining ID exactly once when repartitioning. Keep active targets in each cluster together. Other cluster members are read-only context.
@@ -107,7 +113,13 @@ Workflow snapshots and deltas reflect your role. Read the full candidate audit a
 in agent_state.json as needed. If a delta's base_version is missing from context (for example
 after compaction), read its snapshot or return sync_workflow:{} to receive a fresh snapshot.
 Unchanged workflow is silent; pending/unreviewed roots never mean visually accepted.
-Inspect source/render views for missing parts even when a root exists. SAM/X-ray remain on demand.
+quick_review action=inspect_objects (roots or bbox, optional k=3) uses Survey.best_views to auto-pick the k best complementary views and crop to the targets.
+For many frames, pick views directly with s.best_views(xyz_or_bounds, k=5). Use inspect_xray for explicit slots.
+Across complementary views, match calibrated V5b X-rays to source photos within ~3–5 px. Check silhouettes, drawer/panel gaps, profiles, legs, rims and orientation.
+Fix or flag visible offsets >5 px. Check the first X-ray's paired signed depth error map for gradients from depth or rotation errors.
+Badges show local medians in mm. Check white-rimmed regions (>= +80 mm) against RGB for missing foreground.
+Use quick_review action=sections (roots or bbox, optional slot) for world-axis plan and elevation on a 10 cm grid.
+Check front-to-side corners, feet and tops from useful angles alongside preview_compare crops. Recheck after moving objects.
 create_scene: {script?:Python,script_path?:absolute_path,objects:[{id,semantic_class,name}],slots?:[prepared slot]}.
 For create_scene, edit_scene and adopt_scene, objects_path may replace objects. Supply a JSON list in the current task output directory.
 On edit_scene and adopt_scene, omit objects to inherit parent declarations and drop edit_scope.remove roots automatically.
@@ -387,16 +399,15 @@ def check_refinement_coverage(config, state, candidate, record, *, finishing):
         return
     if config.get('_material_return'):
         return
-    pending, persistent = coverage_dispatch.round_target_sets(state, candidate, record)
+    pending, persistent = coverage_dispatch.round_target_sets(state, candidate)
     episodes = session.completed_episode_ids(state, candidate)
     episode = active if active is not None else next(reversed(episodes), None)
-    if episode is not None:
-        row = s['episodes'][episode]
-        required = set(row.get('required_roots', []))
-        editable = {obj['id'] for obj in record['objects']} - set(workflow.shell_ids(record))
-        persistent |= editable & required
     if active is None and not finishing:
         return
+    if episode is not None and episode >= 1:
+        if q.get('reopened_episode') != episode:
+            raise ValueError(f'Round {episode + 1} requires reopening coverage on this revision.')
+        persistent |= q['effort'].keys() & set(q['required_roots'])
     if (pending or persistent) and active is not None and q['last_closed_episode'] != active:
         raise ValueError('Close at least one coverage group on the selected revision in this episode '
                          'before ending it, or use stop_partial with the unresolved reason')
@@ -411,6 +422,9 @@ def check_refinement_coverage(config, state, candidate, record, *, finishing):
         if missing:
             raise ValueError(f'Round {episode + 1} still needs review of {", ".join(missing)} on this revision. '
                              'Select a reviewed revision or use stop_partial.')
+        if q['effort'] and episode not in q['closed_episodes'].values():
+            raise ValueError(f'Round {episode + 1} needs a coverage group reviewed on this revision. '
+                             'Select a revision from the current re-audit or use stop_partial.')
     if not finishing or (not limit and active is None):
         return
     # An active episode will select this candidate only after finish passes every check.
@@ -1080,6 +1094,9 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     attached = []
                     from .tool_response import observation as summarize_response
                     observation = summarize_response(state['observation'], coverage_child=bool(state.get('coverage_assignment')))
+                    if (observation and observation.get('operation') == 'begin_refinement'
+                            and len(session.initialize(state)['episodes']) >= 2 and material_feedback is None):
+                        observation['instruction'] = workflow.REAUDIT
                     if observation and len(json.dumps(observation, separators=(',',':')).encode()) > 4096 and not observation.get('receipt'):
                         observation = dict(status=observation.get('status'), details=str(state_path),
                                            pointer='/observation', instruction='Read the saved observation for this turn.')
@@ -1154,7 +1171,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                         q = state['coverage_queues'][current]
                         tail = q['groups'][q['cursor']:]
                         if any(tail):
-                            proposal = (directory, current, q['cursor'], tail, q['regions'])
+                            proposal = (directory, current, q['cursor'], tail, q['regions'], q['priorities'])
                             if proposal != last_proposal or context_resync_required:
                                 prompt += coverage_queue.preview(q)
                 elif group_conversation and current:

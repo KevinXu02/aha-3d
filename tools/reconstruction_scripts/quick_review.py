@@ -13,8 +13,12 @@ def run(spec, out):
                                     stride=spec.get('stride', 2), max_rays=spec.get('max_rays', 14000))
     elif action == 'xray_view':
         result = review.xray_view(spec['slots'], roots=spec.get('roots'), crop=spec.get('crop', False))
-    elif action == 'inspect_objects' and ('roots' in spec) != ('bbox' in spec):
-        result = review.inspect_objects(spec['roots'] if 'roots' in spec else spec['bbox'], k=spec.get('k', 3))
+    elif action in ('inspect_objects', 'sections') and ('roots' in spec) != ('bbox' in spec):
+        target = spec['roots'] if 'roots' in spec else spec['bbox']
+        if action == 'sections':
+            result = review.sections(target, slot=spec.get('slot'))
+        else:
+            result = review.inspect_objects(target, k=spec.get('k', 3))
     else:
-        raise ValueError('Expected depth_table, suggest_fit, xray_view or inspect_objects with either roots or bbox')
+        raise ValueError('Expected depth_table, suggest_fit, xray_view, or inspect_objects/sections with roots or bbox')
     return dict(result, pages=list(pages(result['images'])))

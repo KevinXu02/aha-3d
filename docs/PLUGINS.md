@@ -116,7 +116,7 @@ Here is `plugins/floorplan/plugin.json` for the quickstart.
 
 ### The `after_prep` hook
 
-During `aha3d run`, AHA-3D writes `observations.json` and runs enabled hooks in `run.json` order before the selected stages. Each command runs from its plugin directory without a shell. AHA-3D expands these placeholders in the command arguments.
+During `aha3d run`, AHA-3D keeps an already normalized frame manifest and writes `observations.json` only when normalization changes the frame records. Read the manifest path from `inputs.frames` in the hook context. Enabled hooks run in `run.json` order before the selected stages. Each command runs from its plugin directory without a shell. AHA-3D expands these placeholders in the command arguments.
 
 | Placeholder | Value |
 | --- | --- |
@@ -141,7 +141,7 @@ Use only the five placeholders above. AHA-3D resolves local files, `.py` and `.s
 }
 ```
 
-**Resuming a run.** AHA-3D saves `manifest.json` and passes absolute paths to agents in `plugin_artifacts`. It reuses matching inputs, plugin metadata and artifacts. File records track size and modification time. Keep the same full config across separate `--stage geometry` and `--stage appearance` calls. Choose a new output directory after changes or an incomplete hook.
+**Resuming a run.** AHA-3D saves `manifest.json` and passes absolute paths to agents in `plugin_artifacts`. It reuses matching inputs, plugin metadata and artifacts. File records track size only. Same-size edits can go undetected. Keep the same full config across separate `--stage geometry` and `--stage appearance` calls. Choose a new output directory after changes or an incomplete hook.
 
 ## Floor plans and RoomPlan
 

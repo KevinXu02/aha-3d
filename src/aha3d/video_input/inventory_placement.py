@@ -35,7 +35,7 @@ def project_report(object_ids, report, *, reason=None) -> tuple[dict[str, dict],
         if key not in pair_evidence or abs(depth or 0) > abs(pair_evidence[key].get('sampled_interior_depth_m') or 0):
             pair_evidence[key] = evidence
     for (code, (a, b)), evidence in pair_evidence.items():
-        depth = evidence.get('sampled_interior_depth_m')
+        depth = None if code == 'surface_overlap' else evidence.get('sampled_interior_depth_m')
         categories[code].append(dict(objects=[a, b], depth_m=depth))
         vec = evidence.get('escape_vector_m')
         source_id, target_id = evidence.get('source_id'), evidence.get('target_id')

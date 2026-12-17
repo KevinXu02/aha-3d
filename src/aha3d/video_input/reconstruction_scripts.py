@@ -89,8 +89,15 @@ Return the requested JSON operation after using tools; native tool calls need no
 aha3d.blender.grounding accepts surfaces=[mesh] on either solver and feet=[foot] on place_on_support.
 Use contact_report scope=room with --scene for aha3d.blender.room_audit.audit_room(scene).
 Host: from aha3d.video_input.survey import Survey, render_sections, mirror_quadrant
-Use s = Survey.open(CONFIG) for best_views, sample and rectify. Native pixels: s.project(slot, xyz), s.triangulate({slot: (u, v), ...}) across 2+ views. See docs/minimum_tools/INDEX.md for specs (use config_file below).
+Use s = Survey.open(CONFIG) for sample, rectify and view selection.
+s.best_views(xyz_or_bounds, k=5) searches all frames for the best complementary calibrated views of a target, especially useful on captures with many views.
+Pass a world point [x,y,z] or box [[xmin,ymin,zmin],[xmax,ymax,zmax]].
+Native pixels: s.project(slot, xyz), s.triangulate({slot: (u, v), ...}) across 2+ views. See docs/minimum_tools/INDEX.md for specs (use config_file below).
+Survey.sample() may return median=None when valid_count == 0. Use the path returned by display(), which writes JPEG.
 Use the candidate's .blend for scene and a fresh NEW_OUTPUT for result.json.
+quick_review action="inspect_objects" auto-picks the k best complementary views via best_views and crops tightly around roots or bbox.
+It renders V5b X-rays and pairs the first view with a signed depth map when available.
+quick_review SPEC.json: {"config":"CONFIG","scene":"SCENE.blend","action":"inspect_objects","roots":["chair"],"k":3}
 Built-ins (? marks optional keys):"""
     helpers = ('reference_views', 'quick_review', 'preview_compare', 'contact_report', 'pillow_craft', 'cloth_drape', 'scene_query')
     if config.get('_workbench_parallel_worker') and context_file:
@@ -100,8 +107,10 @@ Built-ins (? marks optional keys):"""
         instructions += f"""
 Worker shortcuts. Prefer "$AHA3D_PYTHON" -m aha3d.video_input.worker_tools ACTION [ROOT_ID ...]
 Defaults to active candidate, assigned roots and up to {view_count} assigned slots per root. --candidate PATH selects another candidate.json.
-inspect_objects returns contours and sections. inspect_bounds returns world bounds and a path to per-part transforms. check_contacts returns sampled pairs and support gaps in meters.
-inspect_objects and measure_depth accept --slots S ... for calibrated views. measure_depth reports signed optical Z.
+worker_tools inspect_objects uses static assigned slots unless overridden with --slots. For automatic view selection use quick_review above.
+Worker inspection returns V5b X-rays and a signed depth map with local mm medians. Check white rims (>= +80 mm) for missing foreground.
+Use quick_review action=sections for world-axis plan and elevation on a 10 cm grid. inspect_bounds returns world bounds and a path to per-part transforms. check_contacts returns sampled pairs and support gaps in meters.
+measure_depth accepts --slots S ... for calibrated views and reports signed optical Z.
 suggest_fit uses all measured views for advisory XY mm, yaw degrees and scale changes (%) about pivot_world_m. No edits.
 compare_candidate --script FILE [--slots S ...] tests build(ctx) on a scratch copy with depth deltas and visual crops. Request --modalities xray signed_depth rgb for matched color.
 View returned images with view_image. Read full details only as needed. Scratch results do not select or review a scene.

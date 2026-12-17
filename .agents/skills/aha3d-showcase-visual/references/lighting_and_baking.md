@@ -59,7 +59,12 @@ the adjacent bounce and an unrelated switch retains its previous setting.
 [Time](../scripts/runtime/time.js) interpolates in linear color. At sunset a
 low honey-colored sun contrasts with cool shadow GI and a gentle practical
 ramp. At night leave enough sky fill to recognize a doorway with lamps off.
-Manual fixture overrides persist through a scrub until Auto restores the ramp.
+Use the Evening automatic level as rated manual ON (default 0.88). Toggle
+from the target, independent of fade progress. OFF holds zero. On reactivation
+restore Auto (null override) when current auto ≥ 0.1, otherwise use rated ON.
+At fixed time and pose, compare settled luminance before OFF and after ON.
+Expect zero difference for an auto-lit lamp, including mid-ramp. Check a dim
+daytime fixture against rated ON. Auto clears all manual overrides.
 Project direct sun through outward-facing measured apertures. Invalidate shadow
 maps on solar, caster or residency changes. Fit the shadow volume to the walk.
 
@@ -77,6 +82,22 @@ HDR and room box per receiver. Choose an unobstructed probe near eye level.
 Inspect reflections near walls and thresholds. The shader intersects reflected
 rays with the room box and blends the adjacent PMREM near an opening according
 to leaf angle. Use one panorama resolution across the connected set.
+
+### Flat glossy screens and mirrors
+
+Reflect the eye, forward and up vectors across the measured plane. Submit
+the pass only for a front-side eye inside the room bounds and a reflector
+box intersecting the main view frustum. Hide the surface during the pass.
+Transform the plane into mirror-camera space and apply Lengyel oblique
+near-plane clipping with a small bias toward the room. Keep GPU clipping
+and frustum culling enabled. Check for wall leaks at grazing angles.
+
+Render to a WebGLRenderTarget (768×432 at 4× MSAA on desktop, 384×216 at
+2× on touch, capped by device support). Project the resolved texture onto
+the surface. For anti-glare glass, first run a separable 13-tap Gaussian
+horizontally then vertically through half-resolution ping-pong targets.
+Use a dark, subtle Fresnel response and reduce reflection as emission rises.
+Inspect diagonal edges in motion and both screen power states.
 
 ## Render pipeline
 

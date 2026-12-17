@@ -21,7 +21,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 from aha3d.preview_size import blender_preview_size
 
-from aha3d.io import file_record, read, write
+from aha3d.io import file_record, file_snapshot, read, write
 from aha3d.video_input import agent_tools, depth_review
 from aha3d.video_input.adaptive_tools import selected_slots, validate_roi
 from . import rendering
@@ -518,15 +518,20 @@ def _begin(config, data, candidate, slots, out, before, extra):
         receipt = agent_tools.verify_receipt(out / 'receipt.json')
         if receipt['request'] != request or receipt['candidate_id'] != record['candidate_id']:
             raise ValueError('Evidence output belongs to another request/candidate')
-        return candidate, before, record, old, slots, out, request, receipt['result']
+        return candidate, before, record, old, slots, out, request, None, receipt['result']
     if (out / 'manifest.json').exists():
         raise ValueError('Incomplete panel output: preserve it and use a distinct output folder')
-    return candidate, before, record, old, slots, out, request, None
+    snapshots = agent_tools.candidate_snapshot(candidate, record)
+    if old:
+        snapshots.update(agent_tools.candidate_snapshot(before, old))
+    for slot in slots:
+        path = data.frames[slot]['path']
+        snapshots[path] = file_snapshot(path)
+    return candidate, before, record, old, slots, out, request, snapshots, None
 
 
-def _finish(out, operation, request, record, old, data, pages, used, rejected, details):
-    if _record(request['candidate'], data) != record or (old and _record(request['before'], data) != old):
-        raise ValueError('Candidate binding changed while preparing evidence')
+def _finish(out, operation, request, record, old, data, pages, used, rejected, details, snapshots):
+    agent_tools.check_snapshots(snapshots)
     input_files = {str(Path(__file__).resolve()): file_record(Path(__file__).resolve())}
     for value, path in [(record, request['candidate'])] + ([(old, request['before'])] if old else []):
         input_files[path] = file_record(path)
@@ -587,7 +592,7 @@ def _finish(out, operation, request, record, old, data, pages, used, rejected, d
 
 def coarse(config, data, candidate, slots, out, root, before=None):
     """Full views, source-coordinate tiles and matching per-slot error/coverage."""
-    candidate, before, record, old, slots, out, request, cached = _begin(
+    candidate, before, record, old, slots, out, request, snapshots, cached = _begin(
         config, data, candidate, slots, out, before,
         dict(mode='coarse', panel_policy='source_clay_error_coverage_v1'))
     if cached is not None:
@@ -619,7 +624,7 @@ def coarse(config, data, candidate, slots, out, root, before=None):
                       native=True, role='native_tile', bbox_xyxy=box, **binding)
                 details['native_tiles'].append(dict(**binding, bbox_xyxy=box))
     details['depth'] = _depth_pages(config, data, slots, depth, after, out, pages)
-    return _finish(out, 'inspect_coarse', request, record, old, data, pages, used, rejected, details)
+    return _finish(out, 'inspect_coarse', request, record, old, data, pages, used, rejected, details, snapshots)
 
 
 def _valid_plan(data, ids, plan):
@@ -756,7 +761,7 @@ def objects(config, data, candidate, object_ids, slots, out, root, source_boxes=
     union = sorted({slot for values in plan.values() for slot in values})
     for values in plan.values():
         if values: selected_slots(data, values)
-    candidate, before, record, old, _, out, request, cached = _begin(config, data, candidate, union, out, before,
+    candidate, before, record, old, _, out, request, snapshots, cached = _begin(config, data, candidate, union, out, before,
         dict(mode='objects', object_ids=object_ids, targets=selected, per_target_slots=plan,
              selection_input=dict(slots=slots), source_boxes=source_boxes, contexts=contexts or [],
              display=display, focus=focus, edge_angle_degrees=angle, fine_policy=FINE_POLICY,
@@ -844,4 +849,4 @@ def objects(config, data, candidate, object_ids, slots, out, root, source_boxes=
     geometric = [identity for identity in object_ids if kinds.get(identity) != 'non_geometric']
     details['multiview_complete'] = bool(geometric) and all(sum(v.get('evidence_valid') is True and v.get('page_available') is True and v.get('visible_samples', 0) > 0 for v in details['object_visibility'][identity].values()) >= 2 for identity in geometric)
     details['evidence_status'] = 'partial' if pages and details['unavailable'] else 'available' if pages else 'metadata_only' if all(kinds.get(identity) == 'non_geometric' for identity in object_ids) else 'unavailable'
-    return _finish(out, 'inspect_objects', request, record, old, data, pages, used, rejected, details)
+    return _finish(out, 'inspect_objects', request, record, old, data, pages, used, rejected, details, snapshots)

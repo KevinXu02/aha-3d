@@ -6,6 +6,7 @@ r = Review("../context.json", "scene.blend", "inspect/r2", before="r1.blend")
 table = r.depth_table()
 views = r.xray_view(17, roots=["stool"], crop=True)
 local = r.inspect_objects(["stool", "chair"], k=3)
+cuts = r.sections(["stool", "chair"])
 fit = r.suggest_fit(["chair"])
 zone = r.inspect_objects([[0, 0, 0], [2, 1, 1.5]])
 ```
@@ -14,8 +15,22 @@ Reuse one Review per static save. Omit `before` for live triage. The helper take
 `config`, `scene`, optional `before` and `action` equal to a method name. Use `slots`
 (zero-based), optional `roots` and `crop` for views, `roots` or `bbox` in world metres
 and optional `k` for inspection, or optional `stride` (default 2) for the table.
-Open `images` in order. The helper groups them into `pages`. For tables and views see `details` for all rows,
-native half-open pixel boxes, section slabs, colors and coverage.
+Open each `images` entry by `path`. The helper groups entries into `pages`.
+For tables and views see `details` for all rows, native half-open pixel boxes, colors and coverage.
+
+`Review.inspect_objects(roots_or_bbox, k=3)` automatically calls `best_views` to
+choose and crop the `k` best complementary views of the targets.
+`inspect_objects` and `xray_view` pair the first retained V5b X-ray with a
+`depth_map` for the same `slot` and crop when paired measurements exist.
+Orange means the current model is nearer, cyan means farther, and charcoal marks no pair.
+Each badge shows the local median in mm for one X-ray color, with at least 20 original rays.
+White rims mark coherent errors of **+80 mm or more**, including outside the targets.
+Check the photo for missing foreground. Misalignment, glass and noisy measurements can also produce these patches.
+
+Request `sections` with `roots` or a world `bbox` and optional `slot` to measure yaw and
+clearance in world-axis plan and elevation. Grid lines are 10 cm apart with 50 cm ticks in metres.
+The slot selects the viewing side. Reuse the same Review and slot to match the X-ray colors.
+Gray lines show context. With Embree, dashed lines trace hidden target silhouettes.
 
 `suggest_fit` uses measured depth and the current mesh without SAM3 masks or scene edits.
 Pass `roots`, optionally an exact `part_name`, `stride` (2), `max_rays` (14,000 per target)

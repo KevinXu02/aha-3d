@@ -39,7 +39,7 @@ Inspect the coverage and clipping reports against the actual charts.
 ## 4. Compose the scene
 
 For relighting follow [linear composition](references/lighting_and_baking.md#linear-composition).
-For windows and connected rooms use
+For windows, connected rooms and planar screens or mirrors use
 [exterior and reflection placement](references/lighting_and_baking.md#exterior-and-reflections).
 For display or performance work use the
 [render pipeline](references/lighting_and_baking.md#render-pipeline).

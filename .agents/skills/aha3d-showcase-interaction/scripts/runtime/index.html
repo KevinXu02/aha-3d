@@ -30,6 +30,19 @@
       nav { top:var(--top); padding:3px 8px; display:flex; align-items:center; gap:3px }
       #quick,#sheet { right:var(--right) }
       #nowPlaying { left:var(--left) }
+      #playlistToggle { display:flex; align-items:center; min-width:0; gap:5px }
+      #playlistToggle span { pointer-events:none }
+      #playlistToggle::after { content:'⌄'; color:#f7d79e }
+      #playlistToggle[aria-expanded=true]::after { transform:rotate(180deg) }
+      #playlist {
+        position:absolute; top:calc(100% + 8px); left:0; width:100%;
+        max-height:min(52vh, 380px); overflow-y:auto; overscroll-behavior:contain;
+      }
+      #playlist,#playlist button { touch-action:pan-y }
+      #playlist button { display:block; width:100%; text-align:left; padding:10px 16px; overflow-wrap:anywhere }
+      #playlist [aria-current] { background:#ffffff20; color:#f7d79e }
+      #ambiencePercent { margin-right:auto; color:#f7d79e }
+      #picker { max-width:48% }
       #piece { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; max-width:15vw }
       #pillVolume { width:clamp(72px,12vw,120px) }
       #time { width:clamp(88px,17vw,180px); margin-top:12px }
@@ -64,14 +77,18 @@
       <button id="mute">Mute</button><button id="menu" aria-controls="sheet">Menu</button>
     </nav>
     <nav id="nowPlaying" class="glass" aria-label="Now Playing">
-      <span id="piece"></span>
+      <button id="playlistToggle" aria-controls="playlist" aria-expanded="false"><span id="piece"></span></button>
+      <div id="playlist" class="glass" role="group" aria-label="Playlist" hidden></div>
       <button id="prevMusic" aria-label="Previous track">◀◀</button>
       <button id="playMusic" aria-label="Play music">▶</button>
       <button id="nextMusic" aria-label="Next track">▶▶</button>
       <input id="pillVolume" aria-label="Music volume" type="range" min="0" max="1" step=".01">
     </nav>
-    <section class="glass" id="sheet" hidden>
-      <label>Music volume<input type="range" id="musicVolume" min="0" max="1" step=".01"></label>
+    <section class="glass" id="sheet" aria-label="Room settings" hidden>
+      <label>Sound Volume<input type="range" id="volume" min="0" max="1" step=".01"></label>
+      <label>Ambience <output id="ambiencePercent" for="ambienceVolume"></output><input aria-label="Ambience" type="range" id="ambienceVolume" min="0" max="1" step=".01"></label>
+      <label>Track<select id="picker"></select></label>
+      <label>Media Volume<input type="range" id="musicVolume" min="0" max="1" step=".01"></label>
       <label>Grain<input type="range" id="grain" min="0" max=".06" step=".001"></label>
       <label>Vignette<input type="range" id="vignette" min="0" max=".8" step=".01"></label>
       <label>Contact AO<input type="checkbox" id="gtao"></label>

@@ -4,7 +4,7 @@
   "runtime": "python",
   "status": "builtin",
   "script": "quick_review.py",
-  "description": "Visible contours, plan/elevation sections, signed optical depth and read-only suggest_fit pose and scale hints.",
+  "description": "V5b X-rays and a signed depth map with local mm medians and white rims for possible missing foreground. On-demand 10 cm plan/elevation sections and read-only suggest_fit hints.",
   "spec_keys": [
     "config",
     "scene",
@@ -12,6 +12,7 @@
     "action",
     "stride",
     "slots",
+    "slot",
     "roots",
     "part_name",
     "ground",
@@ -21,5 +22,5 @@
     "k"
   ],
   "usage": "run --python PYTHON --script SCRIPT --spec SPEC.json --out NEW_OUTPUT. See docs/minimum_tools/inspection_and_verification.md.",
-  "quick_reference": "config, scene, before?, action: depth_table (stride?), xray_view (slots, roots?, crop?), inspect_objects (roots or world bbox, k?) or suggest_fit (roots, part_name?, ground?, stride?, max_rays?). + farther / − nearer."
+  "quick_reference": "config, scene, before?, action: depth_table (stride?), xray_view (explicit slots, roots?, crop?), inspect_objects (roots or world bbox, k?) auto-picks the k best complementary views via best_views and crops around roots or bbox, sections (roots or world bbox, slot?) or suggest_fit (roots, part_name?, ground?, stride?, max_rays?). + farther / − nearer."
 }

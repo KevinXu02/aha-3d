@@ -195,7 +195,7 @@ def refresh_views(config, data, state, record, out, *, retry=False):
         review = adaptive_tools.room_review(config, data, record, work)
         selected, unavailable = {}, {}
         if review and review.current.meta['static']:
-            list(review._measure(range(len(data.frames)), 2))
+            review._measure(range(len(data.frames)), 2)
             counts = dict((review.names[k],v) for k,v in review.rank.items())
             for root in ids:
                 bounds = review._bounds([root])

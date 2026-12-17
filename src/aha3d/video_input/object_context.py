@@ -122,13 +122,10 @@ def run_masks(config, data, objects, out):
     if not sam or not sam.get('python') or not sam.get('checkpoint'):
         raise ValueError('Object context needs runtime.sam3 python and checkpoint')
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
-    checkpoint = Path(sam['checkpoint']).resolve(); stat = checkpoint.stat()
+    checkpoint = Path(sam['checkpoint']).resolve()
     binding_path = out / 'producer_binding.json'
-    stamp = dict(path=str(checkpoint), size=stat.st_size, mtime_ns=stat.st_mtime_ns)
     prior = read(binding_path) if binding_path.exists() else None
-    checkpoint_hash = (prior['checkpoint_file'] if prior and prior.get('checkpoint') == stamp
-                       else file_record(checkpoint))
-    binding = dict(checkpoint=stamp, checkpoint_file=checkpoint_hash, python=sam['python'],
+    binding = dict(checkpoint=str(checkpoint), checkpoint_file=file_record(checkpoint), python=sam['python'],
         inputs=data.binding, objects=objects,
         producer_file=file_record(HERE.parent / 'engine/object_masks.py'))
     if prior and prior != binding:
@@ -446,7 +443,7 @@ def validate_reference(data, reference):
         camera_path = Path(meta.get('cameras', ''))
         if camera_path.is_file():
             source_camera = read(camera_path)
-            if meta.get('cameras_file') and file_record(camera_path) != meta['cameras_file']:
+            if meta.get('cameras_file') and not file_matches(camera_path, meta['cameras_file']):
                 raise ValueError('Reference producer camera file changed')
             if (source_camera.get('processed_size_wh') != data.cameras.get('processed_size_wh') or
                     len(source_camera.get('frames', [])) != len(data.frames)):
@@ -465,7 +462,7 @@ def validate_reference(data, reference):
             info = read(inputs)
             source = Path(info.get('source',''))
             if info.get('source_kind') in ('unposed_rgb_sequence','posed_rgb_sequence') and source.is_file():
-                if info.get('source_file') and file_record(source) != info['source_file']:
+                if info.get('source_file') and not file_matches(source, info['source_file']):
                     raise ValueError('Reference producer source manifest changed')
                 manifest_data = read(source)
                 producer_frames = manifest_data.get('frames', [])
@@ -481,7 +478,7 @@ def validate_reference(data, reference):
                         raise ValueError('Reference producer photos differ from object-index photos')
                 result['source_producer'] = 'matched'
             elif info.get('source_file') and data.manifest.get('source_file'):
-                if info['source_file'] != data.manifest['source_file']:
+                if info['source_file']['size'] != data.manifest['source_file']['size']:
                     raise ValueError('Reference producer source video differs')
                 result['source_producer'] = 'matched'
     return result

@@ -21,17 +21,62 @@ export function hud(cfg, view, events, flash) {
       for (const other of sliders) other.value = slider.value
       events.onMusicVolume(+slider.value)
     }
-    for (const type of ['pointerdown', 'pointermove', 'pointerup', 'touchstart', 'touchmove', 'touchend'])
-      slider.addEventListener(type, (e) => e.stopPropagation(), { passive: true })
   }
+  get('volume').oninput = (e) => events.setVolume(+e.target.value)
+  get('ambienceVolume').oninput = (e) => events.setAmbienceVolume(+e.target.value)
 
   const playlist = cfg.audio.playlist
-  get('nowPlaying').hidden = !playlist.length
-  get('musicVolume').parentElement.hidden = !playlist.length
+  const pill = get('nowPlaying'), drawer = get('playlist'), trigger = get('playlistToggle')
+  const picker = get('picker')
+  pill.hidden = picker.parentElement.hidden = get('musicVolume').parentElement.hidden = !playlist.length
+  function reveal() {
+    if (!drawer.hidden) drawer.children[picker.selectedIndex]?.scrollIntoView({ block: 'nearest' })
+  }
+  function show(open) {
+    drawer.hidden = !open
+    trigger.setAttribute('aria-expanded', String(open))
+    if (open) get('sheet').hidden = true
+    reveal()
+  }
+  trigger.onclick = () => show(drawer.hidden)
+  picker.onchange = () => events.onMusicControl(picker.selectedIndex)
+  playlist.forEach(({ title }, index) => {
+    picker.add(new Option(title))
+    const row = document.createElement('button')
+    row.textContent = title
+    row.onclick = () => {
+      events.onMusicControl(index)
+      show(false)
+      trigger.focus({ preventScroll: true })
+    }
+    drawer.append(row)
+  })
+  for (const panel of [pill, get('sheet')])
+    for (const type of ['wheel', 'pointerdown', 'pointermove', 'pointerup', 'touchstart', 'touchmove', 'touchend'])
+      panel.addEventListener(type, (e) => e.stopPropagation(), { passive: true })
+  function outside(e) {
+    if (!drawer.hidden && !pill.contains(e.target)) show(false)
+  }
+  document.addEventListener('pointerdown', outside, true)
+  document.addEventListener('click', outside, true)
+  document.addEventListener('pointerlockchange', () => {
+    if (document.pointerLockElement) show(false)
+  })
   let previous = {}
   get.sync = (state) => {
     const { track, playing, musicVolume, muted } = state
-    if (track !== previous.track) get('piece').textContent = playlist[track]?.title ?? ''
+    if (playlist.length && track !== previous.track) {
+      get('piece').textContent = playlist[track].title
+      picker.selectedIndex = track
+      drawer.children[previous.track]?.removeAttribute('aria-current')
+      drawer.children[track].setAttribute('aria-current', 'true')
+      reveal()
+    }
+    if (state.volume !== previous.volume) get('volume').value = state.volume
+    if (state.ambienceVolume !== previous.ambienceVolume) {
+      get('ambienceVolume').value = state.ambienceVolume
+      get('ambiencePercent').value = Math.round(state.ambienceVolume * 100) + '%'
+    }
     if (playing !== previous.playing) {
       get('playMusic').textContent = playing ? '❚❚' : '▶'
       get('playMusic').setAttribute('aria-label', playing ? 'Pause music' : 'Play music')
@@ -41,10 +86,15 @@ export function hud(cfg, view, events, flash) {
     if (muted !== previous.muted) get('mute').textContent = muted ? 'Unmute' : 'Mute'
     previous = state
   }
-  get.sync(events.musicState())
   addEventListener('keydown', (e) => {
     if (e.repeat || e.altKey || e.ctrlKey || e.metaKey) return
-    if (e.code === 'Escape') get('sheet').hidden = true
+    if (e.code === 'Escape') {
+      get('sheet').hidden = true
+      if (!drawer.hidden) {
+        show(false)
+        trigger.focus({ preventScroll: true })
+      }
+    }
     if (e.code === 'KeyM') get('mute').click()
     if (e.code === 'KeyL') get('torch').click()
     if (e.code === 'KeyN' && playlist.length) get('nextMusic').click()
