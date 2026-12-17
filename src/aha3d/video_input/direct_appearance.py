@@ -8,7 +8,7 @@ import time
 
 from PIL import Image
 
-from aha3d import runtime
+from aha3d import plugins, runtime
 from aha3d.video_input import reconstruction_scripts as scripts
 from aha3d.core.token_usage import run_usage
 from aha3d.engine.decision import events, turn_usage
@@ -29,6 +29,9 @@ def author(config, out):
     library = Path(config.get('reconstruction_script_library', scripts.default_library(scripts.ROOT))).resolve()
     python = shlex.quote(str(rt['python']))
     helper = f"PYTHONPATH={shlex.quote(str(scripts.ROOT/'src'))} {python} -m aha3d.video_input.reconstruction_scripts"
+    guides = plugins.plugin_guides(config, 'appearance')
+    assets = ('Use only explicitly enabled local plugin tools and catalogs for external assets. No other external assets'
+              if guides else 'No external assets')
     prompt = f"""Finish the appearance of the supplied editable Blender room using the original photographs.
 Open {config['source_scene']} in background Blender as a read-only source. Save a distinct, fully packed authored.blend in your current directory.
 Frames with native photo paths and timeline_frame values: {config['frames']}
@@ -59,8 +62,12 @@ Prefer ordinary lamp colors (roughly 2700-3000 K warm, 3500-4500 K neutral, 5000
 Only introduce unusual green/magenta or saturated light when localized evidence supports it. Avoid baking global casts into albedo.
 Report the chosen camera color settings. Never vary them by view.
 Use independent lights for distinct daylight and fill regions when supported by photographs. Keep physical lights editable.
-Use your own scripts for remaining work. No external assets, prior reconstructions, other agents, evaluation data, internet or content hashes.
+Use your own scripts for remaining work. {assets}, prior reconstructions, other agents, evaluation data, internet or content hashes.
 """
+    if guides:
+        prompt += guides + '\n'
+    if task := config.get('task_instructions'):
+        prompt += 'USER TASK:\n' + task + '\n'
     (out / 'prompt.txt').write_text(prompt)
     log = out / 'author.jsonl'
     cmd = ['codex', 'exec', '--skip-git-repo-check', '--model', config['model'],
@@ -73,6 +80,7 @@ Use your own scripts for remaining work. No external assets, prior reconstructio
         helper_runtime = dict(rt) if gpu is None else dict(rt, gpus=[gpu], gpu=gpu)
         helper_runtime.pop('gpu_lock', None)
         write(work / 'context.json', dict(runtime=helper_runtime, frames=config['frames'], cameras=config['cameras'],
+                                         **plugins.context_fields(config),
                                          gpu_lock=None, pi3x=config.get('pi3x'), reference=config.get('reference')))
         env = dict(os.environ, **runtime.gpu_env(gpu))
         env.update(AHA3D_SCRIPT_LIBRARY=str(library), AHA3D_PYTHON=str(rt['python']), PYTHONPATH=str(scripts.ROOT / 'src'))

@@ -54,6 +54,7 @@ nav:
   - Home: index.md
   - Setup & Installation: SETUP.md
   - Configuration & CLI: CONFIG.md
+  - Local Plugins: PLUGINS.md
   - Pipeline Architecture: PIPELINE.md
   - Agent-Guided Setup: AGENT_GUIDE.md
   - Browser Export: BROWSER_EXPORT.md

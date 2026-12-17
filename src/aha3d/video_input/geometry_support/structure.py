@@ -138,9 +138,7 @@ def seed_inventory(config, data, out):
         return None
     source = Path(source).resolve()
     binding = read(source/'binding.json')
-    reference = dict(path=config['reference'], file=file_record(config['reference']))
-    if binding['source'] != data.binding or binding['reference'] != reference:
-        raise ValueError('Structural inventory seed source/reference binding differs')
+    shell_fit.check_shell_inputs(config, data, binding)
     inventory = read(source/'structure_inventory.json')
     plan = read(source/'selection/selection.json')
     if sorted(plan['available']) != list(range(len(data.frames))):
@@ -288,7 +286,7 @@ def prepare(config, data, out, root, thread=None):
     hints = config.get('_source_inventory_hints')
     reuse_views = bool(hints and thread is not None and isinstance(hints.get('conversation_id'), str)
                        and hints['conversation_id'] == thread.state.get('thread'))
-    binding = dict(source=data.binding, reference=dict(path=config['reference'], file=file_record(config['reference'])),
+    binding = dict(shell_fit.shell_inputs(config, data),
                    structure_recovery_findings=config.get('structure_recovery_findings', []),
                    model=model, effort=effort(config, 'structure_inventory'), review_effort=effort(config, 'structure_patch_review'),
                    save_raw_candidates=(config.get('shell_stage') or {}).get('save_raw_candidates', False),
@@ -323,7 +321,7 @@ def prepare(config, data, out, root, thread=None):
         reviewer = thread or CheckedThread(out / 'decisions', model=model, effort=config.get('reasoning_effort', 'high'), transport='app-server',
             budget=config.get('model_budget'), deadline_unix=config.get('geometry_deadline_unix'))
         from aha3d.video_input.reconstruction_scripts import configure_thread
-        configure_thread(reviewer, config, root)
+        configure_thread(reviewer, config, root, role='shell')
         stage = Stage(config, data, out, root, reviewer)
         try:
             plan_path = out / 'selection/selection.json'
@@ -391,8 +389,10 @@ def prepare(config, data, out, root, thread=None):
                     return ([(s, data.frames[s]['path']) for s in requested],
                             'Cameras '+str(cameras))
 
+                guidance, previews = shell_fit.prior_context(stage)
+                sheets.extend(previews)
                 inventory = geometry_review_pages.with_view_requests(
-                    stage.ask, 'structure_inventory', prompt, INVENTORY_SCHEMA,
+                    stage.ask, 'structure_inventory', prompt + guidance, INVENTORY_SCHEMA,
                     [*sheets, *[data.frames[s]['path'] for s in new_slots]],
                     out=out / 'selection/inventory_requests', count=len(data.frames), shown=supplied,
                     initial_slots=[None]*len(sheets)+new_slots, supplied=supplied,

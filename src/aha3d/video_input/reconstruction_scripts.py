@@ -13,6 +13,7 @@ import tempfile
 import time
 from aha3d.owned_process import _stop
 
+from aha3d import plugins
 from aha3d.oss_config import geometry_feedback
 from aha3d.io import read, write
 
@@ -39,7 +40,7 @@ def native_render_entry(config, root):
     return config['runtime'].get('native_blender') or config.get('render_preview_command')
 
 
-def configure_thread(thread, config, root):
+def configure_thread(thread, config, root, *, role='geometry'):
     root = Path(root).resolve()
     builtin_dir = BUILTINS
     library = Path(config.get('reconstruction_script_library', default_library(root))).resolve()
@@ -142,6 +143,8 @@ For crops, use `from aha3d.engine.evidence import display, pages` and `list(page
 Wait for foreground jobs. Respect the deadline.'''
         if config.get('_workbench_parallel_worker'):
             instructions += '\n"$AHA3D_PYTHON" -m aha3d.video_input.worker_tools ACTION [IDs]. Actions: inspect_objects, inspect_bounds, check_contacts, measure_depth, suggest_fit, compare_candidate --script FILE.'
+    if guides := plugins.plugin_guides(config, role):
+        instructions += '\n' + guides
     if task := config.get('task_instructions'):
         instructions += '\nUSER TASK:\n' + task
     if isinstance(getattr(thread, 'state', None), dict):

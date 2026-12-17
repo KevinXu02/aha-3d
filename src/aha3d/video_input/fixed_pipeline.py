@@ -1,7 +1,9 @@
 """Prepare observations for Minimum Mode or the geometry and appearance stages."""
 from pathlib import Path
 
+from aha3d import plugins
 from aha3d.io import file_matches, file_record, read, write, write_frozen
+from aha3d.scale_bundle import rescale_inputs
 from aha3d.video_input import frames
 from aha3d.video_input.fixed_inputs import load_inputs
 
@@ -59,6 +61,18 @@ def run(config, out, root, *, stage='all'):
         write(normalized, observations)
     config['frames'] = str(normalized)
     config['cameras'] = str(data.cameras_path)
+    if artifacts := plugins.run_after_prep(config, out, data):
+        config['plugin_artifacts'] = artifacts
+    scales = plugins.artifact_paths(config, 'metric_scale')
+    if len(scales) > 1:
+        raise ValueError('Multiple metric_scale artifacts are not allowed')
+    if scales:
+        if stage == 'appearance' and config.get('source_scene') and (
+                not saved_geometry.exists() or read(saved_geometry).get('scene') != config['source_scene']):
+            raise ValueError('metric_scale cannot rescale cameras for an external source_scene. '
+                             'Use geometry from this run or supply matching metric inputs without the scale hook.')
+        config = rescale_inputs(config, out, read(scales[0])['scale'])
+        data = load_inputs(config['frames'], config['cameras'])
     result = dict(control='fixed_video', frames=len(data.frames), input_binding=data.binding)
     if stage == 'minimum':
         from aha3d.video_input import minimum_mode

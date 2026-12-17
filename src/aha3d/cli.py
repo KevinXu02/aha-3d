@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from . import oss_config as cfg
+from . import oss_config as cfg, plugins
 from . import runtime as rt_helpers
 
 IMAGE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff'})
@@ -198,6 +198,13 @@ def _cmd_check_config(args, root: Path) -> int:
 
     stage = args.stage or (cfg.default_stage(run_cfg) if run_cfg else None)
     if run_cfg and runtime_cfg:
+        plan = run_cfg.get('plugins', [])
+        errors.extend(plugins.runtime_errors(plan, runtime_cfg))
+        for plugin in plan:
+            roles = [plugin.get('hook'), *plugin.get('guides', {})]
+            detail = ', '.join(filter(None, roles)) or 'local'
+            state = 'enabled' if plugin['enabled'] else 'disabled'
+            rows.append(('Plugins', f"{plugin['id']} ({detail}, {state})"))
         minimum = run_cfg.get('minimum', {})
         if minimum.get('enabled') or stage == 'minimum':
             rows.append(('Minimum', f'enabled={minimum["enabled"]} model={minimum["model"]} rounds={minimum["rounds"]}'))
@@ -382,12 +389,15 @@ def _cmd_run(args, root: Path) -> int:
         export_cfg['out'] = str(out_dir / 'browser_demo')
 
     if args.dry_run:
-        print(json.dumps({
+        preview = {
             'stage': stage,
             'out': str(out_dir),
             'export_browser': export_cfg,
             'pipeline_config': pipeline_cfg,
-        }, indent=2))
+        }
+        if 'plugins' in pipeline_cfg:
+            preview['plugin_plan'] = pipeline_cfg['plugins']
+        print(json.dumps(preview, indent=2))
         return 0
 
     from .gpu_broker import GpuBroker

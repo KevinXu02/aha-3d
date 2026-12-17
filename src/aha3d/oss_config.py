@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from .io import read, write
-from . import runtime as runtime_helpers
+from . import plugins, runtime as runtime_helpers
 
 SCHEMA_VERSION = 1
 DEFAULT_RUNTIME_REL = 'configs/runtime.local.json'
@@ -56,7 +56,7 @@ _ENV_PATTERN = re.compile(r'\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_
 
 _RUNTIME_KEYS = frozenset({
     'schema_version', 'python', 'blender', 'workbench_blender', 'gpu', 'gpus', 'threads',
-    'pi3x', 'sam3', 'appearance_metrics', 'gpu_lock',
+    'pi3x', 'sam3', 'appearance_metrics', 'gpu_lock', 'plugins',
 })
 _PI3X_KEYS = frozenset({'python', 'repo', 'checkpoint'})
 _SAM3_KEYS = frozenset({'python', 'checkpoint'})
@@ -64,7 +64,7 @@ _METRICS_KEYS = frozenset({'python', 'HF_HOME', 'TORCH_HOME'})
 
 _RUN_KEYS = frozenset({
     'schema_version', 'name', 'out', 'runtime', 'input',
-    'geometry', 'appearance', 'minimum', 'export_browser',
+    'geometry', 'appearance', 'minimum', 'export_browser', 'plugins',
 })
 _MINIMUM_KEYS = frozenset({'enabled', 'rounds', 'model', 'reasoning_effort', 'task_instructions', 'timeout_seconds'})
 _INPUT_KEYS = frozenset({'video', 'frames', 'cameras', 'pi3x', 'reference', 'source_scene'})
@@ -80,7 +80,7 @@ _SHELL_KEYS = frozenset({
     'enabled', 'record', 'model', 'reasoning_effort', 'review_reasoning_effort',
     'save_raw_candidates', 'repair_seed', 'recovery_attempts',
 })
-_APPEARANCE_KEYS = frozenset({'enabled', 'model', 'reasoning_effort', 'joint_fit', 'review_views'})
+_APPEARANCE_KEYS = frozenset({'enabled', 'model', 'reasoning_effort', 'joint_fit', 'review_views', 'task_instructions'})
 _EXPORT_KEYS = frozenset({'enabled', 'bake_lighting', 'bake_indirect', 'no_albedo_bake', 'static', 'out'})
 
 
@@ -326,29 +326,44 @@ def validate_runtime(runtime: dict, root: Path, *, check_exists: bool = True) ->
                         errors.append(f'runtime.sam3.checkpoint: file not found at {rpath}')
             resolved['sam3'] = out_sam3
 
-    # Optional appearance_metrics
+    def optional_paths(profile, label, keys, *, defer=False):
+        entry = dict(profile)
+        for key in keys:
+            value = entry.pop(key, None)
+            if value is None:
+                continue
+            if not _is_nonempty_str(value):
+                errors.append(f'{label}.{key}: must be a nonempty path')
+                continue
+            executable = key == 'python'
+            entry[key], missing = resolve_path(root, value, follow_symlinks=not executable, is_executable=executable)
+            if defer:
+                continue
+            if missing:
+                errors.append(f'{label}.{key}: unresolved environment variable(s): {", ".join(missing)}')
+            elif executable and check_exists:
+                _check_executable(f'{label}.{key}', entry[key], errors)
+        return entry
+
     metrics = runtime.get('appearance_metrics')
     if metrics is not None:
         if not isinstance(metrics, dict):
             errors.append('runtime.appearance_metrics: must be an object or null')
         else:
             _check_unknown_keys(metrics, _METRICS_KEYS, 'runtime.appearance_metrics', errors)
-            out_metrics: dict = {}
-            for key in _METRICS_KEYS:
-                val = metrics.get(key)
-                if val is None:
-                    continue
-                is_exec = key == 'python'
-                if not _is_nonempty_str(val):
-                    errors.append(f'runtime.appearance_metrics.{key}: must be a nonempty path')
-                    continue
-                rpath, unresolved = resolve_path(root, val, follow_symlinks=not is_exec, is_executable=is_exec)
-                out_metrics[key] = rpath
-                if unresolved:
-                    errors.append(f'runtime.appearance_metrics.{key}: unresolved environment variable(s): {", ".join(unresolved)}')
-                elif check_exists and is_exec:
-                    _check_executable('runtime.appearance_metrics.python', rpath, errors)
-            resolved['appearance_metrics'] = out_metrics
+            resolved['appearance_metrics'] = optional_paths(metrics, 'runtime.appearance_metrics', _METRICS_KEYS)
+
+    profiles = runtime.get('plugins', {})
+    if not isinstance(profiles, dict):
+        errors.append('runtime.plugins must be an object')
+    elif profiles:
+        resolved['plugins'] = {}
+        for name, profile in profiles.items():
+            label = f'runtime.plugins.{name}'
+            if not isinstance(profile, dict):
+                errors.append(f'{label} must be an object')
+            else:
+                resolved['plugins'][name] = optional_paths(profile, label, ('python', 'checkpoint'), defer=True)
 
     return resolved, errors, warnings
 
@@ -658,6 +673,11 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
             else:
                 resolved_app['reasoning_effort'] = effort
 
+            if raw_app.get('task_instructions') is not None:
+                if isinstance(raw_app['task_instructions'], str):
+                    resolved_app['task_instructions'] = raw_app['task_instructions']
+                else:
+                    errors.append('run.appearance.task_instructions: must be a string or null')
             if 'joint_fit' in raw_app:
                 if raw_app['joint_fit'] not in ('off', 'selective'):
                     errors.append('run.appearance.joint_fit: must be off or selective')
@@ -730,6 +750,10 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
                     if unresolved:
                         errors.append(f'run.export_browser.out: unresolved env var(s): {", ".join(unresolved)}')
 
+    plan, plugin_errors, plugin_warnings = plugins.resolve_plugins(
+        run_cfg.get('plugins', []), root, check_exists=check_exists)
+    errors.extend(plugin_errors)
+    warnings.extend(plugin_warnings)
     resolved = {
         'schema_version': SCHEMA_VERSION,
         'name': name.strip() if _is_nonempty_str(name) else name,
@@ -741,6 +765,8 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
         'minimum': minimum,
         'export_browser': resolved_export,
     }
+    if plan:
+        resolved['plugins'] = plan
     return resolved, errors, warnings
 
 
@@ -853,12 +879,22 @@ def compile_pipeline_config(
             raise ValueError(f'--object-coverage must be one of {", ".join(OBJECT_COVERAGE_LEVELS)}')
         geom['object_coverage'] = object_coverage_override
 
+    # Re-read manifests using only the validated scene fields.
+    invocations = [{k: v for k, v in p.items() if k in plugins.INVOCATION_KEYS} for p in run_cfg.get('plugins', [])]
+    plan, errors, _ = plugins.resolve_plugins(invocations, root, runtime_cfg)
+    if errors:
+        raise ValueError('\n'.join(errors))
     compiled: dict = {
-        'runtime': {k: v for k, v in runtime_cfg.items() if v is not None},
+        'runtime': {k: v for k, v in runtime_cfg.items() if v is not None and k != 'plugins'},
         # One lock file per device, shared by every run on the machine, so the jobs of a run spread over every GPU
         # in runtime.gpus and runs of different rooms serialize CUDA work on each device.
         'gpu_lock': runtime_cfg.get('gpu_lock') or runtime_helpers.default_gpu_lock(),
     }
+    if plan:
+        compiled['plugins'] = plan
+        keys = [p['runtime_key'] for p in plan if 'runtime_key' in p]
+        if keys:
+            compiled['runtime']['plugins'] = {k: runtime_cfg['plugins'][k] for k in keys}
     if compiled['runtime'].get('workbench_blender') == compiled['runtime'].get('blender'):
         compiled['runtime'].pop('workbench_blender', None)
 
@@ -927,6 +963,8 @@ def compile_pipeline_config(
         'review_views': app.get('review_views', 6),
     }
 
+    if app.get('task_instructions') is not None:
+        compiled['appearance']['task_instructions'] = app['task_instructions']
     return compiled
 
 

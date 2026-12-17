@@ -71,6 +71,7 @@ The default file is `configs/runtime.local.json` (git-ignored). The tables give 
 | `sam3` | `null` | Required for geometry with shell fitting. Also used for geometry measurements and optional Minimum Mode masks. |
 | `sam3.python` | Required in `sam3` | SAM3 Python executable. |
 | `sam3.checkpoint` | Required in `sam3` | SAM3 checkpoint file. |
+| `plugins` | `{}` | Named [plugin profiles](PLUGINS.md#gpu-tools) with optional `python` and `checkpoint` paths. Only enabled plugins require their interpreters. |
 | `appearance_metrics` | `null` | Optional environment for OpenCLIP and LPIPS in `score_views`. Direct fitting uses RGB error. |
 | `appearance_metrics.python` | `null` → `runtime.python` | Scorer executable or `null`. |
 | `appearance_metrics.HF_HOME` | `null` → inherited cache settings | Directory or `null` for Hugging Face caches. An explicit directory selects its `hub` subdirectory for model downloads. |
@@ -87,6 +88,7 @@ The default file is `configs/runtime.local.json` (git-ignored). The tables give 
 | `out` | Required | Nonempty output directory path. The scaffold writes `runs/<name>`. |
 | `runtime` | `null` | Runtime JSON path, profile name, or `null`. Without a selection, use `configs/runtime.local.json`, or `configs/runtime.json` if only that file exists. A name searches `configs/<name>.local.json`, `configs/<name>.json`, then `configs/runtime.<name>.json`. |
 | `input` | Required | Object with calibrated observations. |
+| `plugins` | `[]` | Ordered [plugin invocations](PLUGINS.md#quickstart-for-users). Each takes `id`, `path` and optional `enabled`, `files` and `params`. |
 | `minimum` | Disabled | Optional object described under [Minimum Mode](#minimum-mode). |
 | `geometry`, `appearance`, `export_browser` | Section defaults below | Objects. Omitting a section or supplying `null` uses its defaults. |
 
@@ -152,6 +154,7 @@ A `model_budget` object requires a `ledger` file path, positive finite `limit_us
 | `enabled` | `true` | Boolean. Include appearance in the default run mode. |
 | `model` | `"gpt-6.3-astra"` | Nonempty model ID or `null` for the default. Authors materials and lighting in Blender. |
 | `reasoning_effort` | `"high"` | `low`, `medium`, `high`, `xhigh`. |
+| `task_instructions` | `null` | Scene-specific instruction string for the appearance agent. |
 | `joint_fit` | `"off"` | Choose `off` to keep the authored result or `selective` to fit regional lighting, material gains, roughness and bump strength. |
 | `review_views` | `6` | Positive integer. Suggested direct author review count and maximum input views for selective fitting and validation together. |
 

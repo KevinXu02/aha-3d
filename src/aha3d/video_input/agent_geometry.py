@@ -809,11 +809,11 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
         main = reviewer = open_conversation('decisions', thread)
         directory = 'decisions'
 
-        def sync_shell(shell):
-            if shell == config.get('_agent_shell'):
+        def sync_shell(shell, *, refresh=False):
+            if not refresh and shell == config.get('_agent_shell'):
                 return
             if shell is None:
-                config.pop('_agent_shell')
+                config.pop('_agent_shell', None)
             else:
                 config['_agent_shell'] = shell
             for folder in {'decisions', directory}:
@@ -873,8 +873,11 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                 preparing = material_feedback is None and (not state['candidates'] or 'source_inventory' not in state)
                 if preparing:
                     shell = prepare_geometry(config, data, state, out, root, reviewer)
-                    if shell:
-                        sync_shell(shell)
+                    enabled = any(p['enabled'] for p in config.get('plugins', []))
+                    if shell or enabled:
+                        sync_shell(shell, refresh=enabled)
+                    if shell and enabled and config['geometry_agent_mode'] == 'shared':
+                        configure_thread(reviewer, dict(config, decision_deadline_unix=deadline), root)
                 if state['candidates'] and not state.get('pending_save'):
                     selected=state.get('active_candidate') or state['candidates'][-1]
                     selected_record = agent_tools.candidate(selected, data)

@@ -56,9 +56,7 @@ def fit_policy(config, data, evidence):
 def load_seed(config,data,seed):
     seed=Path(seed).resolve()
     binding=read(seed/'binding.json')
-    reference=dict(path=config['reference'],file=file_record(config['reference']))
-    if binding['source']!=data.binding or binding['reference']!=reference:
-        raise ValueError('Prepared-layout seed source/reference binding differs')
+    shell_fit.check_shell_inputs(config, data, binding)
     context=seed/'object_context'
     index=read(context/'reviewed_index.json')
     if index!=read(context/'index.json'):
@@ -105,8 +103,7 @@ def run(config,data,out,root,*,seed,thread=None):
                 evidence_limits='log_only')
     saved=load_seed(config,data,seed)
     out.mkdir(parents=True,exist_ok=True)
-    binding=dict(mode='prepared_shell_repair',source=data.binding,
-                 reference=dict(path=config['reference'],file=file_record(config['reference'])),
+    binding=dict(shell_fit.shell_inputs(config, data), mode='prepared_shell_repair',
                  model=model,effort=structure.effort(config, 'd0_shell_review_00'),
                  model_budget=config.get('model_budget'),seed=dict(path=saved['path'],files=saved['files']),
                  structure_corrections=config.get('structure_corrections',[]),
@@ -132,6 +129,9 @@ def run(config,data,out,root,*,seed,thread=None):
         write(out/'recovery_proposal.json',saved['proposal'])
         reviewer=thread or CheckedThread(out/'decisions',model=model, effort=config.get('reasoning_effort', 'high'),
             transport='app-server', budget=config.get('model_budget'), deadline_unix=config.get('geometry_deadline_unix'))
+        if any(p['enabled'] for p in config.get('plugins', [])):
+            from aha3d.video_input.reconstruction_scripts import configure_thread
+            configure_thread(reviewer, config, root, role='shell')
         stage=structure.Stage(config,data,out,root,reviewer)
         stage.extra_prompt=(
             '\nPREPARED-SHELL RECOVERY: This is a new validation, not approval of the old blocked result. '

@@ -6,7 +6,7 @@ from shlex import quote
 import subprocess
 import time
 
-from aha3d import owned_process, runtime
+from aha3d import owned_process, plugins, runtime
 from aha3d.core.token_usage import run_usage
 from aha3d.engine.decision import events, turn_usage
 from aha3d.io import file_record, read, write, write_frozen
@@ -60,6 +60,7 @@ Repair every penetration and support flag over 3 mm and inspect unresolved cross
 defects. Aim for gaps and penetrations below 3 mm. Polish silhouettes, local textures and shared lighting.
 Reopen and compare identical views, all for short sequences (including 27 views), otherwise representatives
 plus affected close-ups. Check common-ray depth and matched RGB regressions wherever available."""
+    guides = plugins.plugin_guides(context, 'minimum')
     return f"""Round {index}. Work in {work}. Save the final editable scene at {work / 'scene.blend'}.
 Host Python:
 from aha3d.video_input.survey import Survey
@@ -95,7 +96,7 @@ AHA3D_SCRIPT_LIBRARY={library}
 Search built-ins and shared helpers before writing scripts. Read published code only.
 {quote(rt['python'])} -m aha3d.video_input.reconstruction_scripts list --library {quote(library)}
 Use the catalog GPU launcher for custom GPU workers. Publish reusable improvements with --share.
-{instructions or ''}"""
+{instructions or ''}""" + ('\n' + guides if guides else '')
 
 
 def _usage(logs):
@@ -170,6 +171,7 @@ def run(config, out, root):
     library = Path(config.get('reconstruction_script_library') or scripts.default_library(root)).resolve()
     workbench = 'gpu' if rt.get('gpus') and not runtime.cpu_only(rt) else 'cpu'
     context = dict(frames=str(data.frames_path), cameras=str(data.cameras_path), runtime=rt,
+                   **plugins.context_fields(config),
                    project_root=str(root), reconstruction_script_library=str(library),
                    gpu_lock=config.get('gpu_lock'), workbench_device=workbench,
                    starter_scene=str(starter), starter_camera=str(camera))

@@ -56,6 +56,7 @@ aha3d export-browser --scene "$scene" --out runs/my_room/browser_demo
 | [Agent-Guided Setup](AGENT_GUIDE.md) | Let your coding agent interactively install, configure, and run AHA-3D |
 | [Setup & Installation](SETUP.md) | Linux/WSL2, Python 3.11+, Blender 5.x, CUDA GPU, SAM3, optional Pi3X, Node.js/Playwright |
 | [Configuration & CLI](CONFIG.md) | `runtime.json` & `run.json` schemas, `${ENV}` expansion, and all `aha3d` subcommands |
+| [Local Plugins](PLUGINS.md) | Add floor plans, tools and catalogs or convert registered scans into prepared inputs |
 | [Pipeline Architecture](PIPELINE.md) | Internals of Prep, Geometry (optional shell & agent/parallel modes), Appearance, and Browser Export |
 | [Browser Export](BROWSER_EXPORT.md) | Colour/lighting atlas baking, Playwright QA, and serving standalone `demo.html` |
 | Demo video skill (`.agents/skills/aha3d-demo-videos/SKILL.md`) | Design camera shots, animate lights and objects, render interaction traces, and compare aligned source views |

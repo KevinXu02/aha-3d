@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from aha3d import plugins
 from aha3d.io import read, write
 from aha3d.json_query import command
 
@@ -121,6 +122,10 @@ def prepare(config, data, state, out, shell):
             shell_part=(command(shell['path'], '/parts', python=python, values=True)+' --ids PART_ID') if shell else None,
             source_views=state.get('source_inventory', {}).get('source_views', {})),
         evidence='Shell measurements and source observations are revisable evidence, not proof of source fidelity. Complete data and native image revisits remain available; no view/object quotas or inspection acknowledgements.')
+    if config.get('plugin_artifacts'):
+        contract['plugin_artifacts'] = config['plugin_artifacts']
+        if priors := plugins.artifact_paths(config, 'structural_priors'):
+            contract['queries']['structural_priors'] = [command(p, python=python, values=True) for p in priors]
     path = out/'preparation/authoring_contract.json'
     write(path, contract)
     return dict(contract_path=str(path), **contract, source_objects=index, source_object_index=str(index_path))

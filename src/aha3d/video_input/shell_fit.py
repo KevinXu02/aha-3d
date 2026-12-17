@@ -6,6 +6,7 @@ import re
 
 import numpy as np
 
+from aha3d import plugins
 from aha3d.engine.decision import INTEGER, STRING, array, strict_object
 from aha3d.io import file_record, read, write
 from aha3d.json_query import command as json_command
@@ -451,6 +452,56 @@ def _source_cameras(data, slots):
                  c2w=data.pose(s).tolist()) for s in slots]
 
 
+def shell_inputs(config, data):
+    reference = config['reference']
+    binding = dict(source=data.binding, reference=dict(path=reference, file=file_record(reference)))
+    if priors := plugins.artifact_paths(config, 'structural_priors'):
+        binding['structural_priors'] = [dict(path=str(p), file=file_record(p)) for p in priors]
+    return binding
+
+
+def check_shell_inputs(config, data, binding):
+    current = shell_inputs(config, data)
+    if (binding.get('structural_priors') or []) != current.get('structural_priors', []):
+        raise ValueError('Shell structural_priors binding differs')
+    for key in ('source', 'reference'):
+        if binding.get(key) != current[key]:
+            raise ValueError(f'Shell {key} binding differs')
+
+
+def prior_context(stage, **fields):
+    """Make priors queryable from inventory through review, including standalone repair."""
+    context = stage.out / 'source_context.json'
+    priors, previews = [], []
+    for rows in stage.config.get('plugin_artifacts', {}).values():
+        published = {a['path'] for a in rows}
+        for row in rows:
+            if row['kind'] != 'structural_priors':
+                continue
+            path = Path(row['path'])
+            prior = read(path)
+            priors.append(prior)
+            if prior.get('preview_image'):
+                image = (path.parent / prior['preview_image']).resolve()
+                if image.is_relative_to(path.parent) and str(image) in published and image.is_file():
+                    previews.append(str(image))
+                else:
+                    prior.pop('preview_image')
+    if fields or (priors and not context.exists()):
+        if priors:
+            fields['structural_priors'] = priors
+        write(context, fields)
+    if not priors:
+        return '', []
+    query = json_command(context, '/structural_priors', python=stage.config['runtime']['python'], values=True)
+    return ('\nExternal structural priors (e.g. floor plans / RoomPlan) are advisory references. '
+            'They may be unaligned (`world_from_plan: null`), omit ceiling height, or differ in global scale '
+            '(e.g. 5–10%) from calibrated cameras/Pi3X. Use them for room topology, wall counts, proportions, '
+            'returns, and opening cues—never move walls off calibrated camera/photo alignment to match an '
+            'uncalibrated drawing scale. Keep all coordinates in the fixed camera world and report any observed '
+            'scale ratio or discrepancy in limitations.\nSTRUCTURAL PRIORS QUERY: ' + query), previews
+
+
 def prepare(stage, plan, measurements, clouds, evidence):
     from aha3d.video_input import geometry_review_pages
     from aha3d.video_input.shell_overview import render as render_overview
@@ -468,9 +519,9 @@ def prepare(stage, plan, measurements, clouds, evidence):
     slots = plan.get('initial', plan['selected'])[:6]
     context_path = stage.out / 'source_context.json'
     draft = draft_layout(evidence, clouds)
-    write(context_path, dict(source_structure=evidence, draft_layout=draft, measurements=measurements,
+    guidance, previews = prior_context(stage, source_structure=evidence, draft_layout=draft, measurements=measurements,
         input_binding=stage.data.binding, anchor_cameras=[
-            dict(slot=s, K=stage.data.K(s).tolist(), c2w=stage.data.pose(s).tolist()) for s in slots]))
+            dict(slot=s, K=stage.data.K(s).tolist(), c2w=stage.data.pose(s).tolist()) for s in slots])
     python = stage.config['runtime']['python']
     prompt = (
         'Complete the structural shell before furnishing the room, using the source photos and depth below. '
@@ -512,11 +563,11 @@ def prepare(stage, plan, measurements, clouds, evidence):
     preloaded = plan.get('displayed_slots', [])
     unseen = [s for s in slots if s not in preloaded]
     answer = geometry_review_pages.with_view_requests(
-        stage.ask, 'd0_shell_layout', prompt, SCHEMA,
-        [str(render_overview(stage.config, stage.data, stage.out / 'reference_overview'))] +
+        stage.ask, 'd0_shell_layout', prompt + guidance, SCHEMA,
+        [str(render_overview(stage.config, stage.data, stage.out / 'reference_overview')), *previews] +
         [stage.data.frames[s]['path'] for s in unseen],
         out=stage.out / 'selection/shell_requests', count=len(stage.data.frames),
-        shown=preloaded, initial_slots=[None,*unseen], deliver=deliver, validate=validate)
+        shown=preloaded, initial_slots=[None] * (1 + len(previews)) + unseen, deliver=deliver, validate=validate)
     layout = validate_layout(stage, answer, evidence, clouds)
     write(path, dict(layout, source_evidence=evidence, source_layout_slots=plan['selected']))
     return dict(path=str(path), file=file_record(path))
@@ -535,6 +586,7 @@ def validate_layout(stage, proposal, evidence, clouds):
     from aha3d.video_input import geometry_review_pages, shell_validation, shell_camera_checks
 
     advisory=stage.config.get('geometry_review_mode','advisory')=='advisory'
+    guidance, _ = prior_context(stage)
     out = stage.out / 'shell_validation'
     status_path = out / 'result.json'
     slots = []
@@ -615,7 +667,7 @@ def validate_layout(stage, proposal, evidence, clouds):
             return [(requested[4*i:4*i+4], path) for i,path in enumerate(paths)], 'Matched source/shell views; the source slots are printed on each row.'
 
         review = geometry_review_pages.with_view_requests(
-            stage.ask, f'd0_shell_review_{revision:02d}', prompt, REVIEW_SCHEMA, images.copy(),
+            stage.ask, f'd0_shell_review_{revision:02d}', prompt + guidance, REVIEW_SCHEMA, images.copy(),
             out=folder / 'pages', count=len(stage.data.frames), shown=[],
             initial_slots=[slots[i:i+4] for i in range(0,len(slots),4)]+[None],
             deliver=deliver, validate=validate)

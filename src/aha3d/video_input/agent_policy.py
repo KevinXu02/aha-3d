@@ -62,14 +62,13 @@ def prepare_shell(config, data, out, root, thread=None):
         raise ValueError('Agent shell preparation requires predicted Pi3X reference, never evaluation sensor depth')
     if not config.get('reference'):
         raise ValueError('shell_stage requires the saved predicted reference')
+    from aha3d.video_input import shell_fit
     from aha3d.video_input.geometry_support import structure
     cached = options.get('record')
     if cached:
         path = Path(cached).resolve()
         binding = read(path.parent / 'binding.json')
-        expected = dict(path=config['reference'], file=file_record(config['reference']))
-        if binding.get('source') != data.binding or binding.get('reference') != expected:
-            raise ValueError('Cached shell source/reference binding differs')
+        shell_fit.check_shell_inputs(config, data, binding)
         record = read(path)
         if not Path(record['path']).resolve().is_relative_to(path.parent):
             raise ValueError('Cached shell layout leaves its bound preparation directory')
@@ -77,7 +76,7 @@ def prepare_shell(config, data, out, root, thread=None):
         write(Path(out) / 'cache_reuse.json', dict(record=str(path), record_file=file_record(path),
             preparation_binding=str(path.parent / 'binding.json'),
             binding_file=file_record(path.parent / 'binding.json'),
-            source=data.binding, reference=expected, prepared_model=binding.get('model'),
+            source=data.binding, reference=binding['reference'], prepared_model=binding.get('model'),
             prepared_effort=binding.get('effort'), requested_model=preparation_model(config),
             requested_effort=structure.effort(config, 'd0_shell_review_00' if binding.get('mode') == 'prepared_shell_repair'
                                               else 'd0_shell_layout'),

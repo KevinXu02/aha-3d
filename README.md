@@ -11,8 +11,11 @@ Turn an ordinary room video or set of photos into an **editable 3D Blender scene
 
 ## News
 
-- **2026-12 — Released AHA-3D 1.1 ([`v1.1`](https://github.com/KevinXu02/aha-3d/tree/v1.1))**: **~4× faster** full-pipeline reconstruction with sharper geometry and cleaner GPT-Astra 6.3 materials/lighting (~50% lower depth error than Minimum Mode across rooms from 20 to 90+ frames, with flexible parallel scaling and higher stability), plus new **Interactive WebGL2 Showcase** skills (`.agents/skills/aha3d-realtime-showcase/`) to turn reconstructed rooms into walkable web demos with dynamic lighting, interactions, and spatial audio. Previous versions: [`v1.0`](https://github.com/KevinXu02/aha-3d/tree/v1.0) (`git checkout v1.0`, paper release) · [`main`](https://github.com/KevinXu02/aha-3d/tree/main).
-- **2026-12 — Released AHA-3D 1.0 ([`v1.0`](https://github.com/KevinXu02/aha-3d/tree/v1.0))**: unified `aha3d` CLI & config system, Minimum Mode for quick ~30-minute runs, room-shell fitting, geometry/appearance reconstruction, and standalone browser export.
+- **2026-12 — [Extensible Plugins](docs/PLUGINS.md)** let you use Apple RoomPlan or a 2D floor plan to guide the layout and automatically set the scale in meters from matching measurements. Replace Pi3X with your own laser scan or a unit-scale reconstruction from VGGT or COLMAP. To connect a custom tool, ask your coding agent to [build a plugin for you](.agents/skills/aha3d-plugins/SKILL.md).
+- **2026-12 — [AHA-3D 1.1](https://github.com/KevinXu02/aha-3d/tree/v1.1)** reconstructs rooms **~4× faster** with sharper geometry and cleaner materials and lighting. Across rooms with 20 to 90+ frames, the full pipeline cut depth error by ~50% compared with Minimum Mode. The [WebGL2 Showcase skills](.agents/skills/aha3d-realtime-showcase/SKILL.md) turn rooms into walkable demos with dynamic lighting, interactive objects and spatial audio.
+- **2026-12 — [AHA-3D 1.0](https://github.com/KevinXu02/aha-3d/tree/v1.0)** introduced Minimum Mode for ~30-minute reconstructions, room shell fitting and standalone browser export.
+
+For the paper release, use [`v1.0`](https://github.com/KevinXu02/aha-3d/tree/v1.0) (`git checkout v1.0`). You can also switch to [`main`](https://github.com/KevinXu02/aha-3d/tree/main).
 
 ## How It Works
 
@@ -22,39 +25,35 @@ Turn an ordinary room video or set of photos into an **editable 3D Blender scene
 > - **Want the highest geometric accuracy? Use the full pipeline** ([`configs/run.gpt-6.3-astra.example.json`](configs/run.gpt-6.3-astra.example.json)), running `gpt-6.3-astra` for geometry and **`agent_direct` appearance** (`"joint_fit": "selective"`). On typical rooms it takes **~1–1.5 hours** and **cuts depth error by ~50%** compared to Minimum Mode.
 > - **Paper experiments** — Check out the frozen [v1.0](https://github.com/KevinXu02/aha-3d/tree/v1.0) release (`git checkout v1.0`) and follow the benchmark-specific settings reported in the paper.
 
+```text
+Full pipeline                                 Optional plugins
+
+1. Prep
+   Pi3X / laser scan / unit-scale model   ←   Scan or model converter
+   │
+   │  Calibrated photos + 3D points       ←   Floor plan + metric scale
+   ▼
+2. Geometry Loop
+   Optional room shell + parallel zones   ←   3D models and tools
+   │  Build → compare with photos → refine
+   ▼
+3. Direct Appearance
+   Materials, textures and lighting       ←   Texture tools and materials
+   │  Editable Blender scene (.blend)
+   ▼
+4. Browser Export / WebGL2 Showcase (optional)
+   Standalone viewer or interactive walkthrough
+```
+
 Geometry in the full pipeline runs one parallel refinement round by default. The coordinator chooses 1 to `parallel_workers` zones (up to 6 by default). It can merge proposed zones, handle one group directly or dispatch one worker per zone and merge their edits. **Parallel mode can be very costly.** Each worker makes its own model calls, even within a single round. Use `--coverage-mode agent` to run with one geometry controller.
 
 Appearance uses one `agent_direct` session with `gpt-6.3-astra` to author materials, textures and lighting in Blender. The default keeps the packed scene after checking geometry and cameras. The [Astra 6.3 preset](configs/run.gpt-6.3-astra.example.json) also tests lighting and surface edits on held-out views.
-
-```mermaid
-flowchart TD
-    V["Room video / photos"] --> P["1. Prep (Pi3X)<br/>cameras.json · frames · reference_samples.npz"]
-    P --> I["Source-object inventory<br/>+ optional room shell (walls / floor / ceiling locked)"]
-
-    subgraph G["2. Geometry loop · max_refinement_rounds"]
-        direction TB
-        G1["Agent: author or edit Blender scene<br/>(create_scene / edit_scene)"] --> G2["Program: verify revision<br/>ownership · placement/contact · source alignment"]
-        G2 --> G3["Agent: inspect evidence<br/>preview_compare · contact_report · diagnose"]
-        G3 --> G4{"Agent: select candidate<br/>or start another round"}
-        G4 -- "repair" --> G1
-    end
-
-    subgraph A["3. Direct appearance"]
-        direction TB
-        A1["Author materials and lighting<br/>Review against source photos"] --> A2["Reopen packed scene<br/>Check geometry and cameras"]
-        A2 --> A3["Optional selective fit<br/>Keep edits only if validation error falls"]
-    end
-
-    I --> G1
-    G4 -- "selected geometry" --> A1
-    A3 -- "selected scene" --> B["4. Browser export (optional)<br/>baked atlases → demo.html"]
-```
 
 ### Who does what
 
 | Role | Responsibilities |
 | --- | --- |
-| **You** | Record the room, run `aha3d prep`, copy and edit the [example run config](configs/run.example.json), pick models and options, and inspect the final renders. |
+| **You** | Record the room and run `aha3d prep` or [bring your own scan](docs/PLUGINS.md#prepared-bundles). Edit the [example run config](configs/run.example.json), pick models and options, and inspect the final renders. |
 | **Inventory / shell agent** (`geometry.shell_stage.model`, default `gpt-6.2-sol`) | Lists the source objects to reconstruct and fits the room shell before furniture authoring. |
 | **Geometry agent** (`geometry.model`, default `gpt-6.2-astra`) | Writes and edits the Blender scene, calls the built-in helpers (`preview_compare`, `contact_report`, `scene_query`) to compare against the photos, and decides which verified revision to keep. In `parallel` mode, each worker owns one spatial zone with no object count cap. Set the worker limit with `--parallel-workers` (default 6). Their edits merge by root. |
 | **Appearance agent** (`appearance.model`, default `gpt-6.3-astra`) | Edits UVs, materials and lighting in a separate Blender file and compares renders with the input photos. |
@@ -74,7 +73,11 @@ The agent will
 2. Ask a few quick questions about your input, desired stages, whether to enable the **optional room shell stage**, and your model/mode preference.
 3. Validate everything with `aha3d check-config`, preview the compiled plan with `--dry-run`, and run reconstruction end-to-end.
 
-To turn reconstructed `.blend` room(s) into a walkable, interactive **WebGL2 showcase** (with dynamic lighting, interactive props/doors, mobile controls, and spatial audio), paste:
+To connect your own data or tools, see the [Plugins Guide](docs/PLUGINS.md) or ask your agent to use the [plugin authoring skill](.agents/skills/aha3d-plugins/SKILL.md).
+
+> Read `.agents/skills/aha3d-plugins/SKILL.md` and build an AHA-3D plugin for my Apple RoomPlan export. Use the walls and doorways to guide the room layout.
+
+To turn a reconstructed `.blend` into a walkable **WebGL2 showcase** with dynamic lighting, interactive doors and props, mobile controls and spatial audio, try this prompt.
 
 > Read `.agents/skills/aha3d-realtime-showcase/SKILL.md` and build an interactive WebGL2 showcase from my reconstructed scene.
 
@@ -89,7 +92,7 @@ To turn reconstructed `.blend` room(s) into a walkable, interactive **WebGL2 sho
 | **Refinement rounds** (`geometry.max_refinement_rounds`) | `1` | Set `--rounds N` to change the number of rounds. |
 | **Appearance review** | `review_views: 6`, `joint_fit: "off"` | Set `appearance.joint_fit` to `"selective"` to test edits using at least three views. |
 | **Object coverage** (`geometry.object_coverage`) | `all` | `all` (reconstruct all visible objects including small items, default) or `main` (major furniture & structure only; for faster runs, prefer **Minimum Mode**). |
-| **Room Shell stage** (`geometry.shell_stage.enabled`) | `true` *(optional)* | Enabled by default (requires Pi3X `reference_samples.npz`) to fit and lock walls/floor/ceiling before furniture refinement. Set to `false` to skip. |
+| **Room Shell stage** (`geometry.shell_stage.enabled`) | `true` *(optional)* | Uses reference points from Pi3X or a prepared bundle to fit and lock walls, floor and ceiling before furniture refinement. Set to `false` to skip. |
 | **SAM3** (`runtime.sam3`) | Required for shell patches | Also supports geometry measurements and optional Minimum Mode window masks. |
 | **Browser export** (`export_browser.enabled`) | `false` *(optional)* | Packages the final `.blend` into a standalone interactive `demo.html` (`aha3d export-browser`). |
 
@@ -160,6 +163,7 @@ Single-view agent reference renders use up to 720 pixels on the shorter side (12
 - [Agent-Guided Setup](docs/AGENT_GUIDE.md) — Let your coding agent configure and run AHA-3D for you
 - [Setup & Installation](docs/SETUP.md) — Python, Blender, CUDA, Pi3X, SAM3, and Node.js prerequisites
 - [Configuration & CLI Reference](docs/CONFIG.md) — `runtime.json`, `run.json`, `${ENV}` expansion, and all CLI flags
+- [Plugins Guide](docs/PLUGINS.md) — Add floor plans, use your own scans, calibrate scale or connect local tools and libraries
 - [Pipeline Architecture](docs/PIPELINE.md) — Detailed walkthrough of Prep, Geometry, Appearance, and Browser Export
 - [Browser Export Guide](docs/BROWSER_EXPORT.md) — Converting `.blend` scenes to interactive standalone HTML demos
 - [Real-Time Showcase Coordinator](.agents/skills/aha3d-realtime-showcase/SKILL.md) — Build and package WebGL2 walkthroughs from saved Blender rooms. Run [Visual](.agents/skills/aha3d-showcase-visual/SKILL.md), [Interaction](.agents/skills/aha3d-showcase-interaction/SKILL.md) and [Sound Design](.agents/skills/aha3d-showcase-sound/SKILL.md) in parallel after measurements or individually for focused edits.
