@@ -53,7 +53,8 @@ def seed(host, parent, ids, instructions=()):
               'within ~3–5 px across complementary views. Check silhouettes, structural corners, drawer/panel gaps, '
               'profiles, legs, rims and orientation. Fix or flag visible offsets >5 px. Workbench pairs alone can hide shifts. '
               'Check the paired signed depth error map for gradients from depth or rotation errors and white-rimmed '
-              'patches (>= +80 mm) that may indicate missing foreground.')
+              'patches (>= +80 mm) that may indicate missing foreground. '
+              'Add clearly missing nonstructural objects visible in your assigned zone using edit_scope.add and add_objects.')
     state = dict(control_policy=session.POLICY, decision_prefix='action_' + uuid.uuid4().hex[:12],
                  candidates=[parent], delivered_receipts={}, receipts=[], next_turn=0, findings=[],
                  pending_receipt=None, observation=None, repairs=0, coverage_assignment=ids,
@@ -269,8 +270,9 @@ def dispatch(config, host, parent, batch, folder, root, instructions=()):
         if (result.get('coverage_group_closed') and not result.get('stop_reason')
                 and result['handoff']['accounting']['episodes_completed'] == 1
                 and queue.get('cursor') == 1 and all(queue['dispositions'].get(i) for i in ids)):
-            return dict(row, status='closed', candidate=result['candidate'], usage=result['usage'],
-                        dispositions={i: queue['dispositions'][i] for i in ids})
+            assigned = queue['groups'][0]
+            return dict(row, ids=assigned, status='closed', candidate=result['candidate'], usage=result['usage'],
+                        dispositions={i: queue['dispositions'][i] for i in assigned})
         return dict(row, status='failed' if result.get('worker_failed') or startup_failure else 'open',
                     reason=result.get('stop_reason', 'Group was not closed'),
                     usage=result.get('usage', {}))
@@ -357,17 +359,27 @@ def merge_request(parent, rows, data):
     structural = set(workflow.shell_ids(record))
     replacements = []
     targets = []
+    additions = []
     for row in rows:
         if row['status'] != 'closed':
             continue
         ids = [i for i in row['ids'] if i not in structural]
-        targets.extend(ids)
+        targets.extend(i for i in ids if i in declarations)
         if row['candidate'] != parent and ids:
             child = agent_tools.candidate(row['candidate'], data)
-            declarations.update((obj['id'], obj) for obj in child['objects'] if obj['id'] in ids)
+            for obj in child['objects']:
+                if obj['id'] not in ids:
+                    continue
+                if obj['id'] in declarations:
+                    declarations[obj['id']] = obj
+                else:
+                    additions.append(obj)
             replacements.append((child['scene'], ids))
-    return dict(candidate=parent, scene=record['scene'], objects=list(declarations.values()),
-                edit_scope=dict(targets=targets)), replacements
+    scope = dict(targets=targets)
+    if additions:
+        scope['add'] = [obj['id'] for obj in additions]
+    return dict(candidate=parent, scene=record['scene'], objects=[*declarations.values(), *additions],
+                edit_scope=scope), replacements
 
 
 def summarize(rows):

@@ -45,7 +45,7 @@ the assembly input, manifest, dependencies, final site integration, QA and ZIP.
 | Visual | Packed scene, bake intermediates and room files directly in `run/site/assets/`, `visual-licenses.txt` | renderer, lighting, time |
 | Interaction | `ui/`, `ui-licenses.txt` | walk, interact, hud, touch, index.html |
 | Sound | `media/`, `licenses.txt` | audio |
-| Coordinator | Site root, `assets/audio/` and `assets/ui/` copies, release captures and archive | build, main, qa_template |
+| Coordinator | Site root, `assets/audio/` and `assets/ui/` copies, archive and optional captures | build, main, qa_template |
 
 Use separate `checks/<discipline>/` for specialist evidence.
 [main.js](scripts/runtime/main.js) owns the render clock and resident room IDs.
@@ -82,39 +82,38 @@ evidence and stopped writing before assembly.
 ### 4. Integrate and verify
 
 Use the [assembly command](scripts/README.md#assembly) for a browser build.
-Choose [targeted or release QA](references/integration_and_qa.md#verification)
-according to the requested delivery.
+Follow the [routine checks](references/integration_and_qa.md#verification).
+Reserve Playwright for explicitly requested automated regression testing.
 
-**Done when:** the changed behavior passes its scoped checks, or for a release,
-both viewports pass and the actual captures and sound have been reviewed.
+**Done when:** edited scripts pass syntax checks and the changed behavior
+has been inspected in the live viewer or a targeted visual preview.
 
 ### 5. Package a release
 
 Follow [archive delivery](references/integration_and_qa.md#delivery) for a site
 handoff. A single-discipline review ends at step 4.
 
-**Done when:** the verified root-entry archive matches the tested site and the
-handoff identifies evidence, sizes and untested devices.
+**Done when:** the root-entry ZIP matches the staged site.
 
 ## Estimated time and hardware requirements (demo pipeline only)
 
 These estimates cover **only** converting already-saved `.blend` room(s) into a
 deployable WebGL2 showcase (excluding upstream 3D scene reconstruction).
 
-### Build & bake machine (Cycles GPU baking + bundling + Playwright QA)
+### Build & bake machine (Cycles GPU baking + bundling)
 
 | Tier | GPU / VRAM | System RAM & CPU | Typical bake budget |
 | --- | --- | --- | --- |
 | **Recommended** | NVIDIA RTX 3090 / 4090 (**24 GB VRAM**) or A100 (40 GB) | 32 GB RAM, 8+ cores, ~10 GB scratch disk | Full `4096²–4608²` room atlases at `256–512 spp` + OIDN |
 | **Compact GPU** | NVIDIA RTX 3060 / 4070 / 4060 Ti (**12–16 GB VRAM**) | 16 GB RAM, 6+ cores, ~6 GB scratch disk | Cap room atlases to `2048²–3072²` at `128–256 spp` + OIDN |
-| **CPU-only fallback** | None (software Cycles + SwiftShader QA) | 16–32 GB RAM, 8+ cores | Small/debug single-room only (`1024²–2048²`, `64–128 spp`). Allow **5–10× longer** |
+| **CPU-only fallback** | None (software Cycles) | 16–32 GB RAM, 8+ cores | Small/debug single-room only (`1024²–2048²`, `64–128 spp`). Allow **5–10× longer** |
 
 ### End-to-end showcase build time (from saved `.blend` to verified `site/` + ZIP)
 
 | Scope | RTX 4090 / A100 (24–40 GB) | RTX 3060 / 4070 (12–16 GB) | Breakdown |
 | --- | ---: | ---: | --- |
-| **Single room** (2–4 lights, 1 HDR probe) | **~15–25 min** | **~30–45 min** | Extract/UV2 1–2 m · Cycles+OIDN 5–10 m · Bundle/audio 3–5 m · Playwright QA 3–5 m |
-| **Connected 3-room apartment** (8–12 lights, doorway spill, exterior) | **~35–60 min** | **~60–95 min** | Multi-room fitting/UV2 5–10 m · Multi-pass Cycles+OIDN 18–35 m · Runtime/audio/QA 10–15 m |
+| **Single room** (2–4 lights, 1 HDR probe) | **~15–25 min** | **~30–45 min** | Extract/UV2 1–2 m · Cycles+OIDN 5–10 m · Bundle/audio 3–5 m |
+| **Connected 3-room apartment** (8–12 lights, doorway spill, exterior) | **~35–60 min** | **~60–95 min** | Multi-room fitting/UV2 5–10 m · Multi-pass Cycles+OIDN 18–35 m · Runtime/audio 10–15 m |
 | **Optional 40 s 1080p30 motion-blur one-shot video** | **~15–35 min** | **~30–50 min** | Hardware EGL Chromium 180° shutter oversampling + `OfflineAudioContext` 3D audio |
 
 ### End-user viewer device (playback in browser)

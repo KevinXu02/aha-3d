@@ -311,6 +311,12 @@ def refresh_with_owners(state, candidate, record, *, dispatch_basis=None, owner_
     shell = set(shell_ids(record))
     kinds = {o['id']: diagnostic_schedule.kind(o) for o in record['objects']}
     assignment = state.get('coverage_assignment')
+    if assignment and previous:
+        # Follow the selected worker revision, including its additions and any rollback.
+        assignment = list(previous['groups'][0])
+        if not existing:
+            assignment.extend(revision.get('change_report', {}).get('added_ids', []))
+        state['coverage_assignment'] = assignment
     parallel = 'parallel_workers' in state
     # The single controller reviews shell roots directly. Parallel workers leave them to the coordinator.
     ids = kinds.keys() - shell if parallel or assignment else set(kinds)
@@ -373,19 +379,22 @@ def refresh_with_owners(state, candidate, record, *, dispatch_basis=None, owner_
                 events.add(key)
     cursor = previous.get('cursor', 0)
     prior_groups = previous.get('groups', [])
-    if parallel and cursor:
+    if parallel and (cursor or dispatch_basis is not None):
         if not existing and dispatch_basis is None:
             fresh.update(changed)
         # A new support link affects its endpoints, not the other objects on that support.
-        for unit in clusters:
+        for unit in [ids] if dispatch_basis is not None else clusters:
             for i in unit:
                 status, target = support[i][1:3]
-                if status == 'contact_observed' and prior_support.get(i, [])[1:3] != [status, target] and target in unit:
-                    fresh.update((i, target))
+                if status == 'contact_observed' and target in unit:
+                    for endpoint in (i, target):
+                        baseline = (owner_baselines or {}).get(endpoint, basis)
+                        if baseline['support'].get(i, [])[1:3] != [status, target]:
+                            fresh.add(endpoint)
     fresh.intersection_update(assignment or ids)
     splits = []
     # After a merge, already reviewed siblings can stay closed as context.
-    whole_units = parallel and cursor == 0 and len(session.initialize(state)['episodes']) <= 1
+    whole_units = parallel and dispatch_basis is None and cursor == 0 and len(session.initialize(state)['episodes']) <= 1
     if previous.get('clusters') != clusters:
         splits = _split_clusters(prior_groups if whole_units else prior_groups[cursor:], clusters, include_new=whole_units)
     if whole_units:

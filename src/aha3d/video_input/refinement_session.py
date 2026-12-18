@@ -217,8 +217,8 @@ def verify(config, data, state, candidate, parent, request, out, root):
         dispatch = initialize(state)['revisions'].get(candidate, {}).get('coverage_dispatch')
         scope = validate_scope(previous, request, workflow.shell_ids(previous), allow_empty=bool(dispatch))
         assignment = state.get('coverage_assignment')
-        if assignment and (scope.get('structural') or scope.get('add') or scope.get('remove')):
-            raise ValueError('A coverage worker cannot submit structural edits or add/remove roots')
+        if assignment and (scope.get('structural') or scope.get('remove')):
+            raise ValueError('A coverage worker cannot submit structural edits or remove roots')
         protected = [] if scope.get('structural') else workflow.shell_ids(previous)
         report = changes.compare(config, data, parent, candidate, Path(out), root, protected)
         allowed = set().union(*(set(scope.get(k, [])) for k in ('targets', 'add', 'remove', 'reclassify')))
@@ -233,7 +233,7 @@ def verify(config, data, state, candidate, parent, request, out, root):
             merged_ids = {i for row in dispatch if row['status'] == 'closed' for i in row['ids']}
             if (altered | set(report['changed_ids'])) - merged_ids:
                 raise ValueError('Coverage merge changed a root outside successful assignments')
-        if assignment and (altered | set(report['changed_ids'])) - set(assignment):
+        if assignment and (altered | set(report['changed_ids'])) - set(assignment) - set(scope.get('add', [])):
             raise ValueError('Coverage edit changed roots outside its assignment')
         structural = set(workflow.shell_ids(previous)) | set(workflow.shell_ids(record))
         if (set(report['changed_ids']) | altered | (new.keys()-old.keys())) & structural and scope.get('structural') is not True:

@@ -172,6 +172,7 @@
       "accents": {"clip": "morning_calls", "fadeStart": 0.2, "fadeEnd": 0.4}
     },
     "ir": "assets/audio/ir.wav",
+    "musicIr": "assets/audio/music-ir.wav",
     "stride": 0.64,
     "clips": {
       "hard": ["assets/audio/h1.wav", "assets/audio/h2.wav"],

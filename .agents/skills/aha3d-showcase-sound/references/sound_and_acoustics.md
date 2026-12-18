@@ -2,15 +2,15 @@
 
 ## Mastering and rights
 
-Use real CC0 or public-domain recordings for every audible source, including a
-measured stereo room or salon impulse response (IR). Verify both the performance
+Use real CC0 or public-domain recordings for every audible source, including two
+measured stereo impulse responses (IRs). Verify both the performance
 recording and the composition. Record filename, creator, source URL, rights
 evidence and edits in the run's `licenses.txt`. Keep masters outside `media/`.
-Stage compact mono point sources and a stereo WAV IR. Trim foley onset silence
+Stage compact mono point sources and both stereo WAV IRs. Trim foley onset silence
 and preserve transients. Measure integrated LUFS and true peak with FFmpeg,
 choose a common loudness per family, then run a second `loudnorm` pass with
 the measured I, TP, LRA, threshold and offset from the first pass. Use RMS and
-peak for contacts too short for LUFS gating. Keep the IR's natural envelope.
+peak for contacts too short for LUFS gating. Keep each IR's natural envelope.
 
 For continuous recordings, split at a stable interior point, put the tail first,
 and join the original end to the original start using `acrossfade=d=0.25`.
@@ -21,8 +21,8 @@ The new wrap rejoins adjacent samples. Listen through at least two decoded wraps
 [The engine](../scripts/runtime/audio.js) updates listener position, forward and
 up from the camera. Moving anchors follow local group coordinates. Use an explicit
 `room` on sources outside the navigable area. A mono voice passes through HPF,
-LPF and gain into an inverse-distance HRTF panner. Split the reverb send after
-the panner so wet energy also falls with distance.
+LPF and gain into an inverse-distance HRTF panner. Tap foley after the panner for
+distance attenuation. See [music and reverb](#music-and-reverb) for media.
 
 Trace `paths` for the strongest route through loaded doors. Each door's actual
 opening drives gain and cutoff together, even during mid-swing reversal. An
@@ -75,12 +75,18 @@ requests at startup and unlock. Fetch and decode only on play, resume at the
 paused offset and advance on end. On rapid navigation cancel obsolete queued
 decodes and discard stale results so only the latest selection starts.
 
-Use a dedicated media GainNode before the dry/wet split (reference 0.8).
-Sweep it while checking ambience, footsteps and physical object levels stay
-constant. Master mute preserves the selected level (default 0.72). Keep mechanical detail
-tight (send 0.04). Feed media through 18 ms pre-delay and a warm high shelf
-into the shared stereo convolver. Expect about 0.34–0.36 send close up,
-rising toward 0.50–0.56 with distance and door occlusion.
+Use separate stereo convolvers with local WAVs in the manifest:
+
+- `audio.ir` supplies a short domestic room (~0.3 s) for footsteps and foley.
+  Keep mechanical detail tight (send 0.04).
+- `audio.musicIr` supplies a spacious room or salon (RT60 ≈ 0.85–1.25 s).
+  Split media after its volume trim (reference 0.8), cross-room filters and
+  transmission gain, **before** the HRTF panner. Pan the direct signal at the
+  player. Feed the other branch through 24 ms pre-delay and a warm high shelf
+  into the dedicated stereo convolver so diffuse sound fills the room.
+
+Keep media trim independent of ambience and contacts. Master mute preserves
+the selected level (default 0.72).
 
 ## Window perspective
 
@@ -113,23 +119,7 @@ interruption. Confirm the context runs and audible playback resumes.
 
 ## Lightweight audio check
 
-For mix or asset changes, run on each changed recording from the run directory.
-
-```sh
-ffmpeg -hide_banner -i "$file" -af ebur128=peak=true -f null -
-ffmpeg -hide_banner -i "$file" -af aspectralstats,ametadata=print:key=lavfi.aspectralstats.1.centroid -f null -
-```
-
-Compare family loudness, peaks and contact spectra with the previous pass.
-For the graph, bundle a temporary browser entry with the run's esbuild
-(`--bundle --format=esm`). Import `audio` from the staged
-[module](../scripts/runtime/audio.js) and `PerspectiveCamera` from Three.js.
-Serve a blank page with run-relative media URLs. Instantiate the engine using
-the measured configuration and a Map of door IDs to `{p, open}` records.
-Click the page through Playwright, move the camera and call `update(camera)`.
-Exercise changed [callbacks](../../aha3d-realtime-showcase/SKILL.md#parallel-contract)
-with the same records updated before each door event. Inspect `state()` after
-ramps settle. Check zero decode errors, loaded IR, nonzero unmuted RMS, expected
-voice positions, sends, cutoffs and independent gains. Count track requests
-before and after play. Listen to the changed path. This check needs neither a
-WebGL renderer nor a multi-viewport capture.
+Listen to the changed cue in the live viewer. For music, turn away from the
+player and listen for a localized direct signal and a diffuse stereo tail.
+Follow the [routine checks](../../aha3d-realtime-showcase/references/integration_and_qa.md#verification).
+Use Playwright only for explicitly requested automated regression testing.

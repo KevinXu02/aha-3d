@@ -190,7 +190,8 @@ def adopt(config,data,request,out,root):
     declared = {r['id'] for r in objects}
     if declared != expected:
         raise ValueError(f'Adopt declarations differ from edit scope: missing={sorted(expected-declared)}, extra={sorted(declared-expected)}')
-    spec=dict(scene=str(source),camera=previous['camera'],size=list(data.size),root_ids=[r['id'] for r in objects])
+    spec=dict(scene=str(source),camera=previous['camera'],size=list(data.size),
+              root_classes={r['id']: r['semantic_class'] for r in objects})
     if config.get('_coverage_replacements'):
         spec['replacements'] = config['_coverage_replacements']
     write(out/'adopt.json',spec)

@@ -14,6 +14,30 @@ axial depth and four radial enclosure rays in `bulb_audit.json`. Keep all three
 distances positive with room for export quantization and all four rays enclosed.
 Inspect irregular shades directly. Place the specular fill near the opening.
 
+## Props in baked rooms
+
+When adding or upgrading desk hardware, cabinet contents or wardrobe items:
+
+1. In the working room `.blend`, delete every replaced object, instance and
+   joined mesh fragment before export. Remove obsolete shadow casters too.
+2. Batch and optimize prop GLBs **before** baking: decimate over-subdivided
+   cloth or foliage sensibly and merge static sub-meshes by material or vertex
+   color (aim for ≤15 draw calls per prop pack, keeping interactive pivots and
+   per-container culling groups separate).
+3. Pack non-overlapping UV2 (`TEXCOORD_1`) for the new props with the room.
+   Discard stale passes on affected atlases, including former shadow receivers.
+4. **Open enclosures before baking interior props**: for items inside cabinets,
+   drawers or wardrobes, open hinged doors ~90° and pull drawers out ~80%
+   (moving drawer props with the drawer) in the bake copy before running Cycles
+   GPU + OIDN. Baking behind closed doors blocks room light and turns interior
+   props pitch black. Check UV-island mean luminance in Python right after baking.
+5. Re-bake irradiance for **both** the props and supporting surfaces (tabletop,
+   shelves, cabinet interior) under the room's actual daylight and fixture passes.
+6. Bind both sets of fresh maps to the same [linear lightmap shader](#linear-composition)
+   with a shared `customProgramCacheKey()`, cull enclosed prop groups whenever
+   their door/drawer `value <= 0.005`, and exclude interior props from planar
+   reflections. Export only the updated geometry with its matching maps.
+
 ## Bake stages
 
 Use the [visual build command](../../aha3d-realtime-showcase/scripts/README.md#visual-build)
@@ -122,7 +146,19 @@ at contacts. Tune the short world radius and Poisson denoiser together.
 
 Detect iPadOS via `MacIntel` with `maxTouchPoints > 1` as well as mobile
 user agents and coarse pointers. Debounce touch resize by 160 ms and let
-animation frames pace rendering without synchronous GPU waits.
+animation frames pace rendering without per-frame `gl.flush()` or manual GPU
+fence frame-skipping. Stagger `initTexture()` uploads across frames for streamed
+lightmaps and embedded PBR textures, and warm up newly loaded rooms with
+`compileAsync` before revealing them to prevent 1% low shader-compile spikes.
+
+Default the Quality selector to **`Auto`**: classify hardware on startup (GPU
+renderer, DPR, viewport pixels, cores, memory, touch) into pixel-budget-capped
+tiers (`Low` ~0.85M px, `Medium` ~1.45M px, `High` ~2.2M px, `Ultra` ~3.3M px)
+so 4K/Retina displays never overload MSAA/GTAO. Run a rolling 2 s EMA + P95
+hysteresis guard (≥2.5 s downgrade cooldown, ≥6 s upgrade cooldown) that steps
+render resolution scale down first (`100% → 85% → 72% → 62%`) before dropping
+heavy passes (planar reflection, GTAO, MSAA/bloom), while displaying active
+tier/resolution in Settings and letting users lock any manual tier.
 
 For touch, reserve resident half-float PMREMs first, then distribute the
 remaining 136 MB texture budget across rooms. The fitter caps base, daylight

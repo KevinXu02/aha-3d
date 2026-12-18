@@ -101,26 +101,39 @@ def persist(state, out):
 
 
 def reconcile_aliases(state, record):
-    """Bind only unique token permutations of unnumbered default IDs and unused roots."""
-    def tokens(identity):
+    """Match unused roots to default IDs, preferring specific aliases over shell kind."""
+    from .shell_fit import kind
+
+    def tokens(identity, row):
         if any(c.isdigit() for c in identity):
             return ()
         return tuple(sorted(re.findall(r'[a-z0-9]+', identity.lower())))
 
-    roots = {r['id'] for r in record['objects']}
+    def structural(identity, row):
+        return kind(row.get('semantic_class', ''))
+
+    def shell_tokens(identity, row):
+        surface = structural(identity, row)
+        if surface:
+            parts = re.findall(r'[a-z0-9]+', identity.lower())
+            return surface, frozenset(p for p in parts if kind(p) != surface)
+
+    roots = {r['id']: r for r in record['objects']}
     entries = state.get('source_inventory', {}).get('objects', {})
     used = {root for key, row in entries.items() for root in row.get('model_root_ids', [key])}
-    available, pending = defaultdict(list), defaultdict(list)
-    for root in roots - used:
-        available[tokens(root)].append(root)
-    for key, row in entries.items():
-        if row.get('status') != 'excluded' and row.get('model_root_ids') == [key] and key not in roots:
-            pending[tokens(key)].append(row)
     changed = False
-    for key, rows in pending.items():
-        if key and len(rows) == len(available[key]) == 1:
-            rows[0]['model_root_ids'] = available[key]
-            changed = True
+    for match in (tokens, shell_tokens, structural):
+        available, pending = defaultdict(list), defaultdict(list)
+        for root in roots.keys() - used:
+            available[match(root, roots[root])].append(root)
+        for key, row in entries.items():
+            if row.get('status') != 'excluded' and row.get('model_root_ids', [key]) == [key] and key not in roots:
+                pending[match(key, row)].append(row)
+        for key, rows in pending.items():
+            if key and len(rows) == len(available[key]) == 1:
+                rows[0]['model_root_ids'] = available[key]
+                used.update(available[key])
+                changed = True
     return changed
 
 

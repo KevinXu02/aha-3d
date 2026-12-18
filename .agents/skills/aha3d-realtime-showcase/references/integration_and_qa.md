@@ -22,40 +22,24 @@ Measure transferred bytes before and after the last room registers.
 
 Interaction keeps the leaf closed and limits movement to resident areas.
 For glazed or open passages add temporary opaque panels at the far reveals
-until both sides are registered. Delay a neighbor response in Playwright and
-inspect the approach and retreat. Keep already loaded rooms resident to retain
+until both sides are registered. Keep loaded rooms resident to retain
 hinge, fixture and seat state. Budget for the entire connected set.
 
 ## Verification
 
-| Delivery | Evidence |
-| --- | --- |
-| Mix or recording change | Run the [sound checks](../../aha3d-showcase-sound/SKILL.md) against the audio graph and mastered files. Skip scene rendering. |
-| Navigation or HUD iteration | Replay the changed gesture or route on the affected input class using the existing site assets. |
-| Lighting iteration | Compare matched poses at the affected times, toggles and device tier. Reuse unaffected passes. |
-| Release or cross-module change | Assemble and run the [Playwright harness](../scripts/runtime/qa_template.mjs) from the [build guide](../scripts/README.md#assembly), then inspect the cases below. |
+For routine builds, iterations and releases:
 
-The harness serves only a nested local prefix. Require zero console or page
-errors, failed requests, HTTP errors and off-prefix dependencies through
-streaming, playback and capture on desktop and emulated touch. Bundle all
-libraries, fonts, shaders, decoders and media locally using relative URLs.
-A CDN request is a release failure.
+1. Check edited scripts with `node --check` or `python3 -m py_compile`.
+2. Build a clean bundle and ZIP with local relative URLs and each file under
+   45 MB. Include libraries, fonts, shaders, decoders and media locally.
+3. Inspect the change directly in the live viewer. If visual confirmation
+   genuinely requires renders, limit them to one or two quick views of the
+   changed area. Listen to audio changes in place.
 
-### Review beyond the automated assertions
-
-- Inspect loader, entry and every room at Day, Sunset and Night. Compare
-  switch pairs on receiving walls, inspect bulbs close up and check spill,
-  shadows and reflections from both sides of each threshold.
-- Walk each route continuously in both directions, including oblique approaches,
-  a closing leaf and sliding past furniture. Exercise actual picks, seated
-  exits, open storage, motor stops and exterior sight lines.
-- Inspect HUD safe areas in both orientations. Check idle look after lock and
-  Escape, simultaneous thumb controls and slider isolation. Test an actual
-  touch device for thermal behavior, interruptions and graphics recovery.
-- Listen to the whole playlist, room tone and each action. Compare surface
-  changes, near and distant playback, shut and open doors, quiet windows
-  and mute recovery. Test first gesture and foreground resume on Safari.
-  Record unavailable device coverage explicitly.
+Never run heavyweight multi-viewport Playwright suites unless the user
+explicitly requests automated regression testing. Even then,
+[`qa_template.mjs`](../scripts/runtime/qa_template.mjs) is optional and never
+a release gate.
 
 ## Delivery
 
@@ -63,6 +47,6 @@ Inspect the staged credits, remove unused assets and run the archive command
 in the [build guide](../scripts/README.md#assembly). The packager checks a
 root-level index.html, .nojekyll, assets/ and licenses.txt, strictly less than
 45,000,000 bytes per file and exact member names and bytes against the site.
-Report site and ZIP paths, initial transfer, total and largest file sizes,
-captures, QA results and device limitations. For a requested video verify
+Report site and ZIP paths, sizes and what you inspected.
+For a requested video verify
 full decode, duration, frame cadence and audio synchronization separately.

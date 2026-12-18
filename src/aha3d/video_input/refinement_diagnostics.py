@@ -42,7 +42,7 @@ def _static(review, config, data, candidate, before, units, out, root, *, slots,
     from . import diagnostic_batch
     from .adaptive_tools import selected_slots
     from .quick_review import SIGN
-    count = geometry_feedback(config)['diagnostic_views_per_object']
+    view_count = geometry_feedback(config)['diagnostic_views_per_object']
     source_slots = {}
     for key, entry in inventory.items():
         if entry.get('status') != 'excluded':
@@ -59,6 +59,9 @@ def _static(review, config, data, candidate, before, units, out, root, *, slots,
         frozen = {v['slot']: v['bbox_xyxy'] for v in cohort or []}
         zone = np.array(unit['bbox'], float) if 'bbox' in unit else None
         bounds = zone if zone is not None else review._bounds(members)
+        automatic = not explicit and cohort is None
+        tiny = automatic and bounds is not None and np.linalg.norm(np.subtract(bounds[1], bounds[0])) < .25
+        count = min(view_count, 2) if tiny else view_count
         if explicit:
             selected_slots(data, chosen)
         elif cohort is not None:
@@ -72,7 +75,8 @@ def _static(review, config, data, candidate, before, units, out, root, *, slots,
             chosen = list(dict.fromkeys(visible + ranked))
         else:
             chosen = []
-        automatic = not explicit and cohort is None
+        if tiny:
+            chosen = chosen[:count]
         boxes, proposals = {}, []
         for i in chosen:
             box = review._box(i, bounds)
@@ -93,8 +97,8 @@ def _static(review, config, data, candidate, before, units, out, root, *, slots,
         visual = 'xray' in requested
         if automatic and not visual:
             boxes = dict(list(boxes.items())[:count])
-        plans.append((row, boxes, zone, automatic, chosen, explicit, cohort))
-    for row, boxes, zone, automatic, chosen, explicit, cohort in plans:
+        plans.append((row, boxes, zone, automatic, chosen, explicit, cohort, count))
+    for row, boxes, zone, automatic, chosen, explicit, cohort, count in plans:
         requested, members = row['requested_modalities'], row['object_ids']
         visual = 'xray' in requested
         if visual or 'signed_depth' in requested:
@@ -115,6 +119,9 @@ def _static(review, config, data, candidate, before, units, out, root, *, slots,
                     row['images'].extend(im['path'] for im in result['images'])
                 if 'signed_depth' in requested:
                     measurements = [r for r in info['rows'] if r['rays'] and (not members or r['root'] in members)]
+                    for measurement in measurements:
+                        if measurement['rays'] < 25:
+                            measurement['low_ray_support'] = True
                     row['rows'] = measurements
                     signed.extend(measurements)
                     row['producers']['signed_depth'] = [dict(status='available' if measurements else 'unavailable',

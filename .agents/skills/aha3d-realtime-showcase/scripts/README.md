@@ -14,8 +14,8 @@ bake=skills/aha3d-showcase-visual/scripts/bake
 cp "$runtime/../manifest.example.json" showcase_manifest.json
 ```
 
-Use Blender 5.2 with Cycles and the glTF exporter, Python 3.10+, Node 24 and
-Chromium. Set `BLENDER` and `CHROME` to the executables, and `OIDN_LIB` to the
+Use Blender 5.2 with Cycles and the glTF exporter, Python 3.10+, Node 24.
+Set `BLENDER` to the executable and `OIDN_LIB` to the
 full path of the OIDN 2 shared library (on Linux, usually
 `lib/libOpenImageDenoise.so` beside Blender). Use a virtual environment.
 `PYTHON` can override the builder's default `python3`.
@@ -27,7 +27,7 @@ values, local geometry and recordings according to the [contract](../SKILL.md#pa
 
 ```sh
 python3 -m pip install numpy scipy opencv-python-headless Pillow
-npm install --no-save three@0.180.0 esbuild@0.28.2 playwright-core@1.66.0
+npm install --no-save three@0.180.0 esbuild@0.28.2
 ```
 
 ## Visual build
@@ -70,14 +70,16 @@ staging site before release.
 node "$runtime/build.mjs" assemble run
 ```
 
-For release run the [harness](runtime/qa_template.mjs) with a capture directory,
-complete [review](../references/integration_and_qa.md#verification), then invoke
-the [packager](../../aha3d-showcase-visual/scripts/bake/package_zip.py).
+Follow the [routine checks](../references/integration_and_qa.md#verification)
+and package the site with the [packager](../../aha3d-showcase-visual/scripts/bake/package_zip.py).
 
 ```sh
-node "$runtime/qa_template.mjs" run/site run
 python3 "$bake/package_zip.py" run/site run/showcase.zip
 ```
+
+Only for explicitly requested automated regression testing, optionally install
+`playwright-core@1.66.0` alongside the pinned dependencies, set `CHROME` to
+Chromium and run `node "$runtime/qa_template.mjs" run/site run`.
 
 ## Manifest field guide
 
@@ -101,7 +103,7 @@ Keep private paths and credentials out of it. Underscore notes are ignored.
 | `props[]` | Supply owner `room`, `id`, `kind`, source mesh `objects`, world `pivot`, optional `label`, and either `angle` about a unit `axis` (default +Y) or world vector `displacement`. Optional spring `frequency` defaults to 9. Use these fields for cabinets, drawers and chairs. Switches reference a `fixture`. Motors use `kind: motor`, angular `speed` and a `loop` clip. |
 | Door connections | Start closed. Give the door two `rooms`, signed `angle`, closed hinge-to-tip XZ vector `leaf` and a player-center `corridor` overlapping both walk polygons. In the receiving room, `spill` maps each incoming fixture ID to its door ID. The spill pass hides that leaf. |
 | `seats[]` | Supply owner `room`, mesh `objects`, seated `eye`, `yaw` and standing eye `exitPos`. Choose an exit inside the walk union beyond every door sweep disk plus player radius, with a clear transfer path. |
-| `audio` | Set `playlist` entries with title and local URL (`url`), `musicVolume` in [0,1], `player` with room, world position and motor clip, relative `ir`, stride length and `clips` mapping keys to arrays of local URLs. Include room_tone, exterior_day and exterior_night. Bind a clickable deck with prop kind `player`. Provide multiple takes for each surface. Props can use `clip`, `closeClip`, `stopClip`, `loop` and a local `anchor` offset from the pivot. Seats accept `clip`, `standClip` and an offset from their eye. |
+| `audio` | Set `playlist` entries with title and local URL (`url`), `musicVolume` in [0,1], `player` with room, world position and motor clip, relative [IR URLs](../../aha3d-showcase-sound/references/sound_and_acoustics.md#music-and-reverb) (`ir`, `musicIr`), stride length and `clips` mapping keys to arrays of local URLs. Include room_tone, exterior_day and exterior_night. Bind a clickable deck with prop kind `player`. Provide multiple takes for each surface. Props can use `clip`, `closeClip`, `stopClip`, `loop` and a local `anchor` offset from the pivot. Seats accept `clip`, `standClip` and an offset from their eye. |
 | `qa` | Provide a straight route across each closed leaf, an illuminated view per fixture with optional minimum mean 8-bit luminance delta, and a test clip, source position and listener across a door. Omit the audio door for a single room. |
 
 Use empty arrays for absent fixtures, props, seats, routes and windows. Assign

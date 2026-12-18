@@ -49,19 +49,9 @@ bus stays at its baseline. Check both endpoints and a moving transition.
 
 For unlock, recovery or decode changes, follow
 [Safari playback](references/sound_and_acoustics.md#safari-playback).
-For mix and media iterations use the
-[lightweight audio check](references/sound_and_acoustics.md#lightweight-audio-check).
-Compare the same listener pose and time before and after a change.
+Follow the [routine checks](../aha3d-realtime-showcase/references/integration_and_qa.md#verification)
+and [listen in place](references/sound_and_acoustics.md#lightweight-audio-check).
+Reserve Playwright for explicitly requested automated regression testing.
 
-**Done when:** every affected source produces measurable output and passes
-its applicable listening and graph checks. Identify physical devices tested
-separately from emulated touch input.
-
-## 5. Return the sound pass
-
-Report changed recording paths, listening positions, controls exercised,
-measured deltas and remaining device limitations. Hand integration evidence to
-the [coordinator](../aha3d-realtime-showcase/SKILL.md) for release QA.
-
-**Done when:** the caller can reproduce the comparison using the staged media,
-source module and the unchanged shared measurements.
+**Done when:** the changed cue sounds as intended in the live viewer.
+Report changed paths, listener position and any untested device behavior.

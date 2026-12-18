@@ -18,6 +18,8 @@ existing UV layouts, light passes and probes remain valid.
 ## 2. Prepare the working geometry
 
 Preserve source materials and UVs. Re-author finishes only on explicit request.
+For additions or upgrades in baked rooms, [remove replaced geometry](references/lighting_and_baking.md#props-in-baked-rooms)
+and Cycles-bake UV2 lightmaps for both props and supporting surfaces.
 For storage, moving props and fixtures use the
 [geometry and bulb tests](references/lighting_and_baking.md#geometry-and-bulbs).
 Return measurement changes to the coordinator before baking.
@@ -50,12 +52,9 @@ requested desktop and touch settings to the HUD.
 
 ## 5. Inspect changed views
 
-Use a private preview or return the changed files for coordinator assembly.
-Compare equivalent camera poses before and after the change. For lamp edits
-inspect each emitter and receiving wall in both switch states. For motion
-inspect the open and closed poses. For time edits scrub through dusk.
+Follow the [routine checks](../aha3d-realtime-showcase/references/integration_and_qa.md#verification).
+Inspect the changed area in the live viewer or use at most two quick renders
+when needed. Reserve Playwright for explicitly requested automated regression testing.
 
-**Done when:** changed views show intact source detail, attached contact shadows
-and continuous light response. Return the paths, affected device measurements
-and any outstanding checks to the coordinator for
-[release QA](../aha3d-realtime-showcase/references/integration_and_qa.md#verification).
+**Done when:** the changed area retains source detail, contact shadows align
+with current geometry and lighting responds continuously. Return changed paths.

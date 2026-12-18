@@ -25,7 +25,7 @@ function paths(parts, room) {
 }
 
 export function audio(cfg, parts, isTouchDevice) {
-  const { clips, ir, stride, player, playlist } = cfg.audio
+  const { clips, ir, musicIr, stride, player, playlist } = cfg.audio
   const musicReference = 0.8
   let masterLevel = 0.72, ambienceVolume = 1
   const accents = cfg.audio.ambience?.accents
@@ -33,7 +33,7 @@ export function audio(cfg, parts, isTouchDevice) {
   let ambienceGain, accentGain, nextAccent, callIndex = 0
   const buffers = new Map(), last = new Map(), voices = new Set(), motors = new Map()
   const queue = [], errors = [], listener = new Vector3(...cfg.start)
-  let ctx, master, meter, reverb, contactFilter, delay, inline, routes, room, partCount
+  let ctx, master, meter, reverb, musicReverb, contactFilter, delay, inline, routes, room, partCount
   let irSends = roomAt(cfg, listener).irSends
   let decoding = 0, muted = false, groundDistance = 0, night = cfg.time
   let musicVolume = cfg.audio.musicVolume, track = 0, playing = false
@@ -115,13 +115,16 @@ export function audio(cfg, parts, isTouchDevice) {
       contactFilter.type = 'lowpass'
       contactFilter.frequency.value = 4500
       contactFilter.connect(reverb)
+      musicReverb = ctx.createConvolver()
+      musicReverb.connect(master)
       delay = ctx.createDelay(0.1)
-      delay.delayTime.value = 0.018
+      delay.delayTime.value = 0.024
       const warmth = ctx.createBiquadFilter()
       warmth.type = 'highshelf'
       warmth.frequency.value = 3800
       warmth.gain.value = -3
-      delay.connect(warmth).connect(reverb)
+      delay.connect(warmth).connect(musicReverb)
+      load(musicIr).then((b) => { if (b) musicReverb.buffer = b })
       load(ir).then((b) => { if (b) reverb.buffer = b })
       for (const [key, urls] of Object.entries(clips))
         urls.forEach((url, i) => load(url, i < 2 && ['hard', 'soft'].includes(key)))
@@ -195,7 +198,8 @@ export function audio(cfg, parts, isTouchDevice) {
     trim.gain.value = options.window ? 0 : options.music ? musicVolume / musicReference : 1
     source.connect(trim).connect(hp).connect(lp).connect(level).connect(pan)
     pan.connect(options.window ? ambienceGain : master)
-    if (!options.window) pan.connect(send).connect(contact ? contactFilter : options.music ? delay : reverb)
+    if (options.music) level.connect(send).connect(delay)
+    else if (!options.window) pan.connect(send).connect(contact ? contactFilter : reverb)
     const v = { ...options, contact, trim, source, pan, lp, hp, level, group, anchor, foot, volume, key, send, started: ctx.currentTime }
     spatial(v)
     voices.add(v)
@@ -383,7 +387,7 @@ export function audio(cfg, parts, isTouchDevice) {
     meter?.getFloatTimeDomainData(data)
     return {
       ...musicState(), musicGain: music?.trim.gain.value ?? 0,
-      irLoaded: !!reverb?.buffer, errors, context: ctx?.state ?? 'inactive',
+      irLoaded: !!reverb?.buffer && !!musicReverb?.buffer, errors, context: ctx?.state ?? 'inactive',
       masterGain: master?.gain.value ?? (muted ? 0 : masterLevel),
       rms: Math.sqrt(data.reduce((s, x) => s + x * x, 0) / data.length),
       voices: [...voices].map((v) => ({

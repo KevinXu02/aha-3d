@@ -328,11 +328,20 @@ def collision_checks(objects, config, issues, strict=False):
                 max_samples_per_component=config['max_samples'],penetration_tolerance_m=tol)
 
 
-def _mount_contact(o, objects, config, strict):
+def _mount_contact(o, objects, config, strict, *, wall_or_ceiling=True):
     tolerance = config['hard_contact_m'] if strict else max(config['hard_contact_m'], .005)
     nearest = points = None
     for mount in objects:
-        if mount['role'] not in ('wall', 'ceiling'):
+        if mount is o or mount['role'] == 'person':
+            continue
+        if (mount['role'] in ('wall', 'ceiling')) != wall_or_ceiling:
+            continue
+        if not wall_or_ceiling and not mount['fixed'] and mount['role'] not in STRUCTURE | {'fixture'}:
+            support = mount.get('support', {})
+            if (support.get('status') != 'contact_observed' or support.get('mount') == 'attached'
+                    or support.get('target') == o['id']):
+                continue
+        if np.any(o['hi'] < mount['lo'] - tolerance) or np.any(o['lo'] > mount['hi'] + tolerance):
             continue
         for part in mount['parts']:
             lo, hi = part['lo'] - tolerance, part['hi'] + tolerance
@@ -341,10 +350,12 @@ def _mount_contact(o, objects, config, strict):
             if points is None:
                 points = np.concatenate([samples(p, config['max_samples']) for p in o['parts']])
             for point in points[((points >= lo) & (points <= hi)).all(1)]:
-                dist = tree(part).find_nearest(Vector(point))[3]
+                _, normal, _, dist = tree(part).find_nearest(Vector(point))
+                if not wall_or_ceiling and (normal is None or abs(normal.z) >= .5):
+                    continue
                 if dist is not None and dist <= tolerance and (nearest is None or dist < nearest['gap_m']):
                     nearest = dict(status='contact_observed', target=mount['id'], declared=False,
-                                   gap_m=dist, mount=mount['role'])
+                                   gap_m=dist, mount=mount['role'] if wall_or_ceiling else 'attached')
     if nearest:
         nearest['gap_m'] = round(nearest['gap_m'], 5)
     return nearest
@@ -352,8 +363,10 @@ def _mount_contact(o, objects, config, strict):
 
 def support_checks(objects, config, issues, subjects=None, *, strict=False):
     lookup={o['id']:o for o in objects}; names={o['name']:o for o in objects}
+    penetrating = {i for row in issues if row['code'] == 'penetration' for i in row['objects']}
     down = Vector((0, 0, -1))
     band = config['support_sample_band_m']
+    pending = []
     for o in objects:
         if subjects is not None and o['id'] not in subjects:
             continue
@@ -430,25 +443,35 @@ def support_checks(objects, config, issues, subjects=None, *, strict=False):
             if additional:
                 o['support']['other_contacts'] = additional
             continue
-        if hits:
-            gap,support=min(hits)
+        hit = min(hits) if hits else None
+        if hit:
+            gap,support=hit
             if gap < 0:
                 o['support']=dict(status='overlap',target=support,declared=declared,gap_m=gap)
                 continue
         if not declared and (mount := _mount_contact(o, objects, config, strict)):
             o['support'] = mount
             continue
-        if hits:
-            o['support']=dict(status='gap',target=support,declared=declared,gap_m=gap,
-                              suggested_delta_z_m=round(-float(gap), 4))
+        pending.append((o, declared, hit))
+
+    # Resolve gravity and wall/ceiling contacts before using them as attachment targets.
+    for o, declared, hit in pending:
+        if not declared and (not hit or hit[0] > .10):
+            mount = _mount_contact(o, objects, config, strict, wall_or_ceiling=False)
+            if mount:
+                o['support'] = mount
+                continue
+        if hit:
+            gap,support=hit
+            hint = {} if o['id'] in penetrating else dict(suggested_delta_z_m=round(-float(gap), 4))
+            o['support']=dict(status='gap',target=support,declared=declared,gap_m=gap, **hint)
             issue(issues,'error' if declared else 'warning','support_gap',[o['id'],support],f'Nearest sampled support is {gap:.4f} m below the object.',
-                  'Check the intended support in source views; adjust the complete root or declare its actual mounting relationship.',
-                  suggested_delta_z_m=round(-float(gap), 4))
+                  'Check the intended support in source views; adjust the complete root or declare its actual mounting relationship.', **hint)
         else:
             o['support']=dict(status='unknown',declared=declared)
             issue(issues,'unverified','support_unknown',[o['id']], 'No support surface was found below sampled bottom geometry.',
                   'Check missing room geometry, shelf containment or wall mounting; supply support_id when known.')
-    return dict(method='downward rays and sampled wall/ceiling proximity',sample_band_m=config['support_sample_band_m'],
+    return dict(method='downward rays and sampled surface proximity',sample_band_m=config['support_sample_band_m'],
                 hard_contact_m=config['hard_contact_m'], soft_contact_m=config['soft_contact_m'])
 
 
@@ -457,8 +480,8 @@ def inventory_support(scene, previous, changed, placement=None):
     config = normalize({'physics': 'off'})
     discovery_issues = []
     objects, coverage = discover(scene, config, discovery_issues)
+    issues = []
     if placement is not None:
-        issues = []
         started = time.monotonic()
         collisions = collision_checks(objects, config, issues)
         placement.update(collisions=collisions, issues=issues, discovery=coverage,
@@ -471,7 +494,7 @@ def inventory_support(scene, previous, changed, placement=None):
         changed.update(previous.keys() ^ {o['id'] for o in objects})
         moved = [o for o in objects if o['id'] in changed]
         tol = max(config['hard_contact_m'], .005)
-        mounts = [(v['lo'] - tol, v['hi'] + tol) for v in moved if v['role'] in ('wall', 'ceiling')]
+        mounts = [(v['lo'] - tol, v['hi'] + tol) for v in moved if v['role'] != 'person']
         subjects = set(changed)
         for o in objects:
             prior = previous.get(o['id'], {})
@@ -482,10 +505,16 @@ def inventory_support(scene, previous, changed, placement=None):
                            and np.all(v['lo'][:2] <= o['hi'][:2] + 1e-5)
                            and np.all(v['hi'][:2] >= o['lo'][:2] - 1e-5) for v in moved)):
                 subjects.add(o['id'])
+        # A stationary attachment can lose its support when its target loses contact.
+        subjects.update(i for i, prior in previous.items()
+                        if prior.get('mount') == 'attached' and prior['target'] in subjects)
+        for o in objects:
+            if o['id'] not in subjects:
+                o['support'] = previous[o['id']]
     if placement is not None:
         placement['refreshed_support'] = sorted(subjects) if subjects is not None else [o['id'] for o in objects]
-    support_checks(objects, config, [], subjects)
-    return {o['id']: o['support'] if 'support' in o else previous[o['id']] for o in objects}
+    support_checks(objects, config, issues.copy(), subjects)
+    return {o['id']: o['support'] for o in objects}
 
 
 def public_object(o):

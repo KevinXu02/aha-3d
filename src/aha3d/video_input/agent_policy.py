@@ -128,7 +128,7 @@ def at_cap(config,state):
 
 def prompt(config,state, *, material_return=False):
     if state.get('coverage_assignment'):
-        return '\nEdit only assigned nonstructural roots. Record inventory corrections in disposition reasons.'
+        return '\nFor existing objects, edit only assigned nonstructural roots. Record inventory corrections in disposition reasons.'
     scope = ('Model every visible object. Before closing, scan matched RGB by region for omissions under furniture, '
              'on tops, shelves, walls and floors. Register and repair missed items.' if object_coverage(config)=='all'
              else 'Focus on structure, major furniture, appliances and fixtures.')

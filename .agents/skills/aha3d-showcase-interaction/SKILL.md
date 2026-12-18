@@ -54,11 +54,9 @@ camera yaw and joystick input unchanged.
 
 ## 5. Hand off interaction evidence
 
-Run only the affected traces for a targeted iteration. For parallel work,
-send the coordinator the remaining integrated checks for the
-[release run](../aha3d-realtime-showcase/references/integration_and_qa.md).
-Include observed route endpoints, part IDs, device dimensions and any
-checks that require pending exports.
+Follow the [routine checks](../aha3d-realtime-showcase/references/integration_and_qa.md#verification).
+Replay only the changed control or route in the live viewer. Reserve Playwright
+for explicitly requested automated regression testing.
 
-**Done when:** the handoff distinguishes observed results from outstanding
-checks for each requested behavior.
+**Done when:** the coordinator knows which gestures or routes you observed
+and which depend on pending exports.

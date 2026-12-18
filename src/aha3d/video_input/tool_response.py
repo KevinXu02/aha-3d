@@ -65,7 +65,7 @@ def brief(result, *, limit=12):
             out.pop('changes', None)
         if rows and 'rows' not in out:
             out['rows'] = [{k:r[k] for k in ('root','slot','p50_signed_mm','mae_mm','p90_mm','rays',
-                'best_slots','low_support','projected_only','change','delta_mae_mm','lost','gained','worst_regressed_slot',
+                'best_slots','low_support','low_ray_support','projected_only','change','delta_mae_mm','lost','gained','worst_regressed_slot',
                 'dx_mm','dy_mm','dyaw_deg','scale_pct','pivot_world_m','improvement','note') if k in r}
                 for r in rows[:limit]]
             out['omitted'] = data.get('omitted', 0)+len(rows)-len(out['rows'])
