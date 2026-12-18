@@ -371,12 +371,21 @@ def refresh_with_owners(state, candidate, record, *, dispatch_basis=None, owner_
             elif owners and (retained := owners & endpoints):
                 fresh.update(retained)
                 events.add(key)
-    fresh.intersection_update(assignment or ids)
     cursor = previous.get('cursor', 0)
     prior_groups = previous.get('groups', [])
+    if parallel and cursor:
+        if not existing and dispatch_basis is None:
+            fresh.update(changed)
+        # A new support link affects its endpoints, not the other objects on that support.
+        for unit in clusters:
+            for i in unit:
+                status, target = support[i][1:3]
+                if status == 'contact_observed' and prior_support.get(i, [])[1:3] != [status, target] and target in unit:
+                    fresh.update((i, target))
+    fresh.intersection_update(assignment or ids)
     splits = []
     # After a merge, already reviewed siblings can stay closed as context.
-    whole_units = parallel and len(session.initialize(state)['episodes']) <= 1
+    whole_units = parallel and cursor == 0 and len(session.initialize(state)['episodes']) <= 1
     if previous.get('clusters') != clusters:
         splits = _split_clusters(prior_groups if whole_units else prior_groups[cursor:], clusters, include_new=whole_units)
     if whole_units:

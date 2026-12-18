@@ -15,7 +15,7 @@ from aha3d.video_input import agent_policy, shell_review_context, wall_geometry
 from aha3d.engine.decision import DecisionError, STRING, INTEGER, array, ask_payload, strict_object
 from aha3d.engine.geometry import compile_script
 from aha3d.engine.improved import CheckedThread
-from aha3d.io import file_record, lock, read, write, write_frozen
+from aha3d.io import file_matches, file_record, lock, read, write, write_frozen
 from aha3d.video_input import agent_tools, geometry_review, geometry_review_pages, object_context, shell_fit
 from aha3d.video_input import adaptive_tools as atomic
 from aha3d.engine.decision import BOOLEAN
@@ -125,9 +125,9 @@ def accepted_layout(record):
     allowed = ('accepted', 'partial') if advisory else ('accepted',)
     if status not in allowed:
         raise ValueError(f'Shell validation status {status!r} must be one of {allowed} under the current quality policy')
-    support = layout.get('numeric_support')
-    if not support or file_record(support['path']) != support['file']:
-        raise ValueError('Accepted shell numerical evidence binding is missing or changed')
+    support = layout.get('numeric_support') or {}
+    if not support.get('path') or not file_matches(support['path'], support.get('file'), required=True):
+        raise ValueError(f"Accepted shell numerical evidence binding is missing or changed: {support.get('path')}")
     return layout
 
 

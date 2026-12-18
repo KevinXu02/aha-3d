@@ -3,10 +3,12 @@
 Coverage is an ID correspondence diagnostic, never visual acceptance or an edit gate.
 No SAM, model construction, or new model conversation is started here.
 """
+from collections import defaultdict
 import copy
 import hashlib
 import json
 from pathlib import Path
+import re
 
 from aha3d.engine.decision import DecisionError, STRING, array, ask_payload, strict_object
 from aha3d.oss_config import geometry_feedback
@@ -98,10 +100,40 @@ def persist(state, out):
     write(folder/'inventory.json', value)
 
 
+def reconcile_aliases(state, record):
+    """Bind only unique token permutations of unnumbered default IDs and unused roots."""
+    def tokens(identity):
+        if any(c.isdigit() for c in identity):
+            return ()
+        return tuple(sorted(re.findall(r'[a-z0-9]+', identity.lower())))
+
+    roots = {r['id'] for r in record['objects']}
+    entries = state.get('source_inventory', {}).get('objects', {})
+    used = {root for key, row in entries.items() for root in row.get('model_root_ids', [key])}
+    available, pending = defaultdict(list), defaultdict(list)
+    for root in roots - used:
+        available[tokens(root)].append(root)
+    for key, row in entries.items():
+        if row.get('status') != 'excluded' and row.get('model_root_ids') == [key] and key not in roots:
+            pending[tokens(key)].append(row)
+    changed = False
+    for key, rows in pending.items():
+        if key and len(rows) == len(available[key]) == 1:
+            rows[0]['model_root_ids'] = available[key]
+            changed = True
+    return changed
+
+
 def prepare(reviewer, state, out, payload, images, model, *, object_coverage=None, effort=None):
-    """One initial source-only decision on the existing author; errors are advisory."""
+    """Inventory source observations using existing authored IDs when available."""
     if 'source_inventory' in state:
         return
+    record = None
+    if state.get('candidates'):
+        record = read(state.get('active_candidate') or state['candidates'][-1])
+        roots = [{k: r[k] for k in ('id', 'semantic_class', 'name')} for r in record['objects']]
+        payload = dict(payload, authored_roots=roots,
+                       instruction='Reuse existing authored root IDs directly for already-modeled objects.')
     scope = payload.get('object_coverage', 'all') if object_coverage is None else object_coverage
     transport = getattr(reviewer, 'state', {}).get('transport')
     effective_effort = effort if effort is not None else ('medium' if transport == 'app-server' else None)
@@ -111,6 +143,8 @@ def prepare(reviewer, state, out, payload, images, model, *, object_coverage=Non
             prompt(scope)+'\nSOURCE: '+json.dumps(payload, separators=(',', ':')), SCHEMA,
             images=images, corrections=0, model=model, **extra)
         update(state, dict(upsert=answer['objects'], uncertainties=answer['uncertainties']))
+        if record is not None:
+            reconcile_aliases(state, record)
         identity = getattr(reviewer, 'state', {}).get('thread')
         state['source_inventory']['conversation_id'] = identity if isinstance(identity, str) else None
         state['source_inventory']['source_views'] = payload.get('source_views', {})
@@ -143,6 +177,11 @@ def refresh_views(config, data, state, record, out, *, retry=False):
     from tempfile import mkdtemp
 
     identity = record['candidate_id']
+    reconciled = reconcile_aliases(state, record)
+    if reconciled:
+        inventory = state['source_inventory']
+        inventory['revision'] = inventory.get('revision', 0) + 1
+        persist(state, out)
     cache = state.setdefault('inventory_views', {})
     settings = geometry_feedback(config)
     candidates = settings['view_candidates_per_object']
@@ -166,9 +205,9 @@ def refresh_views(config, data, state, record, out, *, retry=False):
     eligible = folder in saved.parents or (assignment is not None and folder.name in saved.parts)
     if not required:
         if eligible and cached.get('status') == 'available' and saved.is_file():
-            return False
+            return reconciled
         cache.pop(identity, None)
-        return bool(cached)
+        return reconciled or bool(cached)
     if assignment is not None or config.get('runtime', {}).get('blender'):
         ids = required
 
@@ -176,16 +215,16 @@ def refresh_views(config, data, state, record, out, *, retry=False):
     try:
         if eligible and needed.issubset(cached.get('covered_ids', ())):
             if cached.get('status') == 'available' and saved.is_file():
-                return False
+                return reconciled
             if cached.get('status') == 'unavailable' and not retry:
-                return False
+                return reconciled
         for selection in dict.fromkeys([saved, path] if eligible else [path]):
             if selection.is_file():
                 covered = list(read(selection)['views'])
                 if needed.issubset(covered):
                     binding = dict(status='available', path=str(selection), covered_ids=covered)
                     cache[identity] = binding
-                    return binding != cached
+                    return reconciled or binding != cached
 
         work = folder/'ranking'
         if path.exists() or work.exists() or cached.get('status') == 'unavailable':

@@ -38,11 +38,16 @@ def _frozen_rois(unit, baseline):
 
 
 def _static(review, config, data, candidate, before, units, out, root, *, slots, baseline,
-            options, modes, concern, object_boxes, view_mode):
+            options, modes, concern, object_boxes, view_mode, inventory):
     from . import diagnostic_batch
     from .adaptive_tools import selected_slots
     from .quick_review import SIGN
     count = geometry_feedback(config)['diagnostic_views_per_object']
+    source_slots = {}
+    for key, entry in inventory.items():
+        if entry.get('status') != 'excluded':
+            for member in entry.get('model_root_ids', [key]):
+                source_slots.setdefault(member, []).extend(entry.get('source_slots', []))
     rows, signed, plans = [], [], []
     for n, unit in enumerate(units):
         identity, members = unit['id'], unit['object_ids']
@@ -59,7 +64,12 @@ def _static(review, config, data, candidate, before, units, out, root, *, slots,
         elif cohort is not None:
             chosen = list(frozen)
         elif bounds is not None:
-            chosen = [r['slot'] for r in review.s.best_views(bounds, k=2*count, pad=.15)]
+            s = review.s
+            recorded = dict.fromkeys(i for member in members for i in source_slots.get(member, ())
+                                     if type(i) is int and 0 <= i < len(data.frames))
+            visible = [i for i in recorded if project_box(bounds, s.inverse[i], s.k[i], s.size)]
+            ranked = [r['slot'] for r in s.best_views(bounds, k=2*count, pad=.15)]
+            chosen = list(dict.fromkeys(visible + ranked))
         else:
             chosen = []
         automatic = not explicit and cohort is None
@@ -155,7 +165,7 @@ def _static(review, config, data, candidate, before, units, out, root, *, slots,
 
 def produce(config, data, candidate, targets, out, root, *, before=None, slots=None,
             concern='geometry', context_scale=1.5, view_mode='zoom', baseline=None, units=None, object_boxes=None,
-            modalities=None, per_object=None):
+            modalities=None, per_object=None, inventory=None):
     from .adaptive_tools import room_review
     out = Path(out)
     modes = modalities or (['rgb'] if concern in ('appearance','omission','missing') else list(diagnostic_choice.DEFAULT))
@@ -169,7 +179,7 @@ def produce(config, data, candidate, targets, out, root, *, before=None, slots=N
             units = [dict(id=i, object_ids=[i], level='object') for i in targets]
         return _static(review, config, data, candidate, before, units, out, root, slots=slots,
             baseline=baseline or {}, options=per_object or {}, modes=modes, concern=concern,
-            object_boxes=object_boxes, view_mode=view_mode)
+            object_boxes=object_boxes, view_mode=view_mode, inventory=inventory or {})
     context = nullcontext()
     if config.get('workbench_device', 'cpu') == 'gpu' and config.get('_diagnostic_worker') is None:
         from . import diagnostic_worker
@@ -639,6 +649,7 @@ def run(config,data,state,request,out,root, *, changed=None):
         delivery = state.get('coverage_source_delivery', {}).get('decisions', {})
         config = dict(config, _worker_seen_sources=delivery.get('images', []))
     result=produce(dict(config,_diagnostic_parent_batch=parent_batch),data,candidate,targets,Path(out)/'diagnostics',root,before=parent,
+        inventory=state.get('source_inventory', {}).get('objects', {}),
         slots=request.get('slots'),concern=request.get('concern','geometry'),
         context_scale=request.get('context_scale',1.5),view_mode=request.get('view_mode','zoom'),baseline=baseline,units=units,object_boxes=boxes,
         **{k:request[k] for k in ('modalities','per_object') if k in request})

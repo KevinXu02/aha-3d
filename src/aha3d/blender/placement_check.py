@@ -245,12 +245,13 @@ def samples(part, budget):
     return pts
 
 
-def _strict_samples(src, dst, pairs, side, budget):
+def _interior_samples(src, dst, pairs, side, budget, strict):
     points = src['v']
     if pairs:
         triangles = points[src['f'][np.unique([p[side] for p in pairs])]]
         edges = (triangles + np.roll(triangles, 1, axis=1)) * .5
-        points = np.vstack((points, triangles.mean(1), edges.reshape(-1, 3)))
+        centers = triangles.mean(1) if strict else points[src['f']].mean(1)
+        points = np.vstack((points, centers, edges.reshape(-1, 3)))
     points = points[np.all((points > dst['lo']) & (points < dst['hi']), axis=1)]
     if len(points) > budget:
         points = points[np.linspace(0, len(points)-1, budget, dtype=int)]
@@ -289,10 +290,10 @@ def collision_checks(objects, config, issues, strict=False):
                     crossings += bool(pairs)
                     crossing |= bool(pairs)
                     for side, (src, dst, src_id, dst_id) in enumerate(((pa, pb, a['id'], b['id']), (pb, pa, b['id'], a['id']))):
-                        if strict:
+                        if strict or pairs:
                             if not dst['closed']:
                                 continue
-                            pts = _strict_samples(src, dst, pairs, side, config['max_samples'])
+                            pts = _interior_samples(src, dst, pairs, side, config['max_samples'], strict)
                         else:
                             pts=samples(src,config['max_samples'])
                             pts=pts[np.all((pts>dst['lo'])&(pts<dst['hi']),axis=1)]
@@ -325,6 +326,28 @@ def collision_checks(objects, config, issues, strict=False):
                     penetrating_pairs=overlapping, penetration_tolerance_m=tol, broad_phase_m=broad)
     return dict(candidate_pairs=count,penetrating_pairs=overlapping,method='component BVH surface overlap plus sampled two-ray containment',
                 max_samples_per_component=config['max_samples'],penetration_tolerance_m=tol)
+
+
+def _mount_contact(o, objects, config, strict):
+    tolerance = config['hard_contact_m'] if strict else max(config['hard_contact_m'], .005)
+    nearest = points = None
+    for mount in objects:
+        if mount['role'] not in ('wall', 'ceiling'):
+            continue
+        for part in mount['parts']:
+            lo, hi = part['lo'] - tolerance, part['hi'] + tolerance
+            if np.any(o['hi'] < lo) or np.any(o['lo'] > hi):
+                continue
+            if points is None:
+                points = np.concatenate([samples(p, config['max_samples']) for p in o['parts']])
+            for point in points[((points >= lo) & (points <= hi)).all(1)]:
+                dist = tree(part).find_nearest(Vector(point))[3]
+                if dist is not None and dist <= tolerance and (nearest is None or dist < nearest['gap_m']):
+                    nearest = dict(status='contact_observed', target=mount['id'], declared=False,
+                                   gap_m=dist, mount=mount['role'])
+    if nearest:
+        nearest['gap_m'] = round(nearest['gap_m'], 5)
+    return nearest
 
 
 def support_checks(objects, config, issues, subjects=None, *, strict=False):
@@ -406,11 +429,16 @@ def support_checks(objects, config, issues, subjects=None, *, strict=False):
             additional = sorted({identity for _, identity in near} - {support})
             if additional:
                 o['support']['other_contacts'] = additional
-        elif hits:
+            continue
+        if hits:
             gap,support=min(hits)
             if gap < 0:
                 o['support']=dict(status='overlap',target=support,declared=declared,gap_m=gap)
                 continue
+        if not declared and (mount := _mount_contact(o, objects, config, strict)):
+            o['support'] = mount
+            continue
+        if hits:
             o['support']=dict(status='gap',target=support,declared=declared,gap_m=gap,
                               suggested_delta_z_m=round(-float(gap), 4))
             issue(issues,'error' if declared else 'warning','support_gap',[o['id'],support],f'Nearest sampled support is {gap:.4f} m below the object.',
@@ -420,12 +448,12 @@ def support_checks(objects, config, issues, subjects=None, *, strict=False):
             o['support']=dict(status='unknown',declared=declared)
             issue(issues,'unverified','support_unknown',[o['id']], 'No support surface was found below sampled bottom geometry.',
                   'Check missing room geometry, shelf containment or wall mounting; supply support_id when known.')
-    return dict(method='downward rays from evaluated bottom vertices',sample_band_m=config['support_sample_band_m'],
+    return dict(method='downward rays and sampled wall/ceiling proximity',sample_band_m=config['support_sample_band_m'],
                 hard_contact_m=config['hard_contact_m'], soft_contact_m=config['soft_contact_m'])
 
 
 def inventory_support(scene, previous, changed, placement=None):
-    """Refresh bottom rays for changed roots and objects whose possible support changed."""
+    """Refresh support for changed roots and objects whose possible support changed."""
     config = normalize({'physics': 'off'})
     discovery_issues = []
     objects, coverage = discover(scene, config, discovery_issues)
@@ -442,11 +470,14 @@ def inventory_support(scene, previous, changed, placement=None):
     if previous is not None:
         changed.update(previous.keys() ^ {o['id'] for o in objects})
         moved = [o for o in objects if o['id'] in changed]
+        tol = max(config['hard_contact_m'], .005)
+        mounts = [(v['lo'] - tol, v['hi'] + tol) for v in moved if v['role'] in ('wall', 'ceiling')]
         subjects = set(changed)
         for o in objects:
             prior = previous.get(o['id'], {})
             if (not prior or prior.get('target') in changed or changed.intersection(prior.get('other_contacts', ()))
                     or o['support_id'] in changed
+                    or any(np.all(o['hi'] >= lo) and np.all(o['lo'] <= hi) for lo, hi in mounts)
                     or any(v['lo'][2] <= o['lo'][2] + config['support_sample_band_m']
                            and np.all(v['lo'][:2] <= o['hi'][:2] + 1e-5)
                            and np.all(v['hi'][:2] >= o['lo'][:2] - 1e-5) for v in moved)):

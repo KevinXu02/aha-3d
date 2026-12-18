@@ -48,10 +48,13 @@ Model real shapes and ordinary colors/lights. Keep artwork and screens flat. No 
 Use source_views.json for native photos and cameras. Predicted depth and projections are uncertain.
 Return one operation with arguments_json, concise observations and unresolved findings. Stay below 24k characters.
 Use create_scene or edit_scene with a build(ctx) script_path, or adopt_scene for a saved copy.
+In parallel coverage, reconcile remaining inventory aliases, then begin_refinement and dispatch_coverage before serial local edits.
 In Round 1 align positions, footprints and heights before marking roots accepted or fixed. Workbench pairs alone can hide shifts.
 Before accepting major furniture, doors, appliances or edits, match calibrated X-rays to source photos within ~3–5 px across complementary views.
 Check silhouettes, structural corners, drawer/panel gaps, profiles, legs, rims and orientation. Fix or flag visible offsets >5 px.
 Pair X-rays with the signed depth error map. Look for gradients from depth or rotation errors and check white rims (>= +80 mm) for missing foreground.
+Use quick_review action=sections for complementary X-ray disagreement >5 px, aligned contours with |signed depth residual| >50 mm, tight clearances or bedding layers.
+Where evidence is weak or surfaces are dark and reflective, preserve uncertainty if speculative geometry worsens depth across views.
 In Round 2+ re-audit all zones, including accepted roots. Prioritize unresolved issues, missing objects/details and remaining offsets.
 Use compare_depth {candidate,before?,stride?:2} for room triage.
 For a calibrated contour use inspect_xray {candidate,slots,object_ids?,crop?}. Slots are zero-based.
