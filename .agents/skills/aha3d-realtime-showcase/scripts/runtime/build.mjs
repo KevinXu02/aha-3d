@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, cpSync, mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { build } from 'esbuild'
+import { createRequire } from 'node:module'
 
 const [stage, ...args] = process.argv.slice(2)
 if (!((stage === 'bake' && args.length === 2) || (stage === 'assemble' && args.length === 1)))
@@ -9,6 +9,7 @@ if (!((stage === 'bake' && args.length === 2) || (stage === 'assemble' && args.l
 const out = resolve(args.at(-1))
 const site = resolve(out, 'site')
 const manifest = resolve('showcase_manifest.json')
+const cfg = JSON.parse(readFileSync(manifest))
 const sibling = (skill, path) => resolve(import.meta.dirname, '../../../aha3d-showcase-' + skill, 'scripts', path)
 
 if (stage === 'bake') {
@@ -23,6 +24,8 @@ if (stage === 'bake') {
   }
   if (source === packed) throw Error('Choose a distinct output folder')
   if (!existsSync(packed)) {
+    if (cfg.artwork?.length) blender(source, 'audit_zfight')
+    if (cfg.cavities?.length) blender(source, 'measure_cavity_clearance')
     blender(source, 'audit_bulbs')
     blender(source, 'extract_and_pack_uv2')
   }
@@ -36,17 +39,47 @@ if (stage === 'bake') {
   cpSync('media', resolve(site, 'assets/audio'), { recursive: true })
   if (existsSync('ui')) cpSync('ui', resolve(site, 'assets/ui'), { recursive: true })
   copyFileSync(manifest, resolve(site, 'showcase_manifest.json'))
-  copyFileSync(sibling('interaction', 'runtime/index.html'), resolve(site, 'index.html'))
+  for (const name of ['index.html', 'style.css', 'switcher.css'])
+    copyFileSync(sibling('interaction', 'runtime/' + name), resolve(site, name))
   const credits = ['licenses.txt', 'visual-licenses.txt', 'ui-licenses.txt']
     .filter((file) => file === 'licenses.txt' || existsSync(file))
     .map((file) => readFileSync(file, 'utf8'))
   writeFileSync(resolve(site, 'licenses.txt'), credits.join('\n'))
-  copyFileSync('node_modules/three/LICENSE', resolve(site, 'three-license.txt'))
   writeFileSync(resolve(site, '.nojekyll'), '')
+
+  const require = createRequire(import.meta.url)
+  const { build } = require('esbuild')
+  const packageRoot = name => resolve(require.resolve(name), '../..')
+  const three = packageRoot('three')
+  const libs = resolve(three, 'examples/jsm/libs')
+  copyFileSync(resolve(three, 'LICENSE'), resolve(site, 'three-license.txt'))
+  for (const [dir, files] of [
+    ['basis', ['basis_transcoder.js', 'basis_transcoder.wasm']],
+    ['draco/gltf', ['draco_wasm_wrapper.js', 'draco_decoder.js', 'draco_decoder.wasm']],
+  ]) {
+    const dest = resolve(site, 'assets', dir.split('/')[0])
+    mkdirSync(dest, { recursive: true })
+    for (const file of files) copyFileSync(resolve(libs, dir, file), resolve(dest, file))
+  }
+  let bvh
+  try {
+    bvh = packageRoot('three-mesh-bvh')
+  } catch (error) {
+    if (error.code !== 'MODULE_NOT_FOUND') throw error
+  }
+  if (bvh) copyFileSync(resolve(bvh, 'LICENSE'), resolve(site, 'bvh-license.txt'))
+  const entryPoints = { app: resolve(import.meta.dirname, 'main.js') }
+  if (cfg.rooms.some(room => room.lod)) entryPoints['lod-worker'] = sibling('perf', 'runtime/lod-worker.js')
   await build({
-    entryPoints: [resolve(import.meta.dirname, 'main.js')],
+    entryPoints,
+    define: { __HAS_BVH__: String(!!bvh) },
     bundle: true,
+    nodePaths: [resolve(three, '..')],
     format: 'esm',
-    outfile: resolve(site, 'app.js'),
+    minify: true,
+    outdir: site,
   })
+  execFileSync(process.execPath, [
+    '--experimental-vm-modules', sibling('perf', 'audit_budgets.mjs'), manifest, '--site', site,
+  ], { stdio: 'inherit' })
 }

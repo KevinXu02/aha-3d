@@ -1,12 +1,15 @@
 """Run on packed.blend. One atomic checkpoint per receiver and source."""
 
+import json
 import sys
 from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
-from common import arguments, cycles, passes
+from common import arguments, atlases, cycles, passes, xyz
+import bpy
+from mathutils import Matrix, Vector
 
 
 def connect(tree, source, target):
@@ -30,6 +33,14 @@ def material(original, image, kind, emitters, distance):
         ao.inputs["Distance"].default_value = distance
         node = t.nodes.new("ShaderNodeEmission")
         t.links.new(ao.outputs["AO"], node.inputs[0])
+    elif kind == "normal":
+        geometry = t.nodes.new("ShaderNodeNewGeometry")
+        remap = t.nodes.new("ShaderNodeVectorMath")
+        remap.operation = "MULTIPLY_ADD"
+        t.links.new(geometry.outputs["Normal"], remap.inputs[0])
+        remap.inputs[1].default_value = remap.inputs[2].default_value = (0.5,) * 3
+        node = t.nodes.new("ShaderNodeEmission")
+        t.links.new(remap.outputs[0], node.inputs[0])
     elif kind == "base" or original.name not in emitters:
         node = t.nodes.new(
             "ShaderNodeEmission" if kind == "base" else "ShaderNodeBsdfDiffuse"
@@ -52,7 +63,24 @@ def material(original, image, kind, emitters, distance):
     return m
 
 
-def bake(a, s, receiver, kind, f, path):
+def pose(cfg, scene, opening):
+    for prop in cfg["props"]:
+        if prop["id"] not in opening:
+            continue
+        amount = opening[prop["id"]]
+        if "angle" in prop:
+            pivot = Vector(xyz(prop["pivot"]))
+            axis = xyz(prop.get("axis", [0, 1, 0]))
+            rotation = Matrix.Rotation(amount * prop["angle"], 4, axis)
+            motion = Matrix.Translation(pivot) @ rotation @ Matrix.Translation(-pivot)
+        else:
+            motion = Matrix.Translation(amount * Vector(xyz(prop["displacement"])))
+        for obj in scene.objects:
+            if obj.get("part") == prop["id"]:
+                obj.matrix_world = motion
+
+
+def bake(a, s, receiver, key, kind, f, path):
     cfg = a.cfg
     size = cfg["size"]
     src = cfg["day"] if kind == "day" else f or {}
@@ -65,8 +93,6 @@ def bake(a, s, receiver, kind, f, path):
             )
         if o.type == "MESH":
             o.hide_render = kind == "spill" and o["part"] == receiver["spill"][f["id"]]
-            o.select_set(o["room"] == receiver["id"] and not o.hide_render)
-    bpy.context.view_layer.objects.active = bpy.context.selected_objects[0]
     im = bpy.data.images.new(
         "Pass", width=size, height=size, float_buffer=True, alpha=True
     )
@@ -88,17 +114,35 @@ def bake(a, s, receiver, kind, f, path):
                 )
             slots.append((slot, m))
             slot.material = copies[m]
-    s.cycles.samples = cfg["samples"][kind]
-    options = {} if kind in ("base", "ao") else {"pass_filter": {"DIRECT", "INDIRECT"}}
-    bpy.ops.object.bake(
-        type="DIFFUSE" if options else "EMIT",
-        margin=0,
-        use_clear=True,
-        uv_layer="LightUV",
-        **options,
-    )
-    data = np.empty((size, size, 4), "f")
-    im.pixels.foreach_get(data.reshape(-1))
+    s.cycles.samples = 1 if kind == "normal" else cfg["samples"][kind]
+    options = {} if kind in ("base", "normal", "ao") else {"pass_filter": {"DIRECT", "INDIRECT"}}
+    data = np.zeros((size, size, 4), "f")
+    groups = {}
+    for obj in s.objects:
+        if obj.get("atlas") == key and not obj.hide_render:
+            groups.setdefault(obj.get("enclosure", -1), []).append(obj)
+    for index, targets in groups.items():
+        opening = receiver["enclosures"][index]["open"] if index >= 0 else {}
+        if kind == "day":
+            opening = receiver.get("dayOpen", {}) | opening
+        pose(cfg, s, opening)
+        bpy.ops.object.select_all(action="DESELECT")
+        for obj in targets:
+            obj.select_set(True)
+        bpy.context.view_layer.objects.active = targets[0]
+        bpy.ops.object.bake(
+            type="DIFFUSE" if options else "EMIT",
+            margin=0, use_clear=True, uv_layer="LightUV", **options,
+        )
+        layer = np.empty_like(data)
+        im.pixels.foreach_get(layer.reshape(-1))
+        # Cycles EMIT clears alpha to one. Its unused RGB is zero and charts are disjoint.
+        valid = layer[:, :, 3] > 0.5 if options else layer[:, :, :3].any(axis=2)
+        data[valid] = layer[valid]
+        print(json.dumps({"checkpoint": path.name, "enclosure": index,
+                          "texels": int(valid.sum()),
+                          "black": int(np.count_nonzero(valid & (layer[:, :, :3].max(2) <= 0)))}))
+        pose(cfg, s, dict.fromkeys(opening, 0))
     tmp = path.with_suffix(".tmp.npy")
     np.save(tmp, data[::-1])
     tmp.replace(path)
@@ -111,7 +155,6 @@ def bake(a, s, receiver, kind, f, path):
 
 if __name__ == "__main__":
     a = arguments(True)
-    import bpy
 
     scene = cycles(a.cfg)
     scene.render.bake.use_selected_to_active = False
@@ -121,8 +164,9 @@ if __name__ == "__main__":
             if node.type == "TEX_SKY" and hasattr(node, "sun_disc"):
                 node.sun_disc = False
     for room in a.cfg["rooms"]:
-        for kind, name, fixture in passes(a.cfg, room):
-            path = a.out / (room["id"] + "-" + name + ".npy")
-            if kind in a.passes.split(",") and not path.exists():
-                scene.world = world
-                bake(a, scene, room, kind, fixture, path)
+        for key in atlases(room):
+            for kind, name, fixture in passes(a.cfg, room):
+                path = a.out / (key + "-" + name + ".npy")
+                if kind in a.passes.split(",") and not path.exists():
+                    scene.world = world
+                    bake(a, scene, room, key, kind, fixture, path)

@@ -1,0 +1,86 @@
+:root {
+  --left: max(12px, env(safe-area-inset-left));
+  --right: max(12px, env(safe-area-inset-right));
+  --top: max(12px, env(safe-area-inset-top));
+  --bottom: max(18px, env(safe-area-inset-bottom));
+  color-scheme: dark;
+  accent-color: #f2f0eb;
+}
+[hidden] { display: none !important }
+body {
+  margin: 0; overflow: hidden; overscroll-behavior: none;
+  background: #121214; color: #f2f0eb; font: 14px/1.4 system-ui, sans-serif;
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+}
+#room { display: block; width: 100%; height: 100dvh; touch-action: none; outline: none }
+.glass, #playlist {
+  box-sizing: border-box; position: fixed; border-radius: 10px;
+  background: #121214cc; color: inherit; border: 1px solid #f2f0eb30;
+  -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px);
+  box-shadow: 0 6px 24px #0003;
+}
+.glass {
+  & button, & select, & input, &:is(button) {
+    font: inherit; color: inherit; cursor: pointer; touch-action: manipulation;
+    &:focus-visible { outline: 2px solid #f2f0eb; outline-offset: -2px }
+  }
+  & button { border: 0; padding: 0 10px; border-radius: 5px; background: none; min-height: 42px }
+  & button:hover, & button[aria-current] { background: #f2f0eb22 }
+  & input { margin: 0; touch-action: none }
+}
+#quick, #nowPlaying { display: flex; align-items: center; top: var(--top); padding: 3px 8px; gap: 4px }
+#quick { right: var(--right); max-width: calc(100% - var(--left) - var(--right)) }
+#time { width: clamp(82px, 14vw, 180px); min-width: 50px }
+#nowPlaying { left: var(--left); z-index: 1 }
+#playlistToggle {
+  display: flex; align-items: center; min-width: 0; gap: 8px;
+  &::after { content: '⌄' }
+  &[aria-expanded=true]::after { transform: rotate(180deg) }
+}
+#piece { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; max-width: 15vw }
+#pillVolume { width: clamp(60px, 11vw, 120px) }
+#playlist {
+  position: absolute; top: calc(100% + 8px); left: 0; width: 100%;
+  max-height: min(52dvh, 380px); overflow-y: auto; overscroll-behavior: contain;
+  background: #121214f2;
+  & button { display: block; width: 100%; text-align: left; padding: 10px 16px; overflow-wrap: anywhere }
+  & [aria-current] { font-weight: 600 }
+}
+#sheet {
+  background: #121214ee; padding: 18px; width: min(410px, 100vw - var(--left) - var(--right));
+  max-height: calc(100dvh - var(--top) - var(--bottom)); overflow: auto; overscroll-behavior: contain;
+  &::backdrop { background: #12121470 }
+  & form, & label { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 40px }
+  & h1 { margin: 0; font-size: 20px; font-weight: 550 }
+  & hr, & form { border: 0; border-bottom: 1px solid #f2f0eb24; padding-bottom: 10px; margin-bottom: 10px }
+  & select, & button { background: #f2f0eb12; border: 1px solid #f2f0eb24; border-radius: 5px }
+  & button:hover, & form button { background: #f2f0eb; color: #121214 }
+  & select { background: #29292b; max-width: 65%; padding: 7px }
+  & input[type=range] { width: 48%; height: 32px }
+  & output { margin-right: auto; opacity: .8; font-variant-numeric: tabular-nums }
+}
+#keys, #action, #load { left: 50%; transform: translateX(-50%); bottom: var(--bottom); padding: 10px 16px }
+#keys, #dot, #load, #stick { pointer-events: none }
+#keys { white-space: nowrap; font-size: 12px }
+#action { bottom: calc(70px + var(--bottom)); min-height: 44px }
+#load { bottom: 50% }
+#stick, #torch { bottom: var(--bottom); display: none }
+#stick {
+  position: fixed; left: var(--left); width: clamp(80px, 22vmin, 118px); aspect-ratio: 1;
+  border-radius: 50%; background: #12121466; border: 1px solid #f2f0eb77;
+  &.active { inset: 0 auto auto 0; width: var(--diameter); height: var(--diameter) }
+}
+#nub { position: absolute; inset: 32%; border-radius: 50%; background: #f2f0eb88 }
+#torch { right: var(--right); padding: 16px }
+#dot {
+  position: fixed; left: 50%; top: 50%; transform: translate(-50%,-50%);
+  width: 4px; height: 4px; border-radius: 50%; background: #f2f0eb; box-shadow: 0 0 2px #121214;
+}
+.touch :is(#stick, #torch) { display: block }
+.touch :is(#keys, kbd) { display: none }
+@media (max-width: 1000px) {
+  #nowPlaying { top: calc(var(--top) + 56px); max-width: calc(100% - var(--left) - var(--right)) }
+  #nowPlaying > button { padding-inline: 6px }
+  #piece { max-width: 36vw }
+  #keys { display: none }
+}

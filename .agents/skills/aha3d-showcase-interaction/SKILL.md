@@ -1,62 +1,15 @@
 ---
 name: aha3d-showcase-interaction
-description: >-
-  First-person Walk controls for a WebGL2 showcase. Handles requests for pointer lock, articulated furniture, seating, a frosted-glass HUD or a touch joystick.
+description: First-person walkthrough controls for navigation, seating, articulated props, 3D inspection, touch input, HUD changes or scene selection.
 ---
 
-# Walk, interactions and HUD
+# Walkthrough controls
 
-## 1. Select the interaction scope
-
-For a standalone iteration, reuse the run's locked manifest and existing
-room exports. During a parallel build, take the Interaction row of the
-[parallel contract](../aha3d-realtime-showcase/SKILL.md#parallel-contract).
-Route missing measurements or new part IDs to the coordinator before binding
-affected controls. Continue independent work on the other controls.
-
-**Done when:** each requested change maps to a control or manifest ID and
-each affected room has an entry route or an explicit measurement request.
-
-## 2. Calibrate the player and seats
-
-For movement or seating changes, use the [floor and sight-line rules](references/controls_and_hud.md#floor-and-sight-lines)
-with [walk.js](scripts/runtime/walk.js). Trace movement from the entry through
-each affected threshold. Check both approaches while its leaf is moving.
-For lock or cursor changes, follow the [mouse trace](references/controls_and_hud.md#mouse-trace).
-
-**Done when:** open routes work both ways, shut leaves block crossing,
-stationary input gives zero yaw drift, and every affected seat returns
-the player to its recorded clear exit.
-
-## 3. Bind moving parts
-
-For picking or motion changes, match each exported group to its measured
-pivot or slide vector in [interact.js](scripts/runtime/interact.js).
-Use the [motion rules](references/controls_and_hud.md#motion-and-picking)
-to separate rotating and static meshes. Exercise each reversal before
-the part reaches its stop.
-
-**Done when:** each affected target responds once per activation, settles
-at both measured stops or coasts to rest, and emits the corresponding
-state and foley events.
-
-## 4. Connect the controls
-
-For overlay changes, edit [markup and styles](scripts/runtime/index.html)
-and [HUD bindings](scripts/runtime/hud.js) together. For mobile input, use
-[touch.js](scripts/runtime/touch.js). Apply the
-[gesture and HUD rules](references/controls_and_hud.md#hud-and-touch)
-to slider drags, orientation changes and simultaneous touches.
-
-**Done when:** each changed control works in its intended viewport, both
-music sliders reflect the same value, and dragging either slider leaves
-camera yaw and joystick input unchanged.
-
-## 5. Hand off interaction evidence
-
-Follow the [routine checks](../aha3d-realtime-showcase/references/integration_and_qa.md#verification).
-Replay only the changed control or route in the live viewer. Reserve Playwright
-for explicitly requested automated regression testing.
-
-**Done when:** the coordinator knows which gestures or routes you observed
-and which depend on pending exports.
+1. **Map** requested controls to the [run manifest](../aha3d-realtime-showcase/scripts/README.md#manifest). For a new target obtain its measures and mesh names before binding it.
+   **Done when:** every target resolves to one owner and has a reachable approach.
+2. **Calibrate** affected [routes and seats](references/controls_and_hud.md#navigation) with [walk.js](scripts/runtime/walk.js) and [seats.js](scripts/runtime/seats.js).
+   **Done when:** each changed threshold passes both ways when open, blocks when shut and leaves a safe route out of each affected seat.
+3. **Bind** [motion and inspection](references/controls_and_hud.md#props) in [interact.js](scripts/runtime/interact.js) and [inspect.js](scripts/runtime/inspect.js).
+   **Done when:** only the nearest visible target activates, each moving part reverses mid-travel and each inspected object leaves its original transform and lighting intact.
+4. **Connect** changed [HUD, touch or scene controls](references/controls_and_hud.md#interface). Report the routes, gestures and viewports exercised under [verification](../aha3d-realtime-showcase/references/integration_and_qa.md#verification).
+   **Done when:** each affected gesture fires once, overlays return focus on dismissal and slider drags leave camera and movement unchanged.

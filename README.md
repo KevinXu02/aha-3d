@@ -166,7 +166,7 @@ Single-view agent reference renders use up to 720 pixels on the shorter side (12
 - [Plugins Guide](docs/PLUGINS.md) — Add floor plans, use your own scans, calibrate scale or connect local tools and libraries
 - [Pipeline Architecture](docs/PIPELINE.md) — Detailed walkthrough of Prep, Geometry, Appearance, and Browser Export
 - [Browser Export Guide](docs/BROWSER_EXPORT.md) — Converting `.blend` scenes to interactive standalone HTML demos
-- [Real-Time Showcase Coordinator](.agents/skills/aha3d-realtime-showcase/SKILL.md) — Build and package WebGL2 walkthroughs from saved Blender rooms. Run [Visual](.agents/skills/aha3d-showcase-visual/SKILL.md), [Interaction](.agents/skills/aha3d-showcase-interaction/SKILL.md) and [Sound Design](.agents/skills/aha3d-showcase-sound/SKILL.md) in parallel after measurements or individually for focused edits.
+- [Real-Time Showcase Coordinator](.agents/skills/aha3d-realtime-showcase/SKILL.md) — Build and package WebGL2 walkthroughs from saved Blender rooms. Run [Visual](.agents/skills/aha3d-showcase-visual/SKILL.md), [Interaction](.agents/skills/aha3d-showcase-interaction/SKILL.md), [Sound Design](.agents/skills/aha3d-showcase-sound/SKILL.md) and [Performance](.agents/skills/aha3d-showcase-perf/SKILL.md) in parallel after measurements or individually for focused edits.
 
 Preview the MkDocs documentation site locally:
 

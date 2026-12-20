@@ -2,51 +2,24 @@
 
 ## Thresholds
 
-Retain one circulation spine. In the assembly copy trim duplicate stubs,
-door sets and proxy ends. Measure clear width at several heights, floor levels,
-lintels, wall depth and hinge side. Align entry centerlines with reveal depth
-and split concave footprints into convex pieces to check overlap, including
-projecting windows. Clear trim and furnishings from each swept arc.
+Remove duplicate walls, door sets and proxy ends in the working copy. Measure clear width at several heights, floor levels, lintels, wall depth and hinge side. Align entry centerlines with the reveals. Include projecting windows when checking floor-plan overlap.
 
-Give every opening a full-depth jamb, stops, casings and a closed opaque
-leaf owned by the earlier room. Match floors across the threshold. For a
-height change, fit a ramp and extend Walk to interpolate elevation over the
-same endpoints. Re-bake shadows and spill after altering an opening.
-
-## Streaming
-
-The viewer prepares box probes up front, then renders the first room while
-streaming subsequent GLBs and lightmaps in manifest order. Put visible
-neighbors first. Aim for 15–20 MB through first usable frame, counting probes.
-Measure transferred bytes before and after the last room registers.
-
-Interaction keeps the leaf closed and limits movement to resident areas.
-For glazed or open passages add temporary opaque panels at the far reveals
-until both sides are registered. Keep loaded rooms resident to retain
-hinge, fixture and seat state. Budget for the entire connected set.
+Give each opening a full-depth jamb, stops, casings and a closed opaque leaf. Clear the swept arc of trim and furnishings. Match floor elevations across the threshold. A ramp requires corresponding height interpolation in [Walk](../../aha3d-showcase-interaction/scripts/runtime/walk.js). For glazed passages, mask the far reveal until its room loads.
 
 ## Verification
 
-For routine builds, iterations and releases:
+Use the [assembly audit](../scripts/README.md#assembly) for routine builds. Check edited Python with `python3 -m py_compile`. For changed behavior, inspect the affected view, gesture or cue in the served site when available. Limit render previews to one or two views of the affected area.
 
-1. Check edited scripts with `node --check` or `python3 -m py_compile`.
-2. Build a clean bundle and ZIP with local relative URLs and each file under
-   45 MB. Include libraries, fonts, shaders, decoders and media locally.
-3. Inspect the change directly in the live viewer. If visual confirmation
-   genuinely requires renders, limit them to one or two quick views of the
-   changed area. Listen to audio changes in place.
+Only for an explicit automated regression request, install `playwright-core` alongside the build dependencies, set `CHROME` to Chromium and run [the regression template](../scripts/runtime/qa_template.mjs) with `node "$runtime/qa_template.mjs" run/site run`. Supply `qa.routes` across each door, `qa.views` of each lit fixture and `qa.audio` with a source and listener across the tested door.
 
-Never run heavyweight multi-viewport Playwright suites unless the user
-explicitly requests automated regression testing. Even then,
-[`qa_template.mjs`](../scripts/runtime/qa_template.mjs) is optional and never
-a release gate.
+For [lighting QA](../../aha3d-showcase-visual/references/lighting_and_baking.md#display) give every `qa.rooms` ID a fixed `{position, yaw, pitch}` with doors open. Add `photoP50` for matched daytime photos and a shaded neutral wall rectangle `shadow: [x,y,w,h]` normalized from top left (optional `mobileShadow`). Review sunset p90−p10 contrast and night views through each pane.
 
 ## Delivery
 
-Inspect the staged credits, remove unused assets and run the archive command
-in the [build guide](../scripts/README.md#assembly). The packager checks a
-root-level index.html, .nojekyll, assets/ and licenses.txt, strictly less than
-45,000,000 bytes per file and exact member names and bytes against the site.
-Report site and ZIP paths, sizes and what you inspected.
-For a requested video verify
-full decode, duration, frame cadence and audio synchronization separately.
+Stage local URLs, remove obsolete assets and review credits before running the [packager](../../aha3d-showcase-visual/scripts/bake/package_zip.py).
+
+```sh
+python3 "$bake/package_zip.py" run/site run/showcase.zip
+```
+
+Serve the extracted root over HTTP. For shared [concert tracks](../../aha3d-showcase-sound/references/sound_and_acoustics.md#playback) package the common site root with its audio directory and scene subdirectories. Include separately hosted sibling sites in the handoff.

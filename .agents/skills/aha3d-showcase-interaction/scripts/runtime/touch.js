@@ -1,137 +1,96 @@
+import { MathUtils as M } from 'three'
+
 export function touch(canvas, get, walk, actions, isTouchDevice) {
-  const stick = get('stick')
-  const nub = get('nub')
+  const stick = get('stick'), nub = get('nub')
   const input = { x: 0, z: 0, reset }
+  let move, look
+
   if (isTouchDevice) {
     for (const type of ['gesturestart', 'gesturechange', 'gestureend'])
-      document.addEventListener(type, (e) => e.preventDefault(), { passive: false })
-    for (const button of document.querySelectorAll('button:not(#playlist button)')) {
-      // Secondary fingers lack a compatibility click while another thumb steers.
-      button.onpointerup = (e) => {
-        if (e.pointerType === 'touch' && !e.isPrimary && document.elementFromPoint(e.clientX, e.clientY) === button)
-          button.click()
-      }
-    }
+      canvas.addEventListener(type, e => e.preventDefault(), { passive: false })
+    // Secondary touches lack a compatibility click while the other thumb steers.
+    const button = get('action')
+    button.addEventListener('pointerup', e => {
+      if (e.pointerType === 'touch' && !e.isPrimary &&
+          button.contains(document.elementFromPoint(e.clientX, e.clientY))) button.click()
+    })
   }
-  let move = null
-  let look = null
 
-  function reset() {
+  function releaseStick() {
     move = null
-    look = null
     input.x = input.z = 0
-    if (stick) {
-      stick.classList.remove('active')
-      stick.style.transform = ''
+    stick.classList.remove('active')
+    stick.style.transform = nub.style.transform = ''
+  }
+  function reset() {
+    look = null
+    releaseStick()
+    walk.keys.clear()
+  }
+  function steer(x, y) {
+    const { radius } = move
+    const dx = x - move.ox, dy = y - move.oy, distance = Math.hypot(dx, dy)
+    const nx = dx / (distance || 1), ny = dy / (distance || 1)
+    const amount = M.clamp((distance / radius - 0.085) / 0.915, 0, 1)
+    input.x = amount * nx
+    input.z = amount * ny
+    // Follow the thumb beyond the radius so reversing takes effect immediately.
+    if (distance > radius) {
+      move.ox = x - nx * radius
+      move.oy = y - ny * radius
     }
-    if (nub) nub.style.transform = ''
+    stick.style.transform = `translate3d(${move.ox - radius}px,${move.oy - radius}px,0)`
+    nub.style.transform = `translate3d(${x - move.ox}px,${y - move.oy}px,0)`
   }
-
-  function showStick(ox, oy, dx, dy) {
-    if (!stick || !nub) return
-    stick.classList.add('active')
-    stick.style.transform = `translate3d(${ox - stick.offsetWidth / 2}px,${oy - stick.offsetHeight / 2}px,0)`
-    nub.style.transform = `translate3d(${dx}px,${dy}px,0)`
-  }
-
-  canvas.addEventListener('pointerdown', (e) => {
+  canvas.addEventListener('pointerdown', e => {
     if (e.pointerType !== 'touch') return
     const rect = canvas.getBoundingClientRect()
-    const shortSide = Math.min(rect.width, rect.height)
-    const isLeft = e.clientX - rect.left < rect.width * 0.5
-    if (isLeft && !move) {
-      const radius = Math.max(40, Math.min(78, shortSide * 0.14))
-      move = {
-        id: e.pointerId,
-        x: e.clientX,
-        y: e.clientY,
-        startX: e.clientX,
-        startY: e.clientY,
-        time: e.timeStamp,
-        distanceMoved: 0,
-        radius,
-      }
-      canvas.setPointerCapture(e.pointerId)
+    const short = Math.min(rect.width, rect.height)
+    const x = e.clientX, y = e.clientY
+    const left = x - rect.left < rect.width / 2
+    if (left ? move : look) return
+    e.preventDefault()
+    canvas.setPointerCapture(e.pointerId)
+    const finger = { id: e.pointerId, x, y, time: e.timeStamp, travel: 0 }
+    if (left) {
+      const radius = M.clamp(short * 0.14, 40, 78)
+      move = { ...finger, ox: x, oy: y, radius }
       stick.style.setProperty('--diameter', 2 * radius + 'px')
-      showStick(move.x, move.y, 0, 0)
-      e.preventDefault()
-      return
-    }
-    if (!isLeft && !look) {
-      look = {
-        id: e.pointerId,
-        x: e.clientX,
-        y: e.clientY,
-        time: e.timeStamp,
-        distanceMoved: 0,
-        scale: 2.7 / Math.max(320, shortSide),
-      }
-      canvas.setPointerCapture(e.pointerId)
-      e.preventDefault()
-    }
+      stick.classList.add('active')
+      steer(x, y)
+    } else look = { ...finger, scale: 2.7 / Math.max(320, short) }
   })
-
-  canvas.addEventListener('pointermove', (e) => {
-    if (move && e.pointerId === move.id) {
-      const dx = e.clientX - move.x
-      const dy = e.clientY - move.y
-      const dist = Math.hypot(dx, dy)
-      move.distanceMoved += Math.hypot(e.clientX - move.startX, e.clientY - move.startY)
-      move.startX = e.clientX
-      move.startY = e.clientY
-      const mag = Math.min(1, Math.max(0, (dist / move.radius - 0.085) / 0.915))
-      const nx = dx / (dist || 1)
-      const ny = dy / (dist || 1)
-      input.x = mag * nx
-      input.z = mag * ny
-      // Follow-anchor: pull origin behind thumb once past radius for instant reversal.
-      if (dist > move.radius) {
-        move.x = e.clientX - nx * move.radius
-        move.y = e.clientY - ny * move.radius
-      }
-      const clamped = Math.min(dist, move.radius)
-      showStick(move.x, move.y, nx * clamped, ny * clamped)
-      return
-    }
-    if (look && e.pointerId === look.id) {
-      const dx = e.clientX - look.x
-      const dy = e.clientY - look.y
-      look.x = e.clientX
-      look.y = e.clientY
-      look.distanceMoved += Math.hypot(dx, dy)
-      if (Math.abs(dx) <= 160 && Math.abs(dy) <= 160 && (dx || dy)) {
-        walk.turn(dx * look.scale, dy * look.scale)
-      }
-    }
-  })
-
-  function release(e) {
-    if (move && e.pointerId === move.id) {
-      const quickTap = e.type === 'pointerup' && move.distanceMoved < 12 && e.timeStamp - move.time < 300
-      move = null
-      input.x = input.z = 0
-      if (stick) {
-        stick.classList.remove('active')
-        stick.style.transform = ''
-      }
-      if (nub) nub.style.transform = ''
-      if (quickTap && actions) actions.activate(actions.pick(e.clientX, e.clientY))
-      return
-    }
-    if (look && e.pointerId === look.id) {
-      const quickTap = e.type === 'pointerup' && look.distanceMoved < 12 && e.timeStamp - look.time < 300
-      look = null
-      if (quickTap && actions) actions.activate(actions.pick(e.clientX, e.clientY))
-    }
+  function drag(e) {
+    const finger = move?.id === e.pointerId ? move : look?.id === e.pointerId ? look : null
+    if (!finger) return
+    const dx = e.clientX - finger.x, dy = e.clientY - finger.y
+    const distance = Math.hypot(dx, dy)
+    finger.x = e.clientX
+    finger.y = e.clientY
+    finger.travel += distance
+    if (finger === move) steer(finger.x, finger.y)
+    else if (distance && distance <= 160) walk.turn(dx * finger.scale, dy * finger.scale)
+    return finger
   }
-
-  canvas.addEventListener('pointerup', release)
-  canvas.addEventListener('pointercancel', release)
-  canvas.addEventListener('lostpointercapture', (e) => {
-    if (move?.id === e.pointerId || look?.id === e.pointerId) release(e)
+  function release(e) {
+    if (move?.id === e.pointerId) releaseStick()
+    if (look?.id === e.pointerId) look = null
+  }
+  canvas.addEventListener('pointermove', drag)
+  canvas.addEventListener('pointerup', e => {
+    const finger = drag(e)
+    release(e)
+    if (finger && finger.travel < 12 && e.timeStamp - finger.time < 300)
+      actions.activate(actions.pick(finger.x, finger.y))
   })
+  canvas.addEventListener('pointercancel', release)
+  canvas.addEventListener('lostpointercapture', release)
   addEventListener('blur', reset)
   addEventListener('resize', reset)
   document.addEventListener('visibilitychange', reset)
+  document.addEventListener('focusin', e => {
+    if (e.target.closest('dialog')) reset()
+    else if (e.target.matches('input,select,textarea')) walk.keys.clear()
+  })
   return input
 }

@@ -1,103 +1,140 @@
-export function hud(cfg, view, events, flash) {
+export function hud(cfg, view, sound, flash) {
   const get = (id) => document.getElementById(id)
+  const sheet = get('sheet'), quality = get('quality')
   document.body.classList.toggle('touch', view.isTouchDevice)
   get('time').value = cfg.time
+  get('menu').onclick = () => {
+    show(false)
+    sheet.showModal()
+  }
+  function syncQuality() {
+    quality.value = view.quality.mode
+    const canvas = view.gl.domElement
+    const prefix = quality.value === 'Auto' ? view.quality.current.name + ' · ' : ''
+    get('tier').value = prefix + canvas.width + '×' + canvas.height
+    for (const key of ['gtao', 'bloom']) get(key).checked = view.settings[key]
+  }
+  quality.onchange = () => {
+    view.quality.choose(quality.value)
+    syncQuality()
+  }
   for (const key of ['grain', 'vignette']) {
     const uniform = view.settings[key]
     get(key).value = uniform.value
     get(key).oninput = (e) => (uniform.value = +e.target.value)
   }
-  get('gtao').checked = view.settings.gtao
-  get('gtao').onchange = (e) => (view.settings.gtao = e.target.checked)
-  get('menu').onclick = () => get('sheet').toggleAttribute('hidden')
-  get('mute').onclick = () => events.onMute()
+  for (const key of ['gtao', 'bloom'])
+    get(key).onchange = (e) => (view.settings[key] = e.target.checked)
+  get('mute').onclick = () => sound.onMute()
   get('torch').onclick = () => (flash.visible = !flash.visible)
-  for (const [id, command] of Object.entries({ prevMusic: 'prev', playMusic: 'toggle', nextMusic: 'next' }))
-    get(id).onclick = () => events.onMusicControl(command)
 
-  const sliders = [get('pillVolume'), get('musicVolume')]
-  for (const slider of sliders) {
-    slider.oninput = () => {
-      for (const other of sliders) other.value = slider.value
-      events.onMusicVolume(+slider.value)
-    }
+  const transport = get('nowPlaying'), drawer = get('playlist'), trigger = get('playlistToggle')
+  const tape = get('tape'), picker = get('picker')
+  const playlists = cfg.audio.playlists ?? []
+  transport.hidden = get('trackKeys').hidden = picker.parentElement.hidden =
+    get('musicVolume').parentElement.hidden = !playlists.length
+  tape.parentElement.hidden = playlists.length < 2
+  for (const list of playlists) tape.add(new Option(list.title, list.id))
+  tape.onchange = () => {
+    sound.selectPlaylist(tape.value)
+    get.sync(sound.musicState())
   }
-  get('volume').oninput = (e) => events.setVolume(+e.target.value)
-  get('ambienceVolume').oninput = (e) => events.setAmbienceVolume(+e.target.value)
+  picker.onchange = () => sound.onMusicControl(picker.selectedIndex)
+  for (const [id, command] of Object.entries({ prevMusic: 'prev', playMusic: 'toggle', nextMusic: 'next' }))
+    get(id).onclick = () => sound.onMusicControl(command)
 
-  const playlist = cfg.audio.playlist
-  const pill = get('nowPlaying'), drawer = get('playlist'), trigger = get('playlistToggle')
-  const picker = get('picker')
-  pill.hidden = picker.parentElement.hidden = get('musicVolume').parentElement.hidden = !playlist.length
   function reveal() {
     if (!drawer.hidden) drawer.children[picker.selectedIndex]?.scrollIntoView({ block: 'nearest' })
   }
   function show(open) {
     drawer.hidden = !open
     trigger.setAttribute('aria-expanded', String(open))
-    if (open) get('sheet').hidden = true
     reveal()
   }
   trigger.onclick = () => show(drawer.hidden)
-  picker.onchange = () => events.onMusicControl(picker.selectedIndex)
-  playlist.forEach(({ title }, index) => {
-    picker.add(new Option(title))
-    const row = document.createElement('button')
-    row.textContent = title
-    row.onclick = () => {
-      events.onMusicControl(index)
-      show(false)
-      trigger.focus({ preventScroll: true })
-    }
-    drawer.append(row)
-  })
-  for (const panel of [pill, get('sheet')])
+  function loadTape(id) {
+    tape.value = id
+    drawer.replaceChildren()
+    picker.replaceChildren()
+    playlists[tape.selectedIndex].tracks.forEach(({ title }, index) => {
+      picker.add(new Option(title))
+      const row = document.createElement('button')
+      row.textContent = title
+      row.onclick = () => {
+        sound.onMusicControl(index)
+        show(false)
+        trigger.focus({ preventScroll: true })
+      }
+      drawer.append(row)
+    })
+  }
+
+  for (const panel of [transport, sheet, get('quick')])
     for (const type of ['wheel', 'pointerdown', 'pointermove', 'pointerup', 'touchstart', 'touchmove', 'touchend'])
       panel.addEventListener(type, (e) => e.stopPropagation(), { passive: true })
   function outside(e) {
-    if (!drawer.hidden && !pill.contains(e.target)) show(false)
+    if (!drawer.hidden && !transport.contains(e.target)) show(false)
   }
   document.addEventListener('pointerdown', outside, true)
   document.addEventListener('click', outside, true)
   document.addEventListener('pointerlockchange', () => {
     if (document.pointerLockElement) show(false)
   })
-  let previous = {}
+
+  const volumes = ['volume', 'ambienceVolume', 'musicVolume']
+  function syncVolume(key, value) {
+    const slider = get(key)
+    slider.value = value
+    slider.previousElementSibling.value = Math.round(value * 100) + '%'
+    if (key === 'musicVolume') get('pillVolume').value = value
+  }
+  for (const [key, set] of Object.entries({
+    volume: sound.setVolume, ambienceVolume: sound.setAmbienceVolume, musicVolume: sound.onMusicVolume,
+  })) {
+    get(key).oninput = (e) => {
+      set(+e.target.value)
+      syncVolume(key, +e.target.value)
+    }
+  }
+  get('pillVolume').oninput = get('musicVolume').oninput
+
+  let previous = {}, tier, width, height
   get.sync = (state) => {
-    const { track, playing, musicVolume, muted } = state
-    if (playlist.length && track !== previous.track) {
-      get('piece').textContent = playlist[track].title
+    const canvas = view.gl.domElement
+    if (tier !== view.quality.current || width !== canvas.width || height !== canvas.height) {
+      width = canvas.width
+      height = canvas.height
+      tier = view.quality.current
+      syncQuality()
+    }
+    const { playlist, track, playing, muted } = state
+    if (playlist !== previous.playlist) loadTape(playlist)
+    if (playlists.length && (playlist !== previous.playlist || track !== previous.track)) {
       picker.selectedIndex = track
+      get('piece').textContent = picker.options[track].text
       drawer.children[previous.track]?.removeAttribute('aria-current')
       drawer.children[track].setAttribute('aria-current', 'true')
       reveal()
     }
-    if (state.volume !== previous.volume) get('volume').value = state.volume
-    if (state.ambienceVolume !== previous.ambienceVolume) {
-      get('ambienceVolume').value = state.ambienceVolume
-      get('ambiencePercent').value = Math.round(state.ambienceVolume * 100) + '%'
-    }
+    for (const key of volumes) if (state[key] !== previous[key]) syncVolume(key, state[key])
     if (playing !== previous.playing) {
       get('playMusic').textContent = playing ? '❚❚' : '▶'
       get('playMusic').setAttribute('aria-label', playing ? 'Pause music' : 'Play music')
     }
-    if (musicVolume !== previous.musicVolume)
-      for (const slider of sliders) slider.value = musicVolume
     if (muted !== previous.muted) get('mute').textContent = muted ? 'Unmute' : 'Mute'
     previous = state
   }
+
+  const shortcuts = { KeyM: 'mute', KeyL: 'torch' }
+  if (playlists.length) Object.assign(shortcuts, { KeyJ: 'prevMusic', KeyK: 'nextMusic', KeyN: 'nextMusic' })
   addEventListener('keydown', (e) => {
-    if (e.repeat || e.altKey || e.ctrlKey || e.metaKey) return
-    if (e.code === 'Escape') {
-      get('sheet').hidden = true
-      if (!drawer.hidden) {
-        show(false)
-        trigger.focus({ preventScroll: true })
-      }
+    if (e.defaultPrevented || e.repeat || e.altKey || e.ctrlKey || e.metaKey ||
+        document.querySelector('dialog[open]') || e.target.isContentEditable) return
+    if (e.code === 'Escape' && !drawer.hidden) {
+      show(false)
+      trigger.focus({ preventScroll: true })
     }
-    if (e.code === 'KeyM') get('mute').click()
-    if (e.code === 'KeyL') get('torch').click()
-    if (e.code === 'KeyN' && playlist.length) get('nextMusic').click()
+    if (shortcuts[e.code]) get(shortcuts[e.code]).click()
   })
   return get
 }

@@ -1,57 +1,13 @@
 ---
 name: aha3d-showcase-sound
-description: >-
-  Spatial audio for walkthroughs. Applies when a task involves HRTF, ConvolverNode
-  reverb, footsteps, articulated foley, natural ambience, long-form media or iPad Safari audio.
+description: Spatial audio for walkthroughs needing recording preparation, foley, ambience, sampled instruments, playlists, room acoustics or mobile playback recovery.
 ---
 
-# Sound design for a measured interior
+# Spatial audio
 
-## 1. Map audible events to physical sources
-
-Use the [parallel contract](../aha3d-realtime-showcase/SKILL.md#parallel-contract)
-for a new build or an isolated mix change. Read the locked run manifest.
-Trace each requested sound from a motion, gesture or time value to its source.
-Audit idle and running objects for subtle continuous or close-range sounds.
-Map each audible mechanism to its power or motion state.
-Associate windows and players with explicit room IDs, including sources
-outside walk polygons. Check the listener route at each acoustic threshold.
-
-**Done when:** each changed cue has a trigger, clip key and anchor or a defined
-nonspatial path. Send missing measurements to the coordinator before using them.
-
-## 2. Prepare the recordings
-
-For new assets follow [mastering and rights](references/sound_and_acoustics.md#mastering-and-rights).
-For a mix change reuse the staged media. Compare levels at matched distance
-before adjusting runtime gains. Keep long media URLs separate from short clips.
-
-**Done when:** each changed URL maps to a mastered recording with a rights entry,
-and every edited loop plays across its join without a click or level jump.
-
-## 3. Tune the affected signal paths
-
-Start at the source in [audio.js](scripts/runtime/audio.js). Load only the
-relevant acoustic notes.
-
-- For a moving source or a doorway, use [transmission](references/sound_and_acoustics.md#transmission).
-- For locomotion or object motion, use [contacts](references/sound_and_acoustics.md#contacts).
-- Anchor [real CC0 loops](references/sound_and_acoustics.md#object-presence) at the object.
-  Fade to silence by 2–3 m and coast down on power-off independently of media trim.
-- Load long media only on demand. Check pause, rapid navigation and isolated
-  volume control under [music and reverb](references/sound_and_acoustics.md#music-and-reverb).
-- For outdoor perspective, use [window perspective](references/sound_and_acoustics.md#window-perspective).
-
-**Done when:** the changed path responds to its driving event and the adjacent
-bus stays at its baseline. Check both endpoints and a moving transition.
-
-## 4. Exercise the affected playback path
-
-For unlock, recovery or decode changes, follow
-[Safari playback](references/sound_and_acoustics.md#safari-playback).
-Follow the [routine checks](../aha3d-realtime-showcase/references/integration_and_qa.md#verification)
-and [listen in place](references/sound_and_acoustics.md#lightweight-audio-check).
-Reserve Playwright for explicitly requested automated regression testing.
-
-**Done when:** the changed cue sounds as intended in the live viewer.
-Report changed paths, listener position and any untested device behavior.
+1. **Map** each changed source to a [physical anchor or bus](references/sound_and_acoustics.md#sources) in the locked manifest.
+   **Done when:** every cue has a trigger and a clip key, [instrument](references/sound_and_acoustics.md#instruments) or track URL, and each spatial source has an owning room.
+2. **Master** new recordings with [normalize_audio.py](scripts/normalize_audio.py) using the [media guide](references/sound_and_acoustics.md#mastering).
+   **Done when:** each new URL resolves to a staged file with rights evidence, and each decoded loop crosses two joins without a click or level jump.
+3. **Mix** the affected paths in [audio.js](scripts/runtime/audio.js). Use the [playback checks](references/sound_and_acoustics.md#playback) for transport and device changes.
+   **Done when:** the affected cue follows its trigger throughout onset, motion and release, unrelated buses retain their levels and the report identifies listener positions and untested devices.

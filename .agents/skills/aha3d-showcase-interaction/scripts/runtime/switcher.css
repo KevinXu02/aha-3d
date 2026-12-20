@@ -1,0 +1,65 @@
+dialog:is(.studio, .spaces, .tour) {
+  box-sizing: border-box; position: fixed; inset: 0; margin: 0; border: 0; padding: 0;
+  max-width: none; max-height: none; width: 100%; height: 100dvh;
+  background: transparent; color: #f2f0eb; overscroll-behavior: contain;
+  &::backdrop { background: transparent }
+  & h1, & h2 { margin: 0; font-weight: 550; line-height: 1.08; letter-spacing: -.035em }
+  & p { color: #f2f0ebcb; line-height: 1.55; text-wrap: pretty; margin: 10px 0 18px }
+  & button {
+    font: inherit; font-weight: 550; color: inherit; cursor: pointer;
+    border: 1px solid #f2f0eb38; background: #121214c9; border-radius: 6px;
+    min-height: 44px; padding: 8px 16px; touch-action: manipulation;
+    &:hover { background: #38383a }
+    &:focus-visible { outline: 2px solid #f2f0eb; outline-offset: 2px }
+    &:disabled { opacity: .45; cursor: default }
+    &[aria-pressed=true], &[autofocus] { background: #f2f0eb; color: #121214 }
+  }
+}
+.spaces {
+  & img { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #121214 }
+  & section {
+    position: relative; display: grid; grid-template-columns: 1fr 1fr; gap: 9vw; align-items: center;
+    box-sizing: border-box; min-height: 100%; background: linear-gradient(110deg, #121214f5, #12121466);
+    padding: max(8dvh,var(--top)) max(7vw,var(--right)) max(8dvh,var(--bottom)) max(7vw,var(--left));
+  }
+  & h1 { font-size: clamp(36px, 5vw, 76px); margin-bottom: 32px }
+  & h2 { font-size: clamp(28px, 3vw, 48px) }
+  & p { font-size: 17px; color: #f2f0eb; text-shadow: 0 1px 4px #121214 }
+  & [role=group] {
+    display: grid; gap: 10px;
+    & button { text-align: left; padding: 20px; font-size: 18px; backdrop-filter: blur(18px) }
+  }
+  @media (max-width: 720px) {
+    & section { grid-template-columns: 1fr; align-content: center; gap: 36px }
+    & [role=group] button { padding: 12px }
+  }
+}
+.tour[open], .studio[open] {
+  display: grid; text-align: center;
+  & section {
+    position: relative; justify-self: center; width: min(420px, 100% - var(--left) - var(--right));
+    box-sizing: border-box; padding: 18px; border-radius: 12px; border: 1px solid #f2f0eb38;
+    background: #121214e6; backdrop-filter: blur(18px); overflow: auto;
+  }
+}
+.tour[open] {
+  align-items: end;
+  &.above { align-items: start }
+  & section { margin: var(--top) 0 var(--bottom); max-height: 65dvh }
+  & svg {
+    width: 100%; height: min(17dvh, 140px); fill: none;
+    stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round;
+  }
+  & > div {
+    position: fixed; border-radius: 8px; border: 1px solid #f2f0eb;
+    box-shadow: 0 0 0 150vmax #121214ab, 0 0 20px #f2f0eb40;
+  }
+  &:has([hidden]) { background: #12121488; align-items: center }
+}
+body:has(.studio[open]) > :is(.glass, #stick, #dot) { visibility: hidden }
+.studio[open] {
+  grid-template-rows: 1fr auto; background: radial-gradient(ellipse, transparent 45%, #121214ad);
+  & > div { cursor: grab; touch-action: none }
+  & > div:active { cursor: grabbing }
+  & section { margin-bottom: var(--bottom); max-height: 40dvh }
+}

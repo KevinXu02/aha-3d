@@ -1,125 +1,38 @@
 # Sound and acoustics
 
-## Mastering and rights
+## Mastering
 
-Use real CC0 or public-domain recordings for every audible source, including two
-measured stereo impulse responses (IRs). Verify both the performance
-recording and the composition. Record filename, creator, source URL, rights
-evidence and edits in the run's `licenses.txt`. Keep masters outside `media/`.
-Stage compact mono point sources and both stereo WAV IRs. Trim foley onset silence
-and preserve transients. Measure integrated LUFS and true peak with FFmpeg,
-choose a common loudness per family, then run a second `loudnorm` pass with
-the measured I, TP, LRA, threshold and offset from the first pass. Use RMS and
-peak for contacts too short for LUFS gating. Keep each IR's natural envelope.
+Keep masters outside `media/`. Choose public-domain or licensed CC concert recordings. Verify the recording and composition separately. Credit each file, work, composer, performer or recordist, source URL, license with evidence and edits in `licenses.txt`.
 
-For continuous recordings, split at a stable interior point, put the tail first,
-and join the original end to the original start using `acrossfade=d=0.25`.
-The new wrap rejoins adjacent samples. Listen through at least two decoded wraps.
+Use FFmpeg on PATH. Trim leading silence on contacts and retain their transients. Match tracks at the default −17.5 LUFS. Choose mono for point sources and stereo for music and impulse responses.
 
-## Transmission
+```sh
+audio=skills/aha3d-showcase-sound/scripts/normalize_audio.py
+python3 "$audio" master track.wav media/track.mp3
+python3 "$audio" master motor.wav media/motor.opus --mono --loop
+python3 "$audio" ir media/room.wav --rt60 0.3
+```
 
-[The engine](../scripts/runtime/audio.js) updates listener position, forward and
-up from the camera. Moving anchors follow local group coordinates. Use an explicit
-`room` on sources outside the navigable area. A mono voice passes through HPF,
-LPF and gain into an inverse-distance HRTF panner. Tap foley after the panner for
-distance attenuation. See [music and reverb](#music-and-reverb) for media.
+## Sources
 
-Trace `paths` for the strongest route through loaded doors. Each door's actual
-opening drives gain and cutoff together, even during mid-swing reversal. An
-adjacent closed door passes about 30% at 900 Hz LPF, rising to 68% at 4.2 kHz.
-Two thresholds weight both openings and their product. HPF starts near 32 Hz
-and rises toward 80–130 Hz through partitions. Compare the settled filters on
-either side of a door, then listen for a smooth transition during motion.
+| Source | Manifest binding and listening position |
+| --- | --- |
+| Footsteps | Room `surface` and first matching `zones[].polygon` select `audio.clips` keys. Provide multiple takes and set `audio.stride` in metres (default 0.64). Compare a surface crossing with pushing against a wall. |
+| Contacts | Assign `clip`, `closeClip`, `stopClip` or seat `standClip` at the corresponding event. Use a local `anchor` relative to pivot or seated eye. Compare a latch against a footstep at equal distance. |
+| Mechanisms | A motor uses `loop`. For continuous sources set `audio.hums[]` with `room`, `position`, `clip` and `volume`. Approach and retreat with music muted. |
+| Ambience | Supply `room_tone`, `exterior_day` and `exterior_night` clip sets. For intermittent calls set `audio.ambience.accents` with `clip`, `fadeStart` and `fadeEnd`. Compare the window, room center and adjacent room during a door reversal. |
+| Reverb | Use short stereo `audio.ir` for contacts and keys and an orchestra room `audio.musicIr` for music, or omit for procedural responses. Set room `irSends` as [footsteps, other contacts], from [0.08, 0.11] in furnished spaces to [0.14, 0.15] in bare corridors. |
 
-## Contacts
+## Instruments
 
-Use actual horizontal stride displacement. Place the contact just above the
-room floor and sample the foot position against measured surface zones. Keep
-four to five takes per surface. The felt-slipper targets are 220 Hz low-pass on
-`hard` wood and 170 Hz on `soft` rugs, with quieter rug gain, small rate variation
-and no consecutive repeat when multiple takes exist. Compare walking with
-pushing against a wall and sitting still.
+Map each `audio.instruments` ID to recordings `{midi, url, preload}`. Space roots a minor third apart for at most one semitone of shift. For Salamander Grand Piano (Alexander Holm, CC BY 3.0) use MIDI 21–108, A0–C8. Mark central roots `preload: true` for first unlocked room entry.
 
-Assign latch and hinge recordings to doors, panel sounds to cabinets, slide and
-end-stop recordings to drawers, clicks to switches, bearing sounds to chair
-swivels and upholstery compression/release to seating. Use local `anchor`
-offsets at the audible contact. Check one impulse per action and silence at rest.
+[Key props](../../aha3d-showcase-interaction/references/controls_and_hud.md#props) sustain for 1.15 s. For held input call `sound.note(prop, velocity, true)` and pass the resolved voice to `sound.release` on release. Compare soft and firm attacks and listen for a smooth fade on the seventeenth note.
 
-Choose close-miked real CC0 recordings with little room tail. At matched distance,
-use soft indoor footsteps as the listening reference. Aim for a seating settle
-around −3 dB, a quiet wooden latch at or below step level with a softer swing,
-muted cabinet and drawer slides around −5 dB, and tiny, crisp switch clicks.
+## Playback
 
-Set each room's `irSends` to [footsteps, foley] by furnishing and absorption.
-Start with [0.08, 0.11] for soft, furnished spaces, [0.10, 0.12] for furnished
-hard floors and [0.14, 0.15] for bare hard corridors. Walk across thresholds
-during a sustained slide. Check that both sends ease toward the listener room's
-values with an 80 ms time constant through the low-passed domestic IR.
+Set `audio.playlists[]` with `id`, `title` and `tracks[]` of `{title,url}`. Position `audio.player` by `room`, `position` and `motor` clip. Use a `player` prop for transport and a `tape` prop with `playlist` ID for selection.
 
-## Object presence
+For a combined site serve shared tracks once from `../assets/audio/*.mp3` and include their credits in each scene. Check the 18 kHz cutoff in the player room, motor gain below 0.03 and the change through an adjoining door.
 
-Listen for plausible idle and running sounds from playback drives, fans, clocks,
-refrigerators, radiators, aquarium pumps and electrical ballasts. Give each
-audible source a quiet, seamless real CC0 loop at its physical anchor. Use
-`detail: true` for smooth falloff from 0.6 m to silence around 2.5 m.
-Follow the active state, fading on shutdown and tracking speed in gain and
-pitch as rotating parts coast down. Mute media alone, approach and retreat,
-then switch off the object. Only distance and object state should change its
-level at a fixed master setting and door opening.
-
-## Music and reverb
-
-Keep long-form media (multi-track players, radio programs and background
-shows) in `audio.playlist`, separate from preloaded clips. Verify zero long-media
-requests at startup and unlock. Fetch and decode only on play, resume at the
-paused offset and advance on end. On rapid navigation cancel obsolete queued
-decodes and discard stale results so only the latest selection starts.
-
-Use separate stereo convolvers with local WAVs in the manifest:
-
-- `audio.ir` supplies a short domestic room (~0.3 s) for footsteps and foley.
-  Keep mechanical detail tight (send 0.04).
-- `audio.musicIr` supplies a spacious room or salon (RT60 ≈ 0.85–1.25 s).
-  Split media after its volume trim (reference 0.8), cross-room filters and
-  transmission gain, **before** the HRTF panner. Pan the direct signal at the
-  player. Feed the other branch through 24 ms pre-delay and a warm high shelf
-  into the dedicated stereo convolver so diffuse sound fills the room.
-
-Keep media trim independent of ambience and contacts. Master mute preserves
-the selected level (default 0.72).
-
-## Window perspective
-
-After unlock, route quiet nonspatial `room_tone` and staggered HRTF window
-loops through `ambienceGain` into master. Crossfade restrained, chirp-free
-`exterior_day` and `exterior_night` beds. For closed double glazing, roll the
-low-pass cutoff from 1050 to 750 Hz with distance in-room and from 420 to
-660 Hz as intervening doors open.
-
-For sparse detail, point `audio.ambience.accents.clip` at short real CC0
-takes. Schedule one distant call every 9–18 s at a randomly chosen pane,
-upstream of glass, door transmission and ambience trim. Use normalized
-`fadeStart` and `fadeEnd` to fade even an active call to zero by afternoon.
-Omit accents for beds alone.
-
-Sweep Ambience from silence to full. Confirm media, footsteps and foley stay
-constant and master mute preserves the chosen trim.
-
-## Safari playback
-
-Set `navigator.audioSession.type = 'playback'` where available. Fall back to a
-silent inline `<audio playsinline>` gesture on older touch browsers. Capture
-`touchstart`, `touchend`, `click`, `pointerdown`, `pointerup` and `keydown`
-synchronously. Resume and prime one silent sample before asynchronous work.
-Recover visible suspended or interrupted contexts on statechange and
-visibilitychange. Bound the priority decode queue to two jobs on touch and
-four on desktop. Pass `buf.slice(0)` to decodeAudioData to isolate ownership.
-On hardware, try first touch, background return and a second gesture after
-interruption. Confirm the context runs and audible playback resumes.
-
-## Lightweight audio check
-
-Listen to the changed cue in the live viewer. For music, turn away from the
-player and listen for a localized direct signal and a diffuse stereo tail.
-Follow the [routine checks](../../aha3d-realtime-showcase/references/integration_and_qa.md#verification).
-Use Playwright only for explicitly requested automated regression testing.
+Expect zero audio requests before the first gesture and tracks only on demand after unlock. Pause, resume and switch rapidly between sets. Listen for only the last selection, with localized direct sound and a diffuse stereo tail when turning away. On mobile Safari check first touch, background return and the next gesture after interruption.

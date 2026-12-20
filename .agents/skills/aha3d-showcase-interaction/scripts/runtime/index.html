@@ -1,103 +1,53 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-    <link rel="icon" href="data:," />
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="./style.css">
+    <link rel="stylesheet" href="./switcher.css">
     <title>Interior walkthrough</title>
-    <style>
-      :root {
-        --left: max(14px,env(safe-area-inset-left));
-        --right: max(14px,env(safe-area-inset-right));
-        --top: max(14px,env(safe-area-inset-top));
-        --bottom: max(18px,env(safe-area-inset-bottom));
-      }
-      body {
-        margin:0; overflow:hidden; background:#17191d; color:white; font:14px system-ui;
-        overscroll-behavior:none; -webkit-user-select:none; user-select:none; -webkit-touch-callout:none;
-      }
-      html,body { height:100% }
-      canvas { width:100vw; height:100%; display:block }
-      [hidden] { display:none !important }
-      canvas, input, button { touch-action:none }
-      button,input { cursor:pointer; color:inherit; accent-color:#f7d79e }
-      button { background:none; border:0; padding:8px; min-height:40px; font:inherit }
-      button:hover { background:#ffffff15; border-radius:18px }
-      .glass,#stick {
-        position:fixed; border-radius:22px; background:#151a2099; border:1px solid #ffffff2b;
-        -webkit-backdrop-filter:blur(15px); backdrop-filter:blur(15px);
-      }
-      nav { top:var(--top); padding:3px 8px; display:flex; align-items:center; gap:3px }
-      #quick,#sheet { right:var(--right) }
-      #nowPlaying { left:var(--left) }
-      #playlistToggle { display:flex; align-items:center; min-width:0; gap:5px }
-      #playlistToggle span { pointer-events:none }
-      #playlistToggle::after { content:'⌄'; color:#f7d79e }
-      #playlistToggle[aria-expanded=true]::after { transform:rotate(180deg) }
-      #playlist {
-        position:absolute; top:calc(100% + 8px); left:0; width:100%;
-        max-height:min(52vh, 380px); overflow-y:auto; overscroll-behavior:contain;
-      }
-      #playlist,#playlist button { touch-action:pan-y }
-      #playlist button { display:block; width:100%; text-align:left; padding:10px 16px; overflow-wrap:anywhere }
-      #playlist [aria-current] { background:#ffffff20; color:#f7d79e }
-      #ambiencePercent { margin-right:auto; color:#f7d79e }
-      #picker { max-width:48% }
-      #piece { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; max-width:15vw }
-      #pillVolume { width:clamp(72px,12vw,120px) }
-      #time { width:clamp(88px,17vw,180px); margin-top:12px }
-      .cycle { position:relative }
-      .cycle:before { content:'Sunset'; position:absolute; top:-2px; left:50%; transform:translateX(-50%); font-size:10px; pointer-events:none }
-      #sheet { top:calc(var(--top) + 56px); padding:14px; max-height:55vh; overflow:auto; z-index:1 }
-      label { display:flex; justify-content:space-between; padding:6px; gap:8px }
-      #keys,#action,#load { left:50%; transform:translateX(-50%); bottom:var(--bottom); padding:10px 16px }
-      #keys,#dot,#load,#stick { pointer-events:none }
-      #action { bottom:calc(80px + var(--bottom)) }
-      #load { bottom:50% }
-      #stick,#torch { bottom:var(--bottom); display:none }
-      #stick { left:var(--left); width:90px; height:90px; border-radius:50%; opacity:.5 }
-      #stick.active { left:0; top:0; width:var(--diameter); height:var(--diameter); opacity:1 }
-      #nub { position:absolute; inset:32%; border-radius:50%; background:#ffffff77 }
-      #torch { right:var(--right); padding:16px }
-      #dot { position:fixed; left:50%; top:50%; transform:translate(-50%,-50%) }
-      .touch #stick,.touch #torch { display:block }
-      .touch #keys,.touch small { display:none }
-      @media(max-width:860px) {
-        #nowPlaying { top:calc(var(--top) + 54px); max-width:calc(100% - var(--left) - var(--right) - 18px) }
-        #keys { display:none }
-      }
-    </style>
   </head>
   <body>
-    <canvas tabindex="-1"></canvas>
+    <canvas id="room" tabindex="-1" aria-label="Room view"></canvas>
     <nav id="quick" class="glass" aria-label="Quick settings">
-      <small>Q</small>☀
-      <span class="cycle"><input id="time" aria-label="Day through Sunset to Night" type="range" min="0" max="1" step=".001"></span>
-      ☾<small>E</small>
-      <button id="mute">Mute</button><button id="menu" aria-controls="sheet">Menu</button>
+      <kbd>Q</kbd>☀
+      <input id="time" aria-label="Day through sunset to night" aria-keyshortcuts="Q E" type="range" min="0" max="1" step=".001">
+      ☾<kbd>E</kbd>
+      <button id="mute" aria-keyshortcuts="M">Mute</button>
+      <button id="menu" aria-controls="sheet" aria-haspopup="dialog">Menu</button>
     </nav>
-    <nav id="nowPlaying" class="glass" aria-label="Now Playing">
-      <button id="playlistToggle" aria-controls="playlist" aria-expanded="false"><span id="piece"></span></button>
-      <div id="playlist" class="glass" role="group" aria-label="Playlist" hidden></div>
-      <button id="prevMusic" aria-label="Previous track">◀◀</button>
+    <nav id="nowPlaying" class="glass" aria-label="Now playing" hidden>
+      <button id="playlistToggle" aria-controls="playlist" aria-expanded="false"><span id="piece" aria-live="polite"></span></button>
+      <div id="playlist" role="group" aria-label="Playlist" hidden></div>
+      <button id="prevMusic" aria-label="Previous track" aria-keyshortcuts="J" title="Previous (J)">◀◀</button>
       <button id="playMusic" aria-label="Play music">▶</button>
-      <button id="nextMusic" aria-label="Next track">▶▶</button>
+      <button id="nextMusic" aria-label="Next track" aria-keyshortcuts="K N" title="Next (K or N)">▶▶</button>
       <input id="pillVolume" aria-label="Music volume" type="range" min="0" max="1" step=".01">
     </nav>
-    <section class="glass" id="sheet" aria-label="Room settings" hidden>
-      <label>Sound Volume<input type="range" id="volume" min="0" max="1" step=".01"></label>
-      <label>Ambience <output id="ambiencePercent" for="ambienceVolume"></output><input aria-label="Ambience" type="range" id="ambienceVolume" min="0" max="1" step=".01"></label>
-      <label>Track<select id="picker"></select></label>
-      <label>Media Volume<input type="range" id="musicVolume" min="0" max="1" step=".01"></label>
+    <dialog class="glass" id="sheet" aria-labelledby="settingsTitle">
+      <form method="dialog"><h1 id="settingsTitle">Settings</h1><button autofocus>Resume</button></form>
+      <button hidden id="scenes">Scenes</button>
+      <button hidden id="guide">Walkthrough</button>
+      <label for="quality">Quality <output id="tier" for="quality"></output>
+        <select id="quality"><option>Auto</option><option>Low</option><option>Medium</option><option>High</option><option>Ultra</option></select>
+      </label>
+      <label>Contact AO<input type="checkbox" id="gtao"></label>
+      <label>Bloom<input type="checkbox" id="bloom"></label>
       <label>Grain<input type="range" id="grain" min="0" max=".06" step=".001"></label>
       <label>Vignette<input type="range" id="vignette" min="0" max=".8" step=".01"></label>
-      <label>Contact AO<input type="checkbox" id="gtao"></label>
       <button id="auto">Automatic lights</button>
-    </section>
-    <div class="glass" id="keys">Click to walk · WASD Move · F Use · Space Stand · L Light · M Mute · N Next · Esc Cursor</div>
-    <div id="dot">·</div><button id="action" class="glass" hidden></button>
-    <div id="stick"><div id="nub"></div></div><button id="torch" class="glass">Light</button>
-    <div id="load" class="glass">Loading…</div>
+      <hr>
+      <label>Tape<select id="tape"></select></label>
+      <label>Track<select id="picker"></select></label>
+      <label for="volume">Master <output for="volume"></output><input type="range" id="volume" min="0" max="1" step=".01"></label>
+      <label for="musicVolume">Music <output for="musicVolume"></output><input type="range" id="musicVolume" min="0" max="1" step=".01"></label>
+      <label for="ambienceVolume">Ambience <output for="ambienceVolume"></output><input type="range" id="ambienceVolume" min="0" max="1" step=".01"></label>
+    </dialog>
+    <div class="glass" id="keys">Click to walk · WASD Move · F Use · Space Stand · Q/E Time · L Light · M Mute <span id="trackKeys">· J Previous · K/N Next </span>· Esc Cursor</div>
+    <div id="dot"></div><button id="action" class="glass" hidden></button>
+    <div id="stick"><div id="nub"></div></div><button id="torch" class="glass" aria-keyshortcuts="L">Light</button>
+    <div id="load" class="glass" role="status">Loading…</div>
     <script type="module" src="./app.js"></script>
   </body>
 </html>

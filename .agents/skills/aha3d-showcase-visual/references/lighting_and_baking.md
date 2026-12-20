@@ -1,170 +1,50 @@
 # Lighting and baking
 
-## Geometry and bulbs
+## Geometry
 
-Split doors, drawer boxes, cabinet leaves, switches and swivels before joining
-static meshes. Give openable bays lined backs, returns and solid hinge blocks.
-Overlap hidden joints by 8–12 mm. Inspect each exposed cavity from below and
-at eye level with daylight behind it. Keep detailed cloth folds intact.
+Inventory every light and fixture in the source `appearance` scene first, including ceiling-fan light kits, wall sconces, table, desk and floor lamps, and recessed downlights. For each switched group in `fixtures[]`, list the authored `lights`, preserve their exact positions and visible emitter meshes, and bind the meshes’ unique material names in `emitters`.
 
-Match each lit pool to a visible, mounted fixture. Align the bulb to its measured
-socket-to-rim axis. The [bulb audit](../scripts/bake/audit_bulbs.py) reports
-nearest evaluated shade triangle minus bounding radius, recess from the rim,
-axial depth and four radial enclosure rays in `bulb_audit.json`. Keep all three
-distances positive with room for export quantization and all four rays enclosed.
-Inspect irregular shades directly. Place the specular fill near the opening.
+Add a fixture only in one of these cases. Record the fixture ID, room and reason for each addition.
 
-## Props in baked rooms
+1. The reconstructed room has no usable authored fixture. Identify what is missing or why the source lighting is unworkable.
+2. The space is a newly synthesized connecting hall or corridor absent from the source reconstruction.
 
-When adding or upgrading desk hardware, cabinet contents or wardrobe items:
+Remove duplicate or obsolete overhead fittings, lights and shadow casters. Repair residual AO footprints at their former positions before baking.
 
-1. In the working room `.blend`, delete every replaced object, instance and
-   joined mesh fragment before export. Remove obsolete shadow casters too.
-2. Batch and optimize prop GLBs **before** baking: decimate over-subdivided
-   cloth or foliage sensibly and merge static sub-meshes by material or vertex
-   color (aim for ≤15 draw calls per prop pack, keeping interactive pivots and
-   per-container culling groups separate).
-3. Pack non-overlapping UV2 (`TEXCOORD_1`) for the new props with the room.
-   Discard stale passes on affected atlases, including former shadow receivers.
-4. **Open enclosures before baking interior props**: for items inside cabinets,
-   drawers or wardrobes, open hinged doors ~90° and pull drawers out ~80%
-   (moving drawer props with the drawer) in the bake copy before running Cycles
-   GPU + OIDN. Baking behind closed doors blocks room light and turns interior
-   props pitch black. Check UV-island mean luminance in Python right after baking.
-5. Re-bake irradiance for **both** the props and supporting surfaces (tabletop,
-   shelves, cabinet interior) under the room's actual daylight and fixture passes.
-6. Bind both sets of fresh maps to the same [linear lightmap shader](#linear-composition)
-   with a shared `customProgramCacheKey()`, cull enclosed prop groups whenever
-   their door/drawer `value <= 0.005`, and exclude interior props from planar
-   reflections. Export only the updated geometry with its matching maps.
+Realize instances and localize materials. The [exporter](../scripts/bake/extract_and_pack_uv2.py) uses the active render UV for TEXCOORD_0. Keep patterned fabrics on their native UV0 base-color texture. Compare generated coordinates and nested shader groups against the source.
 
-## Bake stages
+For separate [prop batches](../scripts/bake/batch_and_decimate_props.py) set room `propPacks[]` with a unique atlas `id`, source `objects` and a decimation `ratio` chosen for the closest inspection distance. Keep pivot groups distinct. Check UV coverage on narrow or angled props. Separate packs use bounding boxes to avoid long convex packing times on small sets of charts. Set room `preserveAtlas: true` only when **every** remaining room mesh has an existing second UV layer named `LightUV`. This preserves chart coordinates. Recompute lighting on altered supports and props together.
 
-Use the [visual build command](../../aha3d-realtime-showcase/scripts/README.md#visual-build)
-for an isolated run. The following notes explain its outputs.
+For a fresh atlas, use room `trim` to map dense flat surfaces, cloth and wires by object name to retained triangle ratios. Leave curved hero props intact. Set room `lod` to a proxy ratio such as 0.18. The [tier exporter](../scripts/bake/export_lod.mjs) retains vertex UVs from the same pack for both levels. Compare silhouettes and chart edges at the swap.
 
-The [exporter](../scripts/bake/extract_and_pack_uv2.py) keeps active render UVs
-in TEXCOORD_0 and packs LightUV into TEXCOORD_1 across the full room, including
-articulated props. Confirm non-overlapping islands with 3–5 texels of gutter
-and aim for 150–180 px/m on prominent walls. Check small props for missing
-texels and dark seams after mipmapping. A changed chart invalidates every pass
-on its atlas. For complex node groups compare the unlit export to source views.
+For [wall art](../scripts/bake/audit_zfight.py) supply `artwork[]` with `id`, `room`, planar `walls`, front `prints` and optional `mount` and `glazing` object lists. Review `zfight_audit.json`. Remove opposing print backs and move each assembly together for at least 8 mm wall clearance.
 
-The [Cycles baker](../scripts/bake/bake_lightmaps.py) uses temporary material
-copies and the [shared pass list](../scripts/bake/common.py). Start with a
-4096-square atlas for detailed rooms. Scale samples by noise in shadowed areas.
+For [recessed lights](../scripts/bake/downlights.py) cut 128 mm ceiling openings before packing. Set room `downlights[]` with world `centers` and source material names `bezel`, `baffle` and satin `lens`. Include the lens in fixture `emitters`. Use a fresh atlas.
 
-| Pass | Starting samples | Isolation |
-| --- | ---: | --- |
-| Base | 1 | Unlit reflectance through emission |
-| Day | 256–512 | Diffuse sky and window illumination, four diffuse bounces, moving sun excluded |
-| AO | 96–160 | Short-range contact, measured in metres |
-| Fixture | 144–256 | One group at its visible position, dark world |
-| Spill | 144–256 | Same isolated group on the receiving atlas with only the designated leaf hidden |
+For fixture `bulbs[]`, supply evaluated source `bulb` and `shade` names plus world `socket` and `rim` centers. In [the bulb audit](../scripts/bake/audit_bulbs.py) look for positive clearance, recess and axial depth with all four radial rays enclosed. Use an empty list for bare lights.
 
-Use GPU Cycles for production. Set `OIDN_LIB` for the
-[encoder](../scripts/bake/denoise_and_encode.py). It dilates valid borders,
-denoises linear irradiance with OIDN, blends raw detail back on plaster and
-smooths variance within connected plaster regions. Contact AO enters once
-during encoding. Inspect hot spots in the reported clipped fraction and raise
-the shared range before re-encoding if necessary. Keep base WebP in sRGB and
-irradiance WebP in non-color space. Re-bake changed fixtures and all their
-receivers together, including spill through adjoining portals.
+## Enclosures
 
-## Linear composition
+Bake cavity GI/AO in Cycles for newly modeled openable cabinet and appliance interiors and all items stocked inside. Never leave either as flat, unbaked `nativePBR`. For metallic hero props (`metalness > 0.7`), combine cavity AO with balanced HDR PMREM reflections to avoid diffuse washout.
 
-[Lighting](../scripts/runtime/lighting.js) decodes each map as
-`range × sample²`. Sum daylight tinted by the sky and isolated fixture maps
-weighted by damped power, then multiply the result by diffuse albedo once.
-The same power drives emissive glass and a specular-only point contribution.
-For spill, multiply by live door openness. Verify that a closed leaf removes
-the adjacent bounce and an unrelated switch retains its previous setting.
+For [six-face clearance](../scripts/bake/measure_cavity_clearance.py) set top-level `cavities[]` with `id`, `room`, source `walls` including the closed door, `insert` object names, a world `center` inside the cavity and `clearance` in metres. Use optional world directions `front` and `up` to seed the fit on rotated inserts. Allow 6 mm for fitted parts. Check lined returns and hinge blocks for daylight leaks.
 
-[Time](../scripts/runtime/time.js) interpolates in linear color. At sunset a
-low honey-colored sun contrasts with cool shadow GI and a gentle practical
-ramp. At night leave enough sky fill to recognize a doorway with lamps off.
-Use the Evening automatic level as rated manual ON (default 0.88). Toggle
-from the target, independent of fade progress. OFF holds zero. On reactivation
-restore Auto (null override) when current auto ≥ 0.1, otherwise use rated ON.
-At fixed time and pose, compare settled luminance before OFF and after ON.
-Expect zero difference for an auto-lit lamp, including mid-ramp. Check a dim
-daytime fixture against rated ON. Auto clears all manual overrides.
-Project direct sun through outward-facing measured apertures. Invalidate shadow
-maps on solar, caster or residency changes. Fit the shadow volume to the walk.
+Room `enclosures[]` use `open` to map each prop ID to its normalized bake pose and `interior` to identify the source meshes lit in that pose. Start with full hinge travel and 0.8 drawer travel. Keep the visible fronts out of the interior list. For runtime visibility see the [threshold diagnostic](../../aha3d-showcase-perf/references/perf_audit_and_budgets.md#runtime-diagnostics).
 
-## Exterior and reflections
+## Lightmaps
 
-Check each outward normal against an interior point. Preserve glazing and
-trim around a clear aperture. The template projects a sky gradient and distant
-facade at each window. For a measured outlook replace the procedural backdrop
-with batched roofs, facades and foliage at varied depths outside all room
-footprints. Check parallax from both edges of each opening and couple sky,
-haze and illuminated windows to the same time curve.
+- **UV2.** Set square `size` and `gutter` in pixels. Allow at least four pixels between charts. Aim for 150–180 px/m on prominent walls. Room `plaster` lists source materials for smoothing.
+- **Cycles.** The [defaults](../scripts/bake/common.py) use 10 diffuse and 12 total bounces, indirect clamp 8, 512 day samples and 256 for AO, fixtures and spill. Set `aoDistance` in metres. Use a diffuse sky without a solar disk. For windowless passages set room `dayOpen` to door IDs and opening fractions for natural daylight falloff.
+- **Encoding.** Check [the encoder](../scripts/bake/denoise_and_encode.py) coverage against actual chart occupancy and inspect clipped fractions per map. Raise the shared linear `range` and re-encode if hot spots clip. Check dark interior charts for black patches and seams. The guides and AO are intermediate passes. Upload the lossless `day` WebP and the `base` WebP as uncompressed GPU textures to avoid BC7 4×4 chroma banding on smooth ceilings, white cabinets and doors. GI includes contact AO. Set `bakePreset: "cavity"` for a lossless base map and minimum sample counts.
 
-[Probe capture](../scripts/bake/capture_hdr_probe.py) writes an equirectangular
-HDR and room box per receiver. Choose an unobstructed probe near eye level.
-Inspect reflections near walls and thresholds. The shader intersects reflected
-rays with the room box and blends the adjacent PMREM near an opening according
-to leaf angle. Use one panorama resolution across the connected set.
+## Display
 
-### Flat glossy screens and mirrors
-
-Reflect the eye, forward and up vectors across the measured plane. Submit
-the pass only for a front-side eye inside the room bounds and a reflector
-box intersecting the main view frustum. Hide the surface during the pass.
-Transform the plane into mirror-camera space and apply Lengyel oblique
-near-plane clipping with a small bias toward the room. Keep GPU clipping
-and frustum culling enabled. Check for wall leaks at grazing angles.
-
-Render to a WebGLRenderTarget (768×432 at 4× MSAA on desktop, 384×216 at
-2× on touch, capped by device support). Project the resolved texture onto
-the surface. For anti-glare glass, first run a separable 13-tap Gaussian
-horizontally then vertically through half-resolution ping-pong targets.
-Use a dark, subtle Fresnel response and reduce reflection as emission rises.
-Inspect diagonal edges in motion and both screen power states.
-
-## Render pipeline
-
-[Renderer](../scripts/runtime/renderer.js) resolves WebGL2 hardware MSAA on
-linear half-float color, applies optional GTAO then restrained bloom and
-finishes with AgX, sRGB output and adjustable grain and vignette. This keeps
-fine texture detail free of post-process antialiasing blur.
-
-Contact AO targets small seams and moving props. The depth/normal pass hides
-transparent and transmissive meshes, exterior panels, particles and lines,
-then restores only previously visible objects. Compare matched AO-off/on
-crops. Aim for under 1% luminance change on flat plaster and 4–11% darkening
-at contacts. Tune the short world radius and Poisson denoiser together.
-
-| Setting | Desktop | Touch including landscape tablets |
-| --- | --- | --- |
-| Hardware samples | 4× where supported | Exact RGBA16F 2× support or off |
-| Pixel budget | Manifest budget, DPR up to 2 | ≤960,000 px, DPR up to 1.5 |
-| GTAO | On, 16 samples | Off by default, half resolution and 8 samples on demand |
-| Sun shadow side | 2048 | 1024 |
-| Anisotropy | Up to 16 | Up to 4 |
-
-Detect iPadOS via `MacIntel` with `maxTouchPoints > 1` as well as mobile
-user agents and coarse pointers. Debounce touch resize by 160 ms and let
-animation frames pace rendering without per-frame `gl.flush()` or manual GPU
-fence frame-skipping. Stagger `initTexture()` uploads across frames for streamed
-lightmaps and embedded PBR textures, and warm up newly loaded rooms with
-`compileAsync` before revealing them to prevent 1% low shader-compile spikes.
-
-Default the Quality selector to **`Auto`**: classify hardware on startup (GPU
-renderer, DPR, viewport pixels, cores, memory, touch) into pixel-budget-capped
-tiers (`Low` ~0.85M px, `Medium` ~1.45M px, `High` ~2.2M px, `Ultra` ~3.3M px)
-so 4K/Retina displays never overload MSAA/GTAO. Run a rolling 2 s EMA + P95
-hysteresis guard (≥2.5 s downgrade cooldown, ≥6 s upgrade cooldown) that steps
-render resolution scale down first (`100% → 85% → 72% → 62%`) before dropping
-heavy passes (planar reflection, GTAO, MSAA/bloom), while displaying active
-tier/resolution in Settings and letting users lock any manual tier.
-
-For touch, reserve resident half-float PMREMs first, then distribute the
-remaining 136 MB texture budget across rooms. The fitter caps base, daylight
-and secondary/detail maps before upload and scales them together if needed.
-Read `view.textureBytes()` after streaming. This estimates surface mip chains
-and probes only. Account separately for framebuffers, shadows and geometry.
-Reduce probe width for large room sets and regroup synchronized fixtures
-if shader sampler limits are tight. Inspect real tablet playback for memory
-pressure and orientation changes.
+- **Afternoon (0%).** Match available daytime photos (display luma `|Δp50| ≤ 8`). Clip ≤0.15% white (`Y > 254.9`). Keep windowless corridors unlit (`auto = 0`) with natural doorway falloff.
+- **Golden hour (50%).** Keep sunset shadow GI gently warm-neutral (default `[0.477, 0.424, 0.364]`, preventing blue ceilings in rooms facing away from the sun as well as muddy brown casts). On shaded neutral walls and ceilings keep `|R − B| ≤ 32` in 8-bit sRGB. Reserve strong amber gold (`[1, 0.74, 0.40]`, 12°–16°) for sun shafts and the exterior horizon. Cap automatic lamps at 0.28 and white clipping at 0.15%.
+- **Evening (100%).** Tune fixture `gain` for warm [room medians](../../aha3d-realtime-showcase/references/integration_and_qa.md#verification) with ≤12 points of spread across all rooms, 0% white clipping and clear night views. Compare automatic power before OFF with manual power after ON, then spill across the door swing.
+- **Manual switches.** Scale GI and point lights by `0.24 + 0.76 * smoothstep(0, 1, t)` of Evening power (`0.88 × gain`, default gain 1). Keep emitter glow independent of that scale and check visible OFF/ON changes at all three times.
+- **Moving props.** Set prop `dynamicLift: true` for [lighting](../scripts/runtime/lighting.js) to drive `uDynamicLift = smoothstep(0, 0.25, displacement)` in metres.
+  Blend exact baked `LightUV` at rest into room HDR PMREM irradiance and active fixtures under the live [sun](../scripts/runtime/time.js). Reuse the same pass and probe.
+- **Windows.** Set `center`, horizontal outward unit `normal` and `size` as width and height. List clear glass and artwork glazing in `transmissive` for single-pass Fresnel transparency. Remove opaque backing panels and confirm exterior visibility by day and night. Set `exterior` to a GLB under `assets/ui/` for an optional outlook toggled by X. Check parallax from both edges of the opening.
+- **Reflections.** Place each room `probe` at an unobstructed eye-level point. Use a common `probeWidth` for [HDR capture](../scripts/bake/capture_hdr_probe.py). For [planar mirrors](../scripts/runtime/reflection.js) use room `mirrors[]` with the window fields, an inward normal, optional `color`, `reflectance` from 0 to 1 and a `blur` radius in pixels. Check grazing angles for clipping and verify that turning in place reuses the capture.
+- **Renderer choice.** The [renderer](../scripts/runtime/renderer.js) uses WebGL2. Three r180's GTAOPass depends on GLSL ShaderMaterial and WebGL render targets. WebGPURenderer's WebGL2 backend still requires a port of that pass and the room lighting hooks to nodes.

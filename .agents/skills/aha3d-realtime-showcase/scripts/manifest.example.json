@@ -1,16 +1,17 @@
 {
-  "_notes": "Replace all example identifiers and measurements. World positions are Y-up metres, floor polygons are XZ, angles are radians. Only collection, objects, lights, emitters, plaster, bulb and shade refer to source names.",
+  "_notes": "Replace all example identifiers and measurements. World positions are Y-up metres, floor polygons are XZ, angles are radians.",
   "_size": "Atlas side and gutter in pixels. Share the same linear range between encoding and playback.",
+  "bakePreset": "cavity",
   "size": 2048,
-  "gutter": 4,
+  "gutter": 5,
   "range": 4,
   "aoDistance": 0.32,
   "samples": {
     "base": 1,
-    "day": 256,
-    "ao": 64,
-    "fixtures": 128,
-    "spill": 128,
+    "day": 512,
+    "ao": 256,
+    "fixtures": 256,
+    "spill": 256,
     "probe": 64
   },
   "day": {
@@ -22,6 +23,8 @@
   "start": [0, 1.62, 1],
   "eye": 1.62,
   "time": 0.3,
+  "quality": "Auto",
+  "scenes": [],
   "pixelBudget": 5000000,
   "_rooms": "Walk polygons already include player clearance. Only geometry receives each room transform.",
   "rooms": [
@@ -44,6 +47,9 @@
           "normal": [0, 0, -1],
           "size": [2, 1.6]
         }
+      ],
+      "enclosures": [
+        {"open": {"cabinet": 1}, "interior": ["CassetteA"], "threshold": 0.005}
       ],
       "plaster": ["FinishA"],
       "irSends": [0.08, 0.11],
@@ -140,6 +146,24 @@
       "loop": "spin"
     },
     {
+      "id": "cabinet",
+      "room": "room_a",
+      "kind": "cabinet",
+      "objects": ["PanelA"],
+      "pivot": [-0.4, 0.7, -1.6],
+      "angle": -1.57,
+      "clip": "move"
+    },
+    {
+      "id": "tape",
+      "room": "room_a",
+      "kind": "inspect",
+      "title": "Cassette",
+      "playlist": "mix",
+      "objects": ["CassetteA"],
+      "pivot": [0, 0.75, -1.8]
+    },
+    {
       "id": "deck",
       "room": "room_a",
       "kind": "player",
@@ -161,9 +185,17 @@
   ],
   "_audio": "Supply real local recordings in media/. Surface names refer to clip keys.",
   "audio": {
-    "playlist": [
-      {"title": "Track 1", "url": "assets/audio/track1.mp3"},
-      {"title": "Track 2", "url": "assets/audio/track2.mp3"}
+    "playlists": [
+      {"id": "mix", "title": "Mix", "tracks": [
+        {"title": "Track 1", "url": "assets/audio/track1.mp3"},
+        {"title": "Track 2", "url": "assets/audio/track2.mp3"}
+      ]},
+      {"id": "session", "title": "Session", "tracks": [
+        {"title": "Track 3", "url": "assets/audio/track3.mp3"}
+      ]}
+    ],
+    "hums": [
+      {"room": "room_b", "position": [4, 1, 1], "clip": "detail", "volume": 0.08}
     ],
     "player": {"room": "room_a", "position": [-1, 0.9, -1.5], "motor": "detail"},
     "musicVolume": 0.8,
@@ -196,11 +228,15 @@
         "to": [2.6, 1.62, 0]
       }
     ],
+    "rooms": {
+      "room_a": {"position": [0, 1.62, 1], "yaw": 0, "pitch": 0, "shadow": [0.1, 0.45, 0.05, 0.05]},
+      "room_b": {"position": [4, 1.62, 1], "yaw": 0, "pitch": 0, "shadow": [0.4, 0.4, 0.1, 0.1]}
+    },
     "views": {
       "f1": {
         "position": [0, 1.62, 1],
         "yaw": 0,
-        "pitch": -0.4
+        "pitch": 0.66
       }
     },
     "audio": {

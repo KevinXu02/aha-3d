@@ -1,6 +1,10 @@
 import * as T from 'three'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js'
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js'
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
+import { adaptiveQuality } from '../../../aha3d-showcase-perf/scripts/runtime/adaptive_quality.js'
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js'
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js'
 
 // Three r180 restores this cache immediately after its depth and normal pass.
@@ -8,7 +12,7 @@ class ContactAO extends GTAOPass {
   _overrideVisibility() {
     this.scene.traverseVisible((o) => {
       const m = o.material
-      if (o.isPoints || o.isLine || o.isLine2 || o.userData.exterior ||
+      if (o.isReflector || o.isPoints || o.isLine || o.isLine2 || o.userData.exterior ||
           (o.isMesh && (o.userData.glass || m.transparent || m.transmission ||
             !m.depthWrite || !o.geometry.hasAttribute('normal')))) {
         this._visibilityCache.push(o)
@@ -18,38 +22,99 @@ class ContactAO extends GTAOPass {
   }
 }
 
+const vertexShader = 'varying vec2 v; void main(){v=uv;gl_Position=vec4(position.xy,0.,1.);}'
+
+// Threshold in linear HDR, then gather five radii from the hardware mip chain.
+function mipBloom(strength) {
+  const hdr = { type: T.HalfFloatType, depthBuffer: false }
+  const bright = new T.WebGLRenderTarget(1, 1, {
+    ...hdr, generateMipmaps: true, minFilter: T.LinearMipmapLinearFilter,
+  })
+  const glow = new T.WebGLRenderTarget(1, 1, hdr)
+  const source = { value: null }
+  const extract = new FullScreenQuad(new T.ShaderMaterial({
+    vertexShader, uniforms: { source },
+    fragmentShader: `
+      varying vec2 v;
+      uniform sampler2D source;
+      void main(){
+        vec3 c=texture2D(source,v).rgb;
+        gl_FragColor=vec4(c*smoothstep(1.22,1.23,luminance(c)),1.);
+      }`,
+  }))
+  const scatter = new FullScreenQuad(new T.ShaderMaterial({
+    vertexShader, uniforms: { pyramid: { value: bright.texture }, strength: { value: strength } },
+    fragmentShader: `
+      varying vec2 v;
+      uniform sampler2D pyramid;
+      uniform float strength;
+      vec3 tent(float lod){
+        vec2 t=.5*exp2(lod)/vec2(textureSize(pyramid,0));
+        vec2 u=vec2(t.x,-t.y);
+        return .25*(textureLod(pyramid,v+t,lod).rgb+textureLod(pyramid,v-t,lod).rgb+
+                    textureLod(pyramid,v+u,lod).rgb+textureLod(pyramid,v-u,lod).rgb);
+      }
+      void main(){
+        vec3 sum=.68*tent(1.)+.64*tent(2.8)+.60*tent(4.3)+.56*tent(5.6)+.52*tent(6.9);
+        gl_FragColor=vec4(strength*sum,1.);
+      }`,
+  }))
+  return (gl, frame) => {
+    bright.setSize(Math.ceil(frame.width / 4), Math.ceil(frame.height / 4))
+    glow.setSize(bright.width, bright.height)
+    source.value = frame.texture
+    gl.setRenderTarget(bright)
+    extract.render(gl)
+    gl.setRenderTarget(glow)
+    scatter.render(gl)
+    return glow.texture
+  }
+}
+
 export function renderer(canvas, camera, cfg) {
   const isAppleTouch = /iP(hone|ad|od)/i.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
   const isTouchDevice = isAppleTouch || matchMedia('(pointer: coarse)').matches ||
     /Android/i.test(navigator.userAgent)
   const gl = new T.WebGLRenderer({ canvas, powerPreference: isTouchDevice ? 'default' : 'high-performance' })
+  // Layer 1 is visible to the player but excluded from virtual mirror cameras.
+  camera.layers.enable(1)
   gl.toneMapping = T.AgXToneMapping
   gl.shadowMap.enabled = true
   gl.shadowMap.type = T.PCFSoftShadowMap
   gl.shadowMap.autoUpdate = false
   gl.shadowMap.needsUpdate = true
 
+  const ktx = new KTX2Loader().setTranscoderPath('assets/basis/').detectSupport(gl)
+  const draco = new DRACOLoader().setDecoderPath('assets/draco/')
+  const loader = new GLTFLoader().setKTX2Loader(ktx).setDRACOLoader(draco)
+    .setMeshoptDecoder(MeshoptDecoder)
+  function disposeLoaders() {
+    if (cfg.exterior) return
+    draco.dispose()
+    ktx.dispose()
+  }
+
   const ctx = gl.getContext()
   const supported = ctx.getInternalformatParameter(ctx.RENDERBUFFER, ctx.RGBA16F, ctx.SAMPLES)
-  const samples = !isTouchDevice && supported.includes(4) ? 4 : supported.includes(2) ? 2 : 0
-  const target = new T.WebGLRenderTarget(1, 1, { samples, type: T.HalfFloatType })
+  const quality = adaptiveQuality(gl, isTouchDevice, cfg, resize)
+  const target = new T.WebGLRenderTarget(1, 1, { type: T.HalfFloatType })
   const shaded = new T.WebGLRenderTarget(1, 1, { type: T.HalfFloatType, depthBuffer: false })
-  const bloom = new UnrealBloomPass(new T.Vector2(1, 1), 0.13, 0.4, 1.22)
+  const bloom = mipBloom(cfg.bloom ?? 0.012), glow = { value: null }
   const grain = { value: 0.009 }, vignette = { value: 0.16 }
-  const settings = { grain, vignette, gtao: !isTouchDevice }
+  const settings = { grain, vignette, gtao: false, bloom: true }
   const frame = { value: target.texture }
   const quad = new FullScreenQuad(
     new T.ShaderMaterial({
-      uniforms: { grain, vignette, frame },
-      vertexShader: 'varying vec2 v; void main(){v=uv;gl_Position=vec4(position.xy,0.,1.);}',
+      uniforms: { grain, vignette, frame, glow }, vertexShader,
       fragmentShader: `
  varying vec2 v;
- uniform sampler2D frame;
+ uniform sampler2D frame,glow;
  uniform float grain,vignette;
  void main(){
  vec2 d=v-.5;
- gl_FragColor=vec4(texture2D(frame,v).rgb*(1.-vignette*dot(d,d)),1.);
+ vec3 rgb=texture2D(frame,v).rgb+texture2D(glow,v).rgb;
+ gl_FragColor=vec4(rgb*(1.-vignette*dot(d,d)),1.);
  #include <tonemapping_fragment>
  #include <colorspace_fragment>
  gl_FragColor.rgb+=grain*(fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.06711,.00584))))-.5);
@@ -59,36 +124,51 @@ export function renderer(canvas, camera, cfg) {
 
   let ao
   function passSize() {
-    const divisor = isTouchDevice ? 2 : 1
+    const divisor = tier === 'Ultra' && !isTouchDevice ? 1 : 2
     return [Math.ceil(canvas.width / divisor), Math.ceil(canvas.height / divisor)]
   }
+  let tier
   function resize() {
-    const w = innerWidth
-    const h = innerHeight
-    const budget = isTouchDevice ? 960000 : (cfg.pixelBudget ?? 5500000)
-    const maxDpr = isTouchDevice ? 1.5 : 2
-    gl.setPixelRatio(Math.min(devicePixelRatio, maxDpr, Math.sqrt(budget / (w * h))))
-    gl.setSize(w, h, false)
+    const w = canvas.clientWidth, h = canvas.clientHeight
+    if (!w || !h) return
+    const next = quality.current
+    if (next.name !== tier) {
+      tier = next.name
+      const bakedAO = cfg.bakePreset === 'cavity' || (cfg.samples?.ao ?? 256) >= 256
+      settings.gtao = tier === 'Ultra' || (!!next.ao && !bakedAO)
+      settings.bloom = next.bloom
+      ao?.dispose()
+      ao = null
+    }
+    const msaa = tier === 'Medium' && quality.scaled ? 0 : next.msaa
+    const samples = [4, 2].find(n => n <= msaa && supported.includes(n)) ?? 0
+    if (target.samples !== samples) {
+      target.dispose()
+      target.samples = samples
+    }
+    gl.setDrawingBufferSize(w, h, quality.ratio(w, h))
     target.setSize(canvas.width, canvas.height)
     shaded.setSize(canvas.width, canvas.height)
-    bloom.setSize(...passSize())
     ao?.setSize(...passSize())
     camera.aspect = w / h
     camera.updateProjectionMatrix()
   }
   resize()
   let resizeTimer
-  addEventListener('resize', () => {
-    if (!isTouchDevice) return resize()
+  new ResizeObserver(() => {
     clearTimeout(resizeTimer)
-    resizeTimer = setTimeout(resize, 160)
-  })
+    resizeTimer = setTimeout(resize, isTouchDevice ? 160 : 0)
+  }).observe(canvas)
 
   // Reserve the resident probes first. Share the remaining mip budget across streamed rooms.
-  const budgetPerRoom = 136000000 / cfg.rooms.length
+  const budgetPerRoom = (cfg.textureBudget ?? (isTouchDevice ? 136000000 : 640000000)) / cfg.rooms.length
+  const high = quality.current.aniso >= 8
+  const bptc = gl.extensions.has('EXT_texture_compression_bptc')
+  // Both room atlases arrive as decoded WebP. Budget full RGBA mip chains even on BC7 devices.
+  const caps = isTouchDevice ? { base: 1024, day: 1024, detail: 1024, light: 512, pbr: 512 }
+    : { base: 2048, day: high ? 3072 : 2048, detail: 1024, light: 768, pbr: high ? (bptc ? 2048 : 1536) : 1280 }
   let probeBytes = 0, surfaceBytes = 0
   function fitProbe(hdr) {
-    if (!isTouchDevice) return
     // Reserve at most a quarter for the 3×4 half-float PMREM layout.
     const image = hdr.image
     while (image.width > 64 &&
@@ -110,16 +190,28 @@ export function renderer(canvas, camera, cfg) {
   }
   function fitRoom(textures) {
     const limits = new Map()
-    let estimate = 0
-    for (const [tex, mobileCap] of textures) {
+    let estimate = 0, compressed = 0
+    for (const [tex, role] of textures) {
+      const cap = Math.min(gl.capabilities.maxTextureSize, caps[role])
+      if (tex.isCompressedTexture) {
+        if (role === 'detail') {
+          while (tex.mipmaps.length > 1 && Math.max(tex.image.width, tex.image.height) > cap) {
+            tex.mipmaps.shift()
+            const { width, height } = tex.mipmaps[0]
+            tex.image = { width, height }
+          }
+        }
+        compressed += tex.mipmaps.reduce((n, mip) => n + mip.data.byteLength, 0)
+        continue
+      }
       const { width, height } = tex.image
-      const cap = Math.min(gl.capabilities.maxTextureSize, isTouchDevice ? mobileCap : Infinity)
       const ratio = Math.min(1, cap / Math.max(width, height))
       limits.set(tex, ratio)
       estimate += width * height * ratio ** 2 * 4 * 4 / 3
     }
-    const share = budgetPerRoom - probeBytes / cfg.rooms.length
-    const scale = isTouchDevice ? Math.min(1, Math.sqrt(Math.max(0, share) / estimate)) : 1
+    surfaceBytes += compressed
+    const share = budgetPerRoom - compressed - probeBytes / cfg.rooms.length
+    const scale = Math.min(1, Math.sqrt(Math.max(0, share) / Math.max(1, estimate)))
     for (const [tex, ratio] of limits) {
       const { width, height } = tex.image
       const factor = ratio * scale
@@ -127,10 +219,12 @@ export function renderer(canvas, camera, cfg) {
         const c = document.createElement('canvas')
         c.width = Math.max(1, Math.floor(width * factor))
         c.height = Math.max(1, Math.floor(height * factor))
-        c.getContext('2d').drawImage(tex.image, 0, 0, c.width, c.height)
+        const context = c.getContext('2d')
+        context.imageSmoothingQuality = 'high'
+        context.drawImage(tex.image, 0, 0, c.width, c.height)
         tex.image = c
       }
-      tex.anisotropy = Math.min(isTouchDevice ? 4 : 16, gl.capabilities.getMaxAnisotropy())
+      tex.anisotropy = Math.min(quality.current.aniso, gl.capabilities.getMaxAnisotropy())
       surfaceBytes += tex.image.width * tex.image.height * 4 * 4 / 3
     }
   }
@@ -143,20 +237,22 @@ export function renderer(canvas, camera, cfg) {
         ao = new ContactAO(scene, camera, ...passSize())
         ao.output = GTAOPass.OUTPUT.Default
         ao.blendIntensity = 0.4
-        const samples = isTouchDevice ? 8 : 16
+        const samples = quality.current.ao || 8
         ao.updateGtaoMaterial({ radius: 0.26, distanceExponent: 1.9, thickness: 0.5,
           scale: 1, distanceFallOff: 1, screenSpaceRadius: false, samples })
         ao.updatePdMaterial({ lumaPhi: 9, depthPhi: 2, normalPhi: 3,
           radius: isTouchDevice ? 4 : 7, rings: 2, samples })
       }
-      ao.render(gl, shaded, target)
+      view.lod.auxiliary(() => ao.render(gl, shaded, target), false)
     }
     const output = settings.gtao ? shaded : target
-    bloom.render(gl, null, output)
+    glow.value = settings.bloom ? bloom(gl, output) : null
     frame.value = output.texture
     gl.setRenderTarget(null)
     quad.render(gl)
   }
-  return { gl, settings, render, fitProbe, countProbe, fitRoom, isTouchDevice, isAppleTouch,
-    samples, textureBytes: () => Math.ceil(probeBytes + surfaceBytes) }
+  const view = { gl, settings, render, reflectionVersion: 0, fitProbe, countProbe, fitRoom, isTouchDevice, isAppleTouch,
+    quality, resize, loader, disposeLoaders, get samples() { return target.samples },
+    textureBytes: () => Math.ceil(probeBytes + surfaceBytes) }
+  return view
 }

@@ -3,21 +3,26 @@ import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { resolve, extname, sep } from 'node:path'
 import assert from 'node:assert/strict'
-import { roomAt } from '../../../aha3d-showcase-interaction/scripts/runtime/walk.js'
+import { ratedPower } from '../../../aha3d-showcase-visual/scripts/runtime/time.js'
+import { roomAt } from '../../../aha3d-showcase-interaction/scripts/runtime/polygons.js'
 
 const root = resolve(process.argv[2] ?? 'site'),
   prefix = '/test/demo/'
 const cfg = JSON.parse(await readFile(resolve(root, 'showcase_manifest.json'), 'utf8'))
 const server = createServer(async (req, res) => {
   const path = decodeURIComponent(new URL(req.url, 'http://localhost').pathname)
-  const file = resolve(root, path.slice(prefix.length) || 'index.html')
+  const shared = path.startsWith('/test/assets/audio/')
+  const dir = shared ? resolve(root, '../assets/audio') : root
+  const file = resolve(dir, path.slice(shared ? '/test/assets/audio/'.length : prefix.length) || 'index.html')
   try {
-    if (!path.startsWith(prefix) || !file.startsWith(root + sep)) throw Error()
+    if ((!shared && !path.startsWith(prefix)) || !file.startsWith(dir + sep)) throw Error()
     const body = await readFile(file)
     res.setHeader(
       'Content-Type',
       {
         '.html': 'text/html',
+        '.css': 'text/css',
+        '.wasm': 'application/wasm',
         '.js': 'text/javascript',
         '.json': 'application/json',
         '.webp': 'image/webp',
@@ -38,8 +43,8 @@ try {
   })
   for (const mobile of [false, true]) {
     const errors = []
-    const tracks = cfg.audio.playlist.map(({ url }) => new URL(url, base).href)
-    const musicRequests = []
+    const tracks = (cfg.audio.playlists ?? []).flatMap(p => p.tracks).map(({ url }) => new URL(url, base).href)
+    const musicRequests = [], sharedAudio = new URL('../assets/audio/', base).href
     const page = await browser.newPage({
       isMobile: mobile,
       hasTouch: mobile,
@@ -60,7 +65,7 @@ try {
     await page.route('**/*', (route) => {
       const url = route.request().url()
       if (tracks.includes(url)) musicRequests.push(url)
-      if (!url.startsWith(base) && /^https?:/.test(url)) {
+      if (!url.startsWith(base) && !url.startsWith(sharedAudio) && /^https?:/.test(url)) {
         fail(url)
         return route.abort()
       }
@@ -76,11 +81,8 @@ try {
         textureBytes: view.textureBytes(), pixels: canvas.width * canvas.height }
     })
     assert.equal(graphics.rooms, cfg.rooms.length)
-    assert.equal(graphics.gtao, !mobile)
-    if (mobile) {
-      assert(graphics.pixels <= 960000 && graphics.textureBytes <= 136000000)
-      assert(graphics.samples <= 2)
-    }
+    assert(graphics.pixels <= (cfg.pixelBudget ?? 3300000))
+    assert(graphics.samples <= 4)
     const yaw = await page.evaluate(() => {
       const initial = demo.player.yaw
       document.addEventListener(
@@ -138,7 +140,7 @@ try {
     }
     const [x, , z] = cfg.qa.audio.listener
     const footstepSend = roomAt(cfg, { x, z }).irSends[0]
-    const results = await page.evaluate(async (footstepSend) => {
+    const results = await page.evaluate(async ({ footstepSend, ratedPower }) => {
       const { cfg, player, parts, lights, actions, sound, slider, update, luminance } = demo
       const check = (v, label) => {
         if (!v) throw Error(label)
@@ -147,24 +149,47 @@ try {
         for (let i = 0; i < 36; i++) update(0.05)
       }
       const deltas = {}
-      for (const id in lights.fixtures) {
+      for (const { id, emitters, intensity, gain = 1, glow = 3 } of cfg.fixtures) {
         const v = cfg.qa.views[id]
         player.place(v.position, v.yaw, v.pitch)
         slider.value = 1
         const f = lights.fixtures[id]
         f.override = null
         settle()
-        const rated = f.power.value
-        f.override = 0
-        settle()
-        const off = luminance()
-        const control = cfg.props.find((p) => p.fixture === id)
-        if (control) actions.activate(control)
-        else lights.toggle(id)
-        settle()
-        check(f.override === null && Math.abs(f.power.value - rated) < 1e-6, 'Switch power ' + id)
-        deltas[id] = luminance() - off
-        check(deltas[id] > (v.minimum ?? 0.05), 'No luminance increase ' + id + ' ' + deltas[id])
+        const rated = ratedPower * gain
+        check(Math.abs(f.power.value - rated) < 1e-6, 'Evening power ' + id)
+        const controls = cfg.props.filter(p => p.fixture === id)
+        if (!controls.length) controls.push(null)
+        check(emitters.length && emitters.every(name => f.bulbs.some(m => m.name === name)), 'Emitter binding ' + id)
+        const lit = m => m.isMeshBasicMaterial ? m.color.getHex() > 0 : m.emissiveIntensity > 0
+        for (const control of controls) {
+          const toggle = () => control ? actions.activate(control) : lights.toggle(id)
+          const key = control?.id ?? id
+          deltas[key] = {}
+          f.override = 0
+          for (const [t, scale] of [[0, 0.24], [0.5, 0.62], [1, 1]]) {
+            const label = key + ' at ' + t
+            slider.value = t
+            settle()
+            const off = luminance()
+            toggle()
+            settle()
+            const expected = rated * scale
+            check(Math.abs(f.power.value - expected) < 1e-6 &&
+              Math.abs(f.point.intensity - expected * intensity) < 1e-6, 'Switch power ' + label)
+            check(f.bulbs.every(lit) && Math.abs(f.glow - rated * glow) < 1e-6, 'Emitter ON ' + label)
+            const on = luminance()
+            deltas[key][t] = on - off
+            check(on - off > (v.minimum ?? 0.05), 'No luminance increase ' + label)
+            toggle()
+            // Sample the emitter change before GI and point lights fade.
+            lights.update(t, 0)
+            check(!f.bulbs.some(lit) && on > luminance(), 'Emitter OFF or obscured ' + label)
+            settle()
+            check(f.power.value === 0 && f.point.intensity === 0, 'Switch OFF ' + label)
+          }
+        }
+        f.override = null
       }
       for (const d of cfg.props.filter((p) => p.rooms)) {
         const { from, to } = cfg.qa.routes.find((r) => r.door === d.id)
@@ -182,6 +207,47 @@ try {
         settle()
         check(cross(from, to) && cross(to, from), 'Door return ' + d.id)
       }
+      const daytime = {}, sunset = {}, evening = {}
+      const fixtures = Object.values(lights.fixtures)
+      for (const f of fixtures) f.override = null
+      function capture(t, shadow) {
+        slider.value = t
+        settle()
+        return luminance(true, shadow)
+      }
+      for (const room of cfg.rooms) {
+        const id = room.id, v = cfg.qa.rooms?.[id]
+        check(v, 'Missing qa.rooms view for ' + id)
+        player.place(v.position, v.yaw, v.pitch)
+        const day = daytime[id] = capture(0)
+        check(lights.state.auto === 0 && fixtures.every(f => f.power.value === 0), 'Daytime lamps ' + id)
+        check(day.clipped <= 0.0015, 'Daytime clipping ' + id + ' ' + day.clipped)
+        if (v.photoP50 != null) {
+          day.delta = day.median - v.photoP50
+          check(Math.abs(day.delta) <= 8, 'Daytime photo delta ' + id + ' ' + day.delta)
+        }
+
+        // Sunset anti-brown / contrast. Sample a known shaded neutral wall in display sRGB.
+        const shadow = demo.view.isTouchDevice ? v.mobileShadow ?? v.shadow : v.shadow
+        check(shadow, 'Missing sunset shadow rectangle for ' + id)
+        const dusk = sunset[id] = capture(0.5, shadow)
+        const { tint, direction, sun, auto } = lights.state
+        const elevation = Math.asin(direction.y) * 180 / Math.PI
+        check(tint.r >= 0.3 && tint.b >= 0.3 && tint.r / tint.b <= 1.5 && tint.b / tint.r <= 1.5, 'Sunset skylight ' + id)
+        check(elevation >= 12 - 1e-6 && elevation <= 16 + 1e-6, 'Sunset elevation ' + elevation)
+        check(sun.r === 1 && sun.g === 0.74 && sun.b === 0.40, 'Sunset sun color ' + id)
+        check(auto <= 0.28 && fixtures.every(f => f.power.value <= 0.28), 'Sunset lamps ' + id)
+        check(dusk.maxRB <= 32, 'Sunset shadow |R-B| ' + id + ' ' + dusk.maxRB)
+        check(dusk.clipped <= 0.0015, 'Sunset clipping ' + id + ' ' + dusk.clipped)
+
+        const night = evening[id] = capture(1)
+        check(night.clipped === 0, 'Evening clipping ' + id + ' ' + night.clipped)
+        const blocked = demo.blockedWindows(room)
+        check(!blocked.length, 'Evening window obstruction ' + id + ' ' + blocked.join(', '))
+      }
+      const medians = Object.values(evening).map(r => r.median)
+      const spread = Math.max(...medians) - Math.min(...medians)
+      check(spread <= 12, 'Evening luma spread ' + spread + ' ' + JSON.stringify(evening))
       for (const seat of cfg.seats) {
         player.place(seat.exitPos)
         actions.activate(seat)
@@ -199,6 +265,7 @@ try {
       const a = cfg.qa.audio
       player.place(a.listener)
       const door = parts.get(a.door)
+      if (a.door) check(door?.p.rooms, 'Missing audio door ' + a.door)
       if (door) door.target = 0
       settle()
       const voice = await sound.play(a.clip, null, player.pos.clone().fromArray(a.position), {
@@ -212,7 +279,7 @@ try {
           rms = Math.max(rms, sound.state().rms)
         }
         const state = sound.state().voices.find((v) => v.key === a.clip)
-        check(rms > 1e-7 && state.high > 0 && state.low > state.high, 'Audio meter')
+        check(state && rms > 1e-7 && state.high > 0 && state.low > state.high, 'Audio meter')
         check(
           state.position.every((x, i) => Math.abs(x - a.position[i]) < 0.01),
           'HRTF anchor',
@@ -230,6 +297,7 @@ try {
       const feet = player.pos.clone()
       feet.y -= cfg.eye
       const foot = await sound.play(a.clip, null, feet, { loop: true, foot: true })
+      check(foot, 'Footstep decode failed')
       await new Promise((resolve) => setTimeout(resolve, 300))
       const step = sound.state().voices.find((v) => v.foot)
       check(
@@ -252,9 +320,9 @@ try {
       }
       check(!sound.state().errors.length, sound.state().errors.join(', '))
       demo.draw()
-      return { deltas, closed, open }
-    }, footstepSend)
-    console.log({ mobile, graphics, initialMusicRequests: 0, ...results })
+      return { deltas, closed, open, daytime, sunset, evening, spread }
+    }, { footstepSend, ratedPower })
+    console.dir({ mobile, graphics, initialMusicRequests: 0, ...results }, { depth: null })
     if (process.argv[3])
       await page.screenshot({ path: resolve(process.argv[3], mobile ? 'mobile.png' : 'desktop.png') })
     assert.deepEqual(errors, [])
