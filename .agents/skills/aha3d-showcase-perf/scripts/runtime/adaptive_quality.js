@@ -6,21 +6,22 @@ export const tiers = [
 ]
 const scales = [1, 0.85, 0.72, 0.62]
 
-function profile(gl, touch) {
+function profile(gl, touch, apple) {
   const ctx = gl.getContext(), info = ctx.getExtension('WEBGL_debug_renderer_info')
   const gpu = info ? ctx.getParameter(info.UNMASKED_RENDERER_WEBGL) : ''
   const cores = navigator.hardwareConcurrency ?? 6
   const dense = innerWidth * innerHeight * devicePixelRatio ** 2 > 3000000
   if (navigator.deviceMemory <= 3 || cores <= 2 || gl.capabilities.maxTextureSize < 4096 ||
       /swiftshader|llvmpipe|software/i.test(gpu)) return 0
-  if (touch) return cores >= 6 ? 1 : 0
+  if (touch) return apple || cores >= 6 ? 1 : 0
   if (/Apple|Intel|Iris|Vega|UHD|integrated/i.test(gpu)) return 1
   if (/GeForce|RTX|Radeon (RX|Pro)/i.test(gpu)) return 2
   return dense && cores <= 4 ? 0 : 1
 }
 
-export function adaptiveQuality(gl, touch, cfg, resize) {
-  const initial = profile(gl, touch)
+export function adaptiveQuality(gl, touch, cfg, resize, apple = /iP(hone|ad|od)/i.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) {
+  const initial = profile(gl, touch, apple)
   const frames = new Float32Array(1024), times = new Float64Array(1024)
   const sorted = new Float32Array(1024)
   let mode, tier, step, head, count, ema, start, next, fast
@@ -77,9 +78,15 @@ export function adaptiveQuality(gl, touch, cfg, resize) {
   }
   function ratio(w, h) {
     const t = tiers[tier], pixels = Math.min(t.pixels, cfg.pixelBudget ?? Infinity)
-    return scales[step] * Math.min(devicePixelRatio, t.dpr, Math.sqrt(pixels / (w * h)),
+    const dprCap = touch ? Math.max(t.dpr, tier === 0 ? 1.5 : 2.25) : t.dpr
+    return scales[step] * Math.min(devicePixelRatio, dprCap, Math.sqrt(pixels / (w * h)),
       gl.capabilities.maxTextureSize / Math.max(w, h))
   }
-  return { choose, sample, reset, ratio,
+  function outputRatio(w, h) {
+    const cap = Math.min(devicePixelRatio, touch ? 2.5 : devicePixelRatio,
+      gl.capabilities.maxTextureSize / Math.max(w, h))
+    return Math.max(ratio(w, h), cap)
+  }
+  return { choose, sample, reset, ratio, outputRatio,
     get current() { return tiers[tier] }, get mode() { return mode }, get scaled() { return step > 0 } }
 }

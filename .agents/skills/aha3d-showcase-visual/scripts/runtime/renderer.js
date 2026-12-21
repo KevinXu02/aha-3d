@@ -4,6 +4,7 @@ import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js'
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js'
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 import { adaptiveQuality } from '../../../aha3d-showcase-perf/scripts/runtime/adaptive_quality.js'
+import { upscaleGLSL, upscaleSharpness } from '../../../aha3d-showcase-perf/scripts/runtime/render_perf.js'
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js'
 import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js'
 
@@ -97,23 +98,26 @@ export function renderer(canvas, camera, cfg) {
 
   const ctx = gl.getContext()
   const supported = ctx.getInternalformatParameter(ctx.RENDERBUFFER, ctx.RGBA16F, ctx.SAMPLES)
-  const quality = adaptiveQuality(gl, isTouchDevice, cfg, resize)
+  const quality = adaptiveQuality(gl, isTouchDevice, cfg, resize, isAppleTouch)
   const target = new T.WebGLRenderTarget(1, 1, { type: T.HalfFloatType })
   const shaded = new T.WebGLRenderTarget(1, 1, { type: T.HalfFloatType, depthBuffer: false })
   const bloom = mipBloom(cfg.bloom ?? 0.012), glow = { value: null }
   const grain = { value: 0.009 }, vignette = { value: 0.16 }
+  const texSize = { value: new T.Vector2(1, 1) }, sharpness = { value: 0 }
   const settings = { grain, vignette, gtao: false, bloom: true }
   const frame = { value: target.texture }
   const quad = new FullScreenQuad(
     new T.ShaderMaterial({
-      uniforms: { grain, vignette, frame, glow }, vertexShader,
+      uniforms: { grain, vignette, frame, glow, texSize, sharpness }, vertexShader,
       fragmentShader: `
  varying vec2 v;
  uniform sampler2D frame,glow;
- uniform float grain,vignette;
+ uniform vec2 texSize;
+ uniform float grain,vignette,sharpness;
+ ${upscaleGLSL}
  void main(){
  vec2 d=v-.5;
- vec3 rgb=texture2D(frame,v).rgb+texture2D(glow,v).rgb;
+ vec3 rgb=sampleUpscaled(frame,v,texSize,sharpness)+texture2D(glow,v).rgb;
  gl_FragColor=vec4(rgb*(1.-vignette*dot(d,d)),1.);
  #include <tonemapping_fragment>
  #include <colorspace_fragment>
@@ -125,7 +129,7 @@ export function renderer(canvas, camera, cfg) {
   let ao
   function passSize() {
     const divisor = tier === 'Ultra' && !isTouchDevice ? 1 : 2
-    return [Math.ceil(canvas.width / divisor), Math.ceil(canvas.height / divisor)]
+    return [Math.ceil(target.width / divisor), Math.ceil(target.height / divisor)]
   }
   let tier
   function resize() {
@@ -146,9 +150,12 @@ export function renderer(canvas, camera, cfg) {
       target.dispose()
       target.samples = samples
     }
-    gl.setDrawingBufferSize(w, h, quality.ratio(w, h))
-    target.setSize(canvas.width, canvas.height)
-    shaded.setSize(canvas.width, canvas.height)
+    const r = quality.ratio(w, h), rw = Math.max(1, Math.round(w * r)), rh = Math.max(1, Math.round(h * r))
+    gl.setDrawingBufferSize(w, h, quality.outputRatio(w, h))
+    target.setSize(rw, rh)
+    shaded.setSize(rw, rh)
+    texSize.value.set(rw, rh)
+    sharpness.value = upscaleSharpness(canvas.width, rw)
     ao?.setSize(...passSize())
     camera.aspect = w / h
     camera.updateProjectionMatrix()
