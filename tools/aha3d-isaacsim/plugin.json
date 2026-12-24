@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "name": "aha3d-isaacsim",
+  "version": "1.0",
+  "description": "Native USD authoring, RTX rendering and PhysX verification inside Isaac Sim",
+  "runtime_key": "isaacsim",
+  "tools": [
+    {
+      "name": "isaacsim_scene",
+      "description": "Build and test an object assembly with the Isaac Sim stage",
+      "script": "scripts/simulate.py",
+      "gpu": true
+    }
+  ]
+}

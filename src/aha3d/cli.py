@@ -479,7 +479,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument('--scaffold-run', default=None, help='Also write a starter run config JSON to this path')
     p_init.add_argument('--force', action='store_true', help='Overwrite existing config files')
 
-    stages = ('geometry', 'appearance', 'all', 'minimum')
+    stages = ('geometry', 'appearance', 'all', 'minimum', 'isaacsim')
     # check-config
     p_check = subs.add_parser('check-config', help='Validate run and runtime configs and verify executables/paths')
     p_check.add_argument('--stage', choices=stages, help='Override pipeline stage')
@@ -508,10 +508,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument('--runtime', default=None, help='Override runtime profile path or name')
     p_run.add_argument('--gpus', default=None,
                        help="GPUs of this run: one index (e.g. 2), a comma list (1,3) or 'cpu'; default the runtime "
-                            "profile's gpus, else its single gpu. Without a usable GPU the run uses the CPU.")
+                            "profile's gpus, else its single gpu. Isaac Sim requires a GPU. Other stages can use the CPU.")
     p_run.add_argument('--stage', choices=stages, default=None, help='Override pipeline stage')
     p_run.add_argument('--model', default=None, help='Override model ID for the selected stages')
-    p_run.add_argument('--rounds', type=int, default=None, help='Minimum Mode total sessions (1 or 2), or geometry refinement rounds (0 or more)')
+    p_run.add_argument('--rounds', type=int, default=None, help='Minimum or Isaac Sim photo sessions (1 or 2), or geometry refinement rounds (0 or more)')
     p_run.add_argument(
         '--coverage-mode', choices=cfg.COVERAGE_MODES, default=None,
         help='Override geometry.coverage_mode (default: parallel; parallel workers can incur high API costs)',
@@ -553,6 +553,13 @@ def main(argv=None) -> int:
         'export-browser': _cmd_export_browser,
     }
     try:
+        if args.command == 'check-config' and args.stage == 'isaacsim' and not args.config:
+            raise ValueError('Isaac Sim requires --config with the enabled plugin')
+        if args.command in ('check-config', 'run') and args.config and args.stage in (None, 'isaacsim'):
+            raw = cfg.read(args.config)
+            if args.stage == 'isaacsim' or (isinstance(raw, dict) and 'isaacsim' in raw):
+                from .isaac_pipeline import execute
+                return execute(args, root, raw)
         return handlers[args.command](args, root)
     except (ValueError, RuntimeError, OSError, KeyError, subprocess.SubprocessError) as exc:
         print(f'aha3d: {exc}', file=sys.stderr)
