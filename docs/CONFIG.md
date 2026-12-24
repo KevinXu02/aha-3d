@@ -8,6 +8,7 @@ Create one machine profile with `aha3d init`, then one run file per scene. The r
 | --- | --- | --- |
 | Geometry and appearance (default) | Both stages enabled | Reconstruct geometry from calibrated frames, then fit materials and lighting to the selected scene. |
 | Minimum Mode | `minimum.enabled = true` | One or two sessions starting with calibrated cameras and photos. |
+| Native Isaac Sim | `isaacsim.enabled = true` | Independent headless USD, RTX and PhysX workflow. See `configs/run.isaacsim.example.json` and `tools/aha3d-isaacsim/SKILL.md` in the checkout. |
 | Geometry only | `appearance.enabled = false` | Stop after geometry authoring and refinement. |
 | Appearance only | `geometry.enabled = false` | Supply `input.source_scene` with the calibrated source camera, plus the corresponding frames and cameras or Pi3X bundle. Appearance can also reuse the saved geometry result in the same bound run. |
 | Optional room shell | `geometry.shell_stage.enabled = true` (default) | Fit and lock walls, floor and ceiling before furniture authoring. Supply reference points or a Pi3X bundle. Set the switch to false to author the room directly. |
@@ -21,7 +22,7 @@ aha3d run --config runs/my_room/run.json --dry-run
 aha3d run --config runs/my_room/run.json
 ```
 
-`--stage geometry|appearance|all|minimum` overrides stage selection for `run` and `check-config`. Choose an explicit stage if all stages are disabled or minimum and standard stages are enabled together.
+`--stage geometry|appearance|all|minimum` overrides Blender stage selection for `run` and `check-config`. Choose an explicit stage if all stages are disabled or minimum and standard stages are enabled together. Use a dedicated run file for `--stage isaacsim`. Its plugin runtime, GPU and input settings are independent of the Blender prerequisites below.
 
 ## Minimum Mode
 
