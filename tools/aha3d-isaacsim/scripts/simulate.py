@@ -56,6 +56,35 @@ def preflight(app):
     print("Isaac Sim preflight passed (USD, RTX, PhysX)", flush=True)
 
 
+def silhouette(app, stage, names, resolution):
+    """Render only selected objects with temporary emissive materials."""
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade
+
+    objects = stage.GetPrimAtPath("/World/Objects").GetChildren()
+    missing = set(names) - {obj.GetName() for obj in objects}
+    if missing:
+        raise ValueError(f"Unknown review objects: {sorted(missing)}")
+    session = stage.GetSessionLayer()
+    layer = Sdf.Layer.CreateAnonymous("review.usda")
+    session.subLayerPaths.insert(0, layer.identifier)
+    try:
+        with Usd.EditContext(stage, layer):
+            for obj in objects:
+                if obj.GetName() not in names:
+                    UsdGeom.Imageable(obj).MakeInvisible()
+            for prim in stage.Traverse():
+                if prim.HasAPI(UsdLux.LightAPI):
+                    UsdGeom.Imageable(prim).MakeInvisible()
+                if prim.IsA(UsdShade.Shader) and UsdShade.Shader(prim).GetIdAttr().Get() == "UsdPreviewSurface":
+                    shader = UsdShade.Shader(prim)
+                    shader.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(1))
+        app.update()
+        return capture("/World/Camera", resolution).mean(axis=2) > 120
+    finally:
+        session.subLayerPaths.remove(layer.identifier)
+        app.update()
+
+
 def generate(app, args):
     import numpy as np
     from PIL import Image
@@ -65,25 +94,42 @@ def generate(app, args):
     spec = json.loads(args.spec.read_text())
     out = args.out.resolve()
     out.mkdir(parents=True)
-    build(out, spec)
+    resolution = tuple(spec["camera"]["resolution"])
+    photo = None
+    if args.reference:
+        with Image.open(args.reference) as image:
+            if image.size != resolution:
+                raise ValueError(f"Camera raster {resolution} must match first photo {image.size}")
+            photo = image.convert("RGB")
+    build(out, spec, photo)
     stage, counts = reopen(app, out / "scene.usda", spec)
-    frame = capture("/World/Camera", tuple(spec["camera"]["resolution"]))
+    frame = capture("/World/Camera", resolution)
     if frame.max() == frame.min():
         raise RuntimeError("Empty scene render")
     preview = Image.fromarray(frame)
     preview.save(out / "preview.png")
+    comparison = {}
+    if args.mask:
+        with Image.open(args.mask) as image:
+            if image.size != resolution:
+                raise ValueError("Mask and reference sizes must match")
+            mask = np.asarray(image.convert("L")) > 127
+        if not mask.any():
+            raise ValueError("Reference mask is empty")
+        matte = silhouette(app, stage, args.review_objects, resolution)
+        Image.fromarray(matte).save(out / "matte.png")
+        overlap = mask & matte
+        iou = float(overlap.sum() / (mask | matte).sum())
+        error = float(np.abs(frame[overlap].astype(float) - np.asarray(photo)[overlap]).mean()) if overlap.any() else 255.
+        comparison.update(silhouette_iou=iou, overlap_rgb_mae=error, review_objects=args.review_objects)
     result = simulate(app, stage, spec)
     result.update(objects=counts, evidence=spec["evidence"], visual_fidelity="unverified")
-    if args.reference:
-        with Image.open(args.reference) as image:
-            photo = image.convert("RGB")
-        if photo.size != preview.size:
-            raise ValueError(f"Camera raster {preview.size} must match first photo {photo.size}")
+    if photo is not None:
         pair = Image.new("RGB", (preview.width * 2, preview.height))
         pair.paste(photo)
         pair.paste(preview, (preview.width, 0))
         pair.save(out / "comparison.png")
-        result["comparison"] = dict(camera="calibrated" if "c2w" in spec["camera"] else "estimated",
+        result["comparison"] = dict(comparison, camera="calibrated" if "c2w" in spec["camera"] else "estimated",
                                     rgb_mae_255=float(np.abs(frame.astype(float) - np.asarray(photo)).mean()))
     (out / "validation.json").write_text(json.dumps(result, indent=2, allow_nan=False))
 
@@ -94,6 +140,8 @@ def main():
     parser.add_argument("--probe", action="store_true")
     parser.add_argument("--spec", type=Path)
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--mask", type=Path)
+    parser.add_argument("--review-objects", nargs="+")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     if not args.probe and not (args.spec and args.out):

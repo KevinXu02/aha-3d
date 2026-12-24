@@ -3,6 +3,8 @@ from pathlib import Path
 import numpy as np
 from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade
 
+from surfaces import bind_label, expand_rings, project_label, surface
+
 
 def identifier(value):
     if not isinstance(value, str) or not Sdf.Path.IsValidIdentifier(value):
@@ -44,6 +46,10 @@ def material(stage, name, spec):
 
 
 def shape(stage, path, part, center, mat, collision):
+    if part.get("shape") in ("lathe", "sweep"):
+        if collision or stage.GetPrimAtPath(path):
+            raise ValueError(f"Expected a unique visual mesh with separate collision proxies: {path}")
+        return surface(stage, path, part, center, mat)
     size = vector(part["size"])
     if min(size) <= 0 or stage.GetPrimAtPath(path):
         raise ValueError(f"Duplicate part or nonpositive size: {path}")
@@ -71,7 +77,7 @@ def shape(stage, path, part, center, mat, collision):
         binding.Bind(mat)
 
 
-def asset(path, obj, materials):
+def asset(path, obj, materials, camera, photo):
     stage = layer(path, "Asset")
     root = stage.GetDefaultPrim()
     root.SetCustomDataByKey("semantic_class", obj["class"])
@@ -88,6 +94,10 @@ def asset(path, obj, materials):
         key = part["material"]
         if key not in looks:
             looks[key] = material(stage, key, materials[key])
+        if part.get("texture"):
+            if sum(p["material"] == key for p in obj["parts"]) != 1:
+                raise ValueError("Use a dedicated material for each label")
+            bind_label(stage, looks[key], project_label(photo, camera, obj, part))
         role = part.get("role", "both")
         if role not in ("both", "visual", "collision"):
             raise ValueError(f"Invalid part role {role}")
@@ -101,7 +111,8 @@ def asset(path, obj, materials):
     stage.GetRootLayer().Save()
 
 
-def build(out: Path, spec):
+def build(out: Path, spec, photo=None):
+    expand_rings(spec)
     (out / "assets").mkdir()
     stage = layer(out / "scene.usda", "World")
     stage.SetTimeCodesPerSecond(60)
@@ -116,7 +127,7 @@ def build(out: Path, spec):
         path = out / "assets" / (name + ".usdc")
         if path.exists():
             raise ValueError(f"Duplicate object {name}")
-        asset(path, obj, spec["materials"])
+        asset(path, obj, spec["materials"], spec["camera"], photo)
         item = UsdGeom.Xform.Define(stage, "/World/Objects/" + name)
         root = item.GetPrim()
         root.GetReferences().AddReference("./assets/" + path.name)
@@ -173,6 +184,15 @@ def build(out: Path, spec):
     UsdLux.DomeLight.Define(stage, "/World/Fill").CreateIntensityAttr(float(spec.get("fill", 260)))
     light = UsdLux.DistantLight.Define(stage, "/World/Key")
     light.CreateIntensityAttr(float(spec.get("key", 1700)))
-    light.CreateAngleAttr(12)
-    light.AddRotateXYZOp().Set((28, -32, -18))
+    lights = spec.get("area", [])
+    light.CreateAngleAttr(32 if lights else 12)
+    light.AddRotateXYZOp().Set((32, 32, 0) if lights else (28, -32, -18))
+    for i, (position, size, power) in enumerate(lights):
+        rect = UsdLux.RectLight.Define(stage, f"/World/Area{i}")
+        rect.CreateWidthAttr(size[0])
+        rect.CreateHeightAttr(size[1])
+        rect.CreateIntensityAttr(power)
+        direction = Gf.Vec3d(*vector(position))
+        up = Gf.Vec3d(0, 0, 1) if direction[0] or direction[1] else Gf.Vec3d(0, 1, 0)
+        rect.AddTransformOp().Set(Gf.Matrix4d().SetLookAt(direction, Gf.Vec3d(0, 0, .04), up).GetInverse())
     stage.GetRootLayer().Save()

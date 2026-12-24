@@ -18,7 +18,7 @@ def plan(args, root, raw):
     errors = []
     cfg._check_unknown_keys(raw, {"schema_version", "name", "runtime", "out", "input", "plugins", "isaacsim"}, "run", errors)
     always_on = {"headless", "physics", "validation"}
-    cfg._check_unknown_keys(options, {"enabled", "model", "rounds", "task_instructions"} | always_on, "isaacsim", errors)
+    cfg._check_unknown_keys(options, {"enabled", "model", "rounds", "task_instructions", "review_objects"} | always_on, "isaacsim", errors)
     if any(options.get(k, True) is not True for k in always_on):
         errors.append("Headless mode, physics and validation are required")
     if not isinstance(options.get("task_instructions", ""), str):
@@ -65,7 +65,7 @@ def plan(args, root, raw):
     if not worker:
         raise ValueError("Missing isaacsim_scene tool")
     inputs = raw.get("input")
-    if not isinstance(inputs, dict) or set(inputs) - {"spec", "photos", "frames", "cameras"}:
+    if not isinstance(inputs, dict) or set(inputs) - {"spec", "photos", "frames", "cameras", "mask"}:
         raise ValueError("Use input.spec, photos or calibrated frames and cameras")
     calibrated = "frames" in inputs or "cameras" in inputs
     if calibrated and ("photos" in inputs or not {"frames", "cameras"} <= inputs.keys()):
@@ -74,21 +74,32 @@ def plan(args, root, raw):
     if not isinstance(photos, list) or ("photos" in inputs and not photos):
         raise ValueError("input.photos must be a nonempty array")
     photos = [path(p) for p in photos]
-    spec = path(inputs["spec"]) if "spec" in inputs else None
+    specs = inputs.get("spec", [])
+    if not isinstance(specs, list):
+        specs = [specs]
+    if "spec" in inputs and len(specs) not in (1, 2):
+        raise ValueError("input.spec requires one or two specification paths")
+    specs = [path(value) for value in specs]
+    mask = path(inputs["mask"]) if "mask" in inputs else None
+    names = options.get("review_objects", [])
+    if not isinstance(names, list) or not all(isinstance(n, str) and n.isascii() and n.isidentifier() for n in names):
+        raise ValueError("isaacsim.review_objects must list ASCII object identifiers")
+    if bool(mask) != bool(names) or (mask and not (photos or calibrated)):
+        raise ValueError("Supply input.mask and isaacsim.review_objects together with a reference image")
     frames = path(inputs["frames"]) if calibrated else None
     cameras = path(inputs["cameras"]) if calibrated else None
-    if not (spec or photos or calibrated):
+    if not (specs or photos or calibrated):
         raise ValueError("Missing Isaac Sim input")
-    for source in [spec, frames, cameras, *photos]:
+    for source in [*specs, mask, frames, cameras, *photos]:
         if source is None:
             continue
         if not Path(source).is_file():
             raise ValueError(f"Missing input: {source}")
     rounds = getattr(args, "rounds", None)
-    rounds = options.get("rounds", 1) if rounds is None else rounds
-    if type(rounds) is not int or rounds not in (1, 2) or (spec and rounds != 1):
-        raise ValueError("Use one round for a spec, one or two for photos")
-    if not spec and not shutil.which("codex"):
+    rounds = options.get("rounds", len(specs) or 1) if rounds is None else rounds
+    if type(rounds) is not int or rounds not in (1, 2) or (specs and rounds != len(specs)):
+        raise ValueError("Use one round per supplied spec, one or two for photos")
+    if not specs and not shutil.which("codex"):
         raise ValueError("Photo authoring requires the Codex CLI")
     out = getattr(args, "out", None)
     gpus = runtime.gpu_choices(rt)
@@ -97,7 +108,8 @@ def plan(args, root, raw):
             raise ValueError("Isaac Sim requires NVIDIA GPU indices")
         gpus = runtime.gpu_choices({"gpus": list(map(int, args.gpus.split(",")))})
     return dict(stage="isaacsim", python=launcher, worker=worker, plugin=plugin["path"],
-                out=str(out.resolve()) if out else path(raw.get("out")), photos=photos, spec=spec,
+                out=str(out.resolve()) if out else path(raw.get("out")), photos=photos, specs=specs,
+                mask=mask, review_objects=names,
                 frames=frames, cameras=cameras,
                 model=getattr(args, "model", None) or options.get("model"), rounds=rounds,
                 instructions=options.get("task_instructions", ""), gpu_lock=path(rt["gpu_lock"]) if rt.get("gpu_lock")
@@ -113,6 +125,8 @@ def run_worker(config, folder, gpus, spec=None):
         cmd += ["--spec", spec, "--out", folder / "simulation"] if spec else ["--probe"]
         if spec and config["photos"]:
             cmd += ["--reference", config["photos"][0]]
+            if config["mask"]:
+                cmd += ["--mask", config["mask"], "--review-objects", *config["review_objects"]]
         receipt = owned_process.run(cmd, log, env=env, timeout=300)
     if receipt["returncode"] or (not spec and "Isaac Sim preflight passed" not in log.read_text(errors="replace")):
         raise RuntimeError(f"Isaac Sim failed. See {log}")
@@ -134,6 +148,8 @@ def author_from_photos(config, folder, previous, views):
     prompt = (plugin / "USAGE.md").read_text()
     prompt += "\nExample syntax only, never use the sample as evidence:\n" + (plugin / "examples/table.json").read_text()
     prompt += "\nScene task: " + config["instructions"]
+    if config["review_objects"]:
+        prompt += "\nUse these exact object IDs for the foreground: " + json.dumps(config["review_objects"])
     images = list(config["photos"])
     with Image.open(images[0]) as photo:
         prompt += f"\nThe first photo has resolution {list(photo.size)}. Match this exact raster."
@@ -159,6 +175,22 @@ def author_from_photos(config, folder, previous, views):
     return read(spec)
 
 
+def select_round(reports):
+    """Rank only physics-passing candidates, preferring the latest on ties."""
+    entries = []
+    for index, report in enumerate(reports):
+        comparison = report.get("comparison", {})
+        score = None
+        if "silhouette_iou" in comparison:
+            score = comparison["silhouette_iou"] - comparison["overlap_rgb_mae"] / 510
+        elif "rgb_mae_255" in comparison:
+            score = -comparison["rgb_mae_255"] / 255
+        entries.append(dict(folder=f"round{index}", passed=report["passed"], score=score, comparison=comparison))
+    passing = [i for i, entry in enumerate(entries) if entry["passed"]]
+    best = max(passing, key=lambda i: (entries[i]["score"] or 0, i), default=None)
+    return dict(selected=entries[best]["folder"] if best is not None else None, rounds=entries)
+
+
 def execute(args, root, raw):
     config = plan(args, root, raw)
     if args.command == "check-config" or not args.dry_run:
@@ -179,14 +211,20 @@ def execute(args, root, raw):
     out = Path(config["out"])
     out.mkdir(parents=True, exist_ok=False)
     write(out / "plan.json", config)
-    if not config["spec"] or config["frames"]:
+    if not config["specs"] or config["frames"]:
         run_worker(config, out, gpus)
     views = observations(config) if config["frames"] else []
+    if config["mask"]:
+        from PIL import Image
+        with Image.open(config["mask"]) as mask, Image.open(config["photos"][0]) as photo:
+            if mask.size != photo.size or mask.convert("L").getextrema()[1] <= 127:
+                raise ValueError("Supply a nonempty white-on-black mask matching the first photo")
     previous = None
+    reports = []
     for index in range(config["rounds"]):
         folder = out / f"round{index}"
         folder.mkdir()
-        source = config["spec"]
+        source = config["specs"][index] if config["specs"] else None
         if not source or views:
             spec = read(source) if source else author_from_photos(config, folder, previous, views)
             if not isinstance(spec, dict):
@@ -196,9 +234,13 @@ def execute(args, root, raw):
             source = folder / "spec.json"
             write(source, spec)
         run_worker(config, folder, gpus, source)
+        reports.append(read(folder / "simulation" / "validation.json"))
         previous = folder
-    result = previous / "simulation"
-    report = read(result / "validation.json")
-    print(json.dumps(dict(scene=str(result / "scene.usda"), validation=str(result / "validation.json"),
-                          passed=report["passed"]), indent=2))
-    return 0 if report["passed"] else 1
+    review = select_round(reports)
+    write(out / "review.json", review)
+    selected = review["selected"]
+    result = out / (selected or previous.name) / "simulation"
+    print(json.dumps(dict(scene=str(result / "scene.usda") if selected else None,
+                          validation=str(result / "validation.json"), review=str(out / "review.json"),
+                          passed=selected is not None), indent=2))
+    return 0 if selected else 1
