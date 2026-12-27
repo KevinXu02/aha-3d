@@ -2,7 +2,7 @@
 from collections import Counter, defaultdict
 from heapq import heappop, heappush
 from itertools import combinations
-from math import hypot
+from math import ceil, hypot
 from pathlib import Path
 
 from aha3d.io import read
@@ -129,16 +129,26 @@ def _components(ids, links):
 def _clusters(ids, kinds, rows, boxes):
     floors = [boxes[i][1][2] for i, kind in kinds.items() if i in boxes and shell_fit.kind(kind) == 'floor']
     local = {i for i in ids if not _shared_surface(kinds[i], boxes.get(i), floors)}
-    links = []
-    for i in local:
+    links, supports = [], []
+    for i in ids:
         placement = rows.get(i, {}).get('placement', {})
         support = placement.get('support') or {}
-        if support.get('status') in ('contact_observed', 'overlap') and support.get('target') in local:
-            links.append((i, support['target']))
+        if i in local and support.get('status') in ('contact_observed', 'overlap') and support.get('target') in local:
+            supports.append((i, support['target']))
         for contact in placement.get('contacts', []):
-            if contact['code'] == 'penetration' and contact['partner'] in local:
+            if contact['code'] == 'penetration':
                 links.append((i, contact['partner']))
-    return list(_components(ids, links))
+    # Penetrations are indivisible. Join low-fan-out assemblies before their shared hubs.
+    units = {i: unit for unit in _components(ids, links) for i in unit}
+    fanout = Counter(b for a, b in supports)
+    for a, b in sorted(supports, key=lambda pair: (fanout[pair[1]], pair)):
+        left, right = units[a], units[b]
+        if left is right or len(left) + len(right) > 18:
+            continue
+        merged = sorted(left + right)
+        for i in merged:
+            units[i] = merged
+    return [units[i] for i in sorted(ids) if i == units[i][0]]
 
 
 def expand_units(ids, clusters):
@@ -148,10 +158,21 @@ def expand_units(ids, clusters):
             ids.update(unit)
 
 
-def _effort(kind):
-    if kind in MAJOR:
-        return 4
-    return 0.5 if kind in LIGHTWEIGHT else 1
+def _efforts(ids, kinds, measurements, support):
+    frequency = Counter(kinds[i] for i in ids)
+    fanout = Counter(target for _, status, target, _ in support.values() if status == 'contact_observed')
+    findings = Counter()
+    for code, a, b, _ in measurements:
+        weight = 1 if code == 'penetration' else .25
+        findings[a] += weight
+        if not code.startswith('support_'):
+            findings[b] += weight
+    effort = {}
+    for i in ids:
+        kind = kinds[i]
+        base = 4 if kind in MAJOR else .75 if kind in LIGHTWEIGHT else 1
+        effort[i] = base + 1 / frequency[kind] + min(2, findings[i]) + min(2, .25 * fanout[i])
+    return effort
 
 
 def _zones(units, boxes, q):
@@ -161,7 +182,7 @@ def _zones(units, boxes, q):
     total = sum(loads.values())
     count = min(q['max_zones'], len(units))
     if not q.get('parallel_reaudit'):
-        count = min(count, max(1, round(total / 60)))
+        count = min(count, max(ceil(sum(map(len, units)) / 18), ceil(total / 45)))
     if count == len(units):
         return units
     if count == 1:
@@ -186,7 +207,7 @@ def _zones(units, boxes, q):
 
     def link(a, b, d):
         distances[a][b] = distances[b][a] = d
-        cost = d * (1 + ((loads[a] + loads[b]) / target) ** 2)
+        cost = d * (1 + ((loads[a] + loads[b]) / target) ** 6)
         # Ignore rotation roundoff and break ties by stable member IDs.
         heappush(heap, (round(cost, 12), min(a, b), max(a, b)))
 
@@ -204,7 +225,28 @@ def _zones(units, boxes, q):
                 d = (ea * distances[other].pop(a) + eb * distances[other].pop(b)) / (ea + eb)
                 link(merged, other, d)
         del distances[a], distances[b]
-    return [list(group) for group in sorted(loads)]
+    # Move whole nearby assemblies until the lightest zone cannot take more
+    # from the heaviest without overshooting the load difference.
+    groups = [set(group) for group in sorted(loads)]
+    weights = [loads[group] for group in sorted(loads)]
+    while max(weights) > 1.1 * target or min(weights) < .9 * target:
+        src, dst = weights.index(max(weights)), weights.index(min(weights))
+        delta = weights[src] - weights[dst]
+        choices = []
+        for unit in units:
+            if unit[0] in groups[src]:
+                load = sum(effort[i] for i in unit)
+                if load < delta - 1e-9:
+                    d = min(distance(i, j) for i in unit for j in groups[dst])
+                    choices.append((d, unit, load))
+        if not choices:
+            break
+        _, unit, load = min(choices)
+        groups[src].difference_update(unit)
+        groups[dst].update(unit)
+        weights[src] -= load
+        weights[dst] += load
+    return sorted(sorted(group) for group in groups)
 
 
 def priorities(state, q, depths):
@@ -410,7 +452,7 @@ def refresh_with_owners(state, candidate, record, *, dispatch_basis=None, owner_
         for i, decisions in previous.get('dispositions', {}).items() if i in ids}
     q = dict(candidate=candidate, max_zones=state.get('parallel_workers', DEFAULT_PARALLEL_WORKERS),
              excluded_shell_ids=sorted(shell - ids),
-             clusters=clusters, regions=regions, effort={i: _effort(kinds[i]) for i in ids},
+             clusters=clusters, regions=regions, effort=_efforts(ids, kinds, measurements, support),
              working_parent=previous.get('working_parent', candidate),
              reopened_episode=previous.get('reopened_episode'),
              required_roots=previous.get('required_roots', []),

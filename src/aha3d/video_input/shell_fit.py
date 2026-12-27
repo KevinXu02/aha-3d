@@ -52,8 +52,42 @@ def observations(obj):
     return views
 
 
+def _refine_plane(xyz, weights, surface, tolerance, normal, offset):
+    for _ in range(2):
+        inliers = np.abs(xyz @ normal - offset) < tolerance
+        pts, support = xyz[inliers], weights[inliers]
+        if len(pts) < 32:
+            return None
+        center = np.average(pts, weights=support, axis=0)
+        if surface == 'wall':
+            delta = pts[:, :2] - center[:2]
+            _, axes = np.linalg.eigh((delta * support[:, None]).T @ delta)
+            normal = np.r_[axes[:, 0], 0.]
+        elif surface == 'ceiling' and normal[2] < 1:
+            delta = pts - center
+            _, axes = np.linalg.eigh((delta * support[:, None]).T @ delta)
+            n = axes[:, 0]
+            # Ignore small departures from vertical and near-wall hypotheses.
+            normal = n * np.sign(n[2]) if .5 <= abs(n[2]) < np.cos(np.deg2rad(4)) else np.array([0., 0., 1.])
+        offset = float(center @ normal)
+    return normal, offset, pts
+
+
+def _supported_pitch(normal, offset, pts, tolerance, level):
+    if normal[2] == 1:
+        return False
+    # Measure across the slope. A long, narrow strip along a contour cannot establish pitch.
+    along = pts[:, :2] @ (normal[:2] / np.linalg.norm(normal[:2]))
+    span = np.ptp(np.quantile(along, [.05, .95]))
+    height = level[1] if level else np.median(pts[:, 2])
+    flat = np.abs(pts[:, 2] - height)
+    tilted = np.median(np.abs(pts @ normal - offset))
+    # A flat fit that meets the patch filter's 80% inlier criterion is sufficient.
+    return span >= 6 * tolerance and np.quantile(flat, .80) > tolerance and tilted < .7 * np.median(flat)
+
+
 def fit_plane(views, surface, tolerance=.055):
-    """Fit a vertical wall or level slab, requiring support from two camera poses."""
+    """Fit a vertical wall, level floor or flat/pitched ceiling, requiring support from two camera poses."""
     if not views:
         return None
     rng = np.random.default_rng(0)
@@ -73,6 +107,18 @@ def fit_plane(views, surface, tolerance=.055):
     else:
         offsets = np.quantile(xyz[:, 2], np.linspace(0, 1, 128))
         normals = np.tile([0., 0., 1.], (len(offsets), 1))
+        if surface == 'ceiling':
+            # Keep the level hypotheses first so tied support favors a flat slab.
+            flat_count = len(offsets)
+            sample = rng.choice(len(xyz), (256, 3), p=weights / weights.sum())
+            a, b, c = xyz[sample].transpose(1, 0, 2)
+            cross = np.cross(b - a, c - a)
+            area = np.linalg.norm(cross, axis=1)
+            cross *= np.sign(cross[:, 2:3])
+            keep = (area > tolerance**2) & (cross[:, 2] >= .5 * area)
+            tilted = cross[keep] / area[keep, None]
+            normals = np.vstack((normals, tilted))
+            offsets = np.r_[offsets, np.sum(a[keep] * tilted, axis=1)]
     # Score small blocks to keep memory bounded even when many source views overlap.
     scores = []
     for start in range(0, len(offsets), 32):
@@ -80,18 +126,15 @@ def fit_plane(views, surface, tolerance=.055):
         residual = np.abs(xyz @ normals[block].T - offsets[block])
         scores.extend(weights @ (residual < tolerance))
     index = int(np.argmax(scores))
-    normal, offset = normals[index], offsets[index]
-    for _ in range(2):
-        inliers = np.abs(xyz @ normal - offset) < tolerance
-        pts, support = xyz[inliers], weights[inliers]
-        if len(pts) < 32:
-            return None
-        center = np.average(pts, weights=support, axis=0)
-        if surface == 'wall':
-            delta = pts[:, :2] - center[:2]
-            _, axes = np.linalg.eigh((delta * support[:, None]).T @ delta)
-            normal = np.r_[axes[:, 0], 0.]
-        offset = float(center @ normal)
+    fit = _refine_plane(xyz, weights, surface, tolerance, normals[index], offsets[index])
+    if surface == 'ceiling' and index >= flat_count:
+        flat = int(np.argmax(scores[:flat_count]))
+        level = _refine_plane(xyz, weights, surface, tolerance, normals[flat], offsets[flat])
+        if not fit or not _supported_pitch(*fit, tolerance, level):
+            fit = level
+    if not fit:
+        return None
+    normal, offset, pts = fit
     if surface == 'wall' and np.median([camera @ normal for _, camera, _ in views]) < offset:
         normal, offset = -normal, -offset
     per_view, agreeing = [], []
@@ -254,6 +297,12 @@ def checked_polygon(xy):
     return xy if area > 0 else xy[::-1]
 
 
+def _slab_z(plane):
+    """Interior elevation z = intercept + sx*x + sy*y. Flat slabs store just z."""
+    nx, ny, nz = plane['normal']
+    return [plane['offset'] / nz, -nx / nz, -ny / nz] if nx or ny else [plane['offset']]
+
+
 def proposal_part(part):
     """Project a resolved part back to the proposal fields."""
     return {key: part.get(key, 'fitted' if key == 'plane_mode' else None)
@@ -271,7 +320,8 @@ def resolve(proposal, evidence, clouds=None):
             raise ValueError('Use distinct shell IDs and wall/floor/ceiling/column kinds')
         xy, z, color = (np.asarray(row[key], dtype=float) for key in ('xy', 'z', 'color'))
         thickness = float(row['thickness'])
-        if (xy.ndim != 2 or xy.shape[1] != 2 or z.shape != ((2,) if surface in ('wall', 'column') else (1,))
+        lengths = (2,) if surface in ('wall', 'column') else (1, 3) if surface == 'ceiling' else (1,)
+        if (xy.ndim != 2 or xy.shape[1] != 2 or z.ndim != 1 or len(z) not in lengths
                 or color.shape != (3,) or not all(np.isfinite(a).all() for a in (xy, z, color))
                 or not np.isfinite(thickness) or not 0 < thickness or np.any((color < 0) | (color > 1))
                 or len(z) == 2 and z[0] >= z[1]):
@@ -300,7 +350,7 @@ def resolve(proposal, evidence, clouds=None):
                 for position, point in enumerate(xy):
                     straight_junctions.setdefault(tuple(point), []).append((identity, position))
         elif confirmed and surface in ('floor', 'ceiling'):
-            part['z'] = [plane['offset']]
+            part['z'] = _slab_z(plane)
         parts[identity] = part
     if not parts:
         raise ValueError('Layout needs at least one structural part')
@@ -313,6 +363,8 @@ def resolve(proposal, evidence, clouds=None):
         parts[identity].update(normal=wall['normal'].tolist(), plane_source=wall['plane_source'])
     warnings = [f"{e['id']}: sharp fold may explain circular evidence. Review the profile in RGB."
                 for e in evidence if (e.get('curve') or {}).get('sharp_fold_warning')]
+    if any(p['kind'] == 'ceiling' and len(p['z']) == 3 for p in parts.values()):
+        warnings.insert(0, 'Pitched ceiling fitted. Wall tops remain flat unless edited. Check for gaps and overlaps.')
     anchors = {}
     for point, incident in endpoint_junctions.items():
         fixed = [i for i, _ in incident if parts[i]['plane_mode'] == 'agent']
@@ -345,7 +397,7 @@ def resolve(proposal, evidence, clouds=None):
                                         'The fitted wall remains on its plane.')
             parts[i]['xy'][position] = endpoint.tolist()
     floors = {p['z'][0] for p in parts.values() if p['kind'] == 'floor'}
-    ceilings = {p['z'][0] for p in parts.values() if p['kind'] == 'ceiling'}
+    ceilings = {p['z'][0] for p in parts.values() if p['kind'] == 'ceiling' and len(p['z']) == 1}
     for part in parts.values():
         surface = part['kind']
         if surface != 'wall':
@@ -418,7 +470,8 @@ def draft_layout(evidence, clouds):
         plane, curve = item.get('plane'), item.get('curve')
         measured = plane and plane['confirmed']
         if surface in ('floor', 'ceiling') and measured:
-            levels.append(dict(id=identity, kind=surface, z=plane['offset'], z_source='multiview_depth'))
+            z = _slab_z(plane)
+            levels.append(dict(id=identity, kind=surface, z=z[0] if len(z) == 1 else z, z_source='multiview_depth'))
         if surface != 'wall':
             continue
         if curve and curve['confirmed']:
@@ -531,7 +584,9 @@ def prepare(stage, plan, measurements, clouds, evidence):
         'for a curved/polyline wall. Keep the room on the left. You may author any supported profile from RGB '
         'and depth in either mode. Only the endpoints of fitted polylines can snap to adjoining planes. Give '
         'z as [bottom, top], and thickness outward. For floors/ceilings use a boundary-ordered XY polygon, '
-        'z as [interior surface elevation], and thickness outward. Columns use an XY profile and [bottom, top]. '
+        'z as [interior surface elevation], and thickness outward. For pitched ceilings use a single polygon '
+        'per plane with z=[intercept, sx, sy] for elevation intercept + sx*x + sy*y. Keep flat ceilings '
+        'at one z. Columns use an XY profile and [bottom, top]. '
         'Reuse identical XY vertices at shared corners and slab joins. Agent endpoints initialize every wall. Set plane_mode=fitted to propose a depth fit, or plane_mode=agent to retain your proposed coordinates; document evidence and uncertainty in limitations when depth is weak or multi-view RGB convinces you the fit is wrong. Pi3X is predicted evidence, never an immutable truth. Default to perpendicular short returns '
         'where the photos support a right-angle junction. Preserve real protruding corner pilasters, '
         'boxed wall jogs and stepped returns (~8+ cm deep) as short walls, a column, or polyline wall '

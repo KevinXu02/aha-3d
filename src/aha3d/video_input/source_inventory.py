@@ -60,6 +60,10 @@ def prompt(object_coverage='all'):
 PROMPT = prompt('all')
 
 
+def valid_slots(slots):
+    return isinstance(slots, list) and all(type(slot) is int for slot in slots)
+
+
 def update(state, request):
     """Upsert partial rows/remove mistaken IDs atomically; no naming/category gates."""
     old = state.get('source_inventory', {})
@@ -82,12 +86,12 @@ def update(state, request):
         if not isinstance(roots, list) or any(not isinstance(i, str) for i in roots):
             raise ValueError('model_root_ids must list authored root IDs; [] means unmodeled')
         slots = entry.get('source_slots', [])
-        if not isinstance(slots, list) or any(type(slot) is not int for slot in slots):
+        if not valid_slots(slots):
             raise ValueError(f'{identity}: source_slots must be a list of integer frame slots')
         if not isinstance(entry.get('region', ''), str):
             raise ValueError(f'{identity}: region must be a string')
         entries[identity] = entry
-    value = dict(status='recorded', revision=old.get('revision', 0)+1, objects=entries,
+    value = dict(old, status='recorded', revision=old.get('revision', 0)+1, objects=entries,
                  uncertainties=request.get('uncertainties', old.get('uncertainties', [])))
     state['source_inventory'] = value
     return value
@@ -100,14 +104,17 @@ def persist(state, out):
     write(folder/'inventory.json', value)
 
 
-def reconcile_aliases(state, record):
-    """Match unused roots to default IDs, preferring specific aliases over shell kind."""
+def reconcile_aliases(state, record, aliases=None):
+    """Apply explicit correspondences before matching unused roots to default IDs."""
     from .shell_fit import kind
 
+    if aliases is not None and not isinstance(aliases, dict):
+        raise ValueError('shell_aliases must map source IDs to lists of shell root IDs')
+
     def tokens(identity, row):
-        if any(c.isdigit() for c in identity):
-            return ()
-        return tuple(sorted(re.findall(r'[a-z0-9]+', identity.lower())))
+        if not any(c.isdigit() for c in identity):
+            cls = structural(identity, row) or row.get('semantic_class', '')
+            return cls, tuple(sorted(re.findall(r'[a-z0-9]+', identity.lower())))
 
     def structural(identity, row):
         return kind(row.get('semantic_class', ''))
@@ -120,8 +127,18 @@ def reconcile_aliases(state, record):
 
     roots = {r['id']: r for r in record['objects']}
     entries = state.get('source_inventory', {}).get('objects', {})
-    used = {root for key, row in entries.items() for root in row.get('model_root_ids', [key])}
     changed = False
+    for key, ids in (aliases or {}).items():
+        entry = entries.get(key)
+        if (not entry or entry.get('status') == 'excluded' or key in roots
+                or entry.get('model_root_ids', [key]) != [key]):
+            continue
+        surface = structural(key, entry)
+        if (surface and isinstance(ids, list) and ids
+                and all(isinstance(i, str) and i in roots and structural(i, roots[i]) == surface for i in ids)):
+            entry['model_root_ids'] = list(ids)
+            changed = True
+    used = {root for key, row in entries.items() for root in row.get('model_root_ids', [key])}
     for match in (tokens, shell_tokens, structural):
         available, pending = defaultdict(list), defaultdict(list)
         for root in roots.keys() - used:
@@ -184,13 +201,13 @@ def shell_hints(state, out):
         conversation_id=inventory.get('conversation_id'),
         interpretation='Previously observed IDs/regions only; no source-pixel boxes, SAM masks or fitted planes implied.')
 
-def refresh_views(config, data, state, record, out, *, retry=False):
+def refresh_views(config, data, state, record, out, *, retry=False, aliases=None):
     """Rank fallback roots for a coverage child, or the whole candidate for host remaps."""
     from . import adaptive_tools, agent_tools, refinement_views
     from tempfile import mkdtemp
 
     identity = record['candidate_id']
-    reconciled = reconcile_aliases(state, record)
+    reconciled = reconcile_aliases(state, record, aliases)
     if reconciled:
         inventory = state['source_inventory']
         inventory['revision'] = inventory.get('revision', 0) + 1

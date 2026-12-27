@@ -25,6 +25,7 @@ from aha3d.video_input import coverage_conversation, coverage_dispatch, coverage
 from aha3d.video_input.fixed_inputs import load_inputs
 from aha3d.video_input.fixed_selection import overview
 from aha3d.video_input.frames import spread
+from aha3d.video_input.quick_review import review_cache
 from aha3d.video_input.survey import Survey, render_sections
 
 OPERATION_RULES_VERSION = 'atomic_tools_v26_reaudit'
@@ -48,7 +49,7 @@ Model real shapes and ordinary colors/lights. Keep artwork and screens flat. No 
 Use source_views.json for native photos and cameras. Predicted depth and projections are uncertain.
 Return one operation with arguments_json, concise observations and unresolved findings. Stay below 24k characters.
 Use create_scene or edit_scene with a build(ctx) script_path, or adopt_scene for a saved copy.
-In parallel coverage, reconcile remaining inventory aliases, then begin_refinement and dispatch_coverage before serial local edits.
+In parallel coverage, include any shell_aliases with create_scene, then begin_refinement and dispatch_coverage before serial local edits.
 In Round 1 align positions, footprints and heights before marking roots accepted or fixed. Workbench pairs alone can hide shifts.
 Before accepting major furniture, doors, appliances or edits, match calibrated X-rays to source photos within ~3–5 px across complementary views.
 Check silhouettes, structural corners, drawer/panel gaps, profiles, legs, rims and orientation. Fix or flag visible offsets >5 px.
@@ -83,8 +84,11 @@ and saved inputs. Use script_path for reusable build(ctx) files; the host snapsh
 When sections are supplied, read wall-to-front distances before create_scene (10 cm grid, labels every 50 cm).
 Axes are world coordinates unless marked Shell parts (use world_from_parts). For a custom world slice,
 set geometry to the Path containing operations.md and run
+from aha3d.video_input.quick_review import review_cache
 from aha3d.video_input.survey import Survey, render_sections
-s = Survey.open(geometry/"decisions/reconstruction_context.json", scratch=geometry/"diagnostic_frames/review/survey")
+from aha3d.io import read
+context = read(geometry/"decisions/reconstruction_context.json")
+s = Survey.open(context, scratch=review_cache(context, geometry/"diagnostic_frames/review")/"survey")
 render_sections(s.section_points(), geometry/"custom_sections", bands=[("Z", 0.4, 0.6)])
 Operation arguments (encode an object as arguments_json; paths returned by host must be used exactly):
 dispatch_coverage (parallel coverage mode only): {candidate,groups?:integer}. During an active episode,
@@ -124,9 +128,14 @@ Badges show local medians in mm. Check white-rimmed regions (>= +80 mm) against 
 Use quick_review action=sections (roots or bbox, optional slot) for world-axis plan and elevation on a 10 cm grid.
 Check front-to-side corners, feet and tops from useful angles alongside preview_compare crops. Recheck after moving objects.
 create_scene: {script?:Python,script_path?:absolute_path,objects:[{id,semantic_class,name}],slots?:[prepared slot]}.
+To promote a matching scratch_build or compare_candidate result, include scratch_candidate (candidate.json path)
+with create_scene or edit_scene. Keep script, declarations and slots identical (default [0]). Mismatches rebuild.
+ctx.version identifies the input revision ("initial" or the parent candidate ID).
+For adopt_scene submit the scratch .blend directly for native verification and copying.
+Include optional shell_aliases:{source_id:[shell_root_ids]} with create_scene for unmapped structural observations of the same kind. Use update_inventory for mixed surfaces or revisions.
 For create_scene, edit_scene and adopt_scene, objects_path may replace objects. Supply a JSON list in the current task output directory.
 On edit_scene and adopt_scene, omit objects to inherit parent declarations and drop edit_scope.remove roots automatically.
-Supply add_objects:[{id,semantic_class,name}] for edit_scope.add roots and update_objects:[{id,semantic_class,name}] for renamed or reclassified roots.
+Supply add_objects:[{id,semantic_class,name,source_slots?,observation?,region?}] for edit_scope.add roots and update_objects:[{id,semantic_class,name}] for renamed or reclassified roots.
 adopt_scene: {candidate,scene,edit_scope,objects?}. scene is a separate saved .blend.
 edit_scene: {candidate,edit_scope,instructions?,script?:Python,script_path?:absolute_path,objects?}. Supply one script source.
 edit_scope takes targets, neighbors?, add?, remove?, reclassify?, components?, structural?. Use structural:true for shell edits.
@@ -579,7 +588,8 @@ def prepare_geometry(config, data, state, out, root, modeling_thread):
         # Build the same grid used by room review while inventory and shell fitting run.
         cloud = None
         if need_shell and state['next_turn'] == 0 and (config.get('reference') or config.get('pi3x')):
-            survey = Survey.open(config, scratch=Path(config['_diagnostic_frames'])/'review/survey')
+            cache = review_cache(config, Path(config['_diagnostic_frames']) / 'review')
+            survey = Survey.open(config, scratch=cache / 'survey')
             cloud = cleanup.enter_context(ThreadPoolExecutor(max_workers=1)).submit(survey.section_points)
         preparation = None if separate else modeling_thread
         if separate and (need_inventory or not independent):
@@ -614,6 +624,12 @@ def prepare_geometry(config, data, state, out, root, modeling_thread):
                 hints = source_inventory.shell_hints(state, out)
             shell_config = dict(config, _source_inventory_hints=hints) if hints else config
             shell = agent_policy.prepare_shell(shell_config, data, out / 'shell', root, thread=preparation)
+        if shell:
+            layout = read(shell['path'])
+            roots = [dict(id=p['id'], semantic_class=p['kind']) for p in layout['parts']]
+            if source_inventory.reconcile_aliases(state, dict(objects=roots)):
+                state['source_inventory']['revision'] += 1
+                source_inventory.persist(state, out)
         handoff = dict(mode=config['geometry_agent_mode'],
             source_binding=str(out / 'binding.json'),
             source_views=state.get('source_inventory', {}).get('source_views', {}),
@@ -940,7 +956,8 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
 
                         runtime.refresh_verified_support(config, state, saved, parent, request,
                                                          folder/'integrity', revision['change_report'])
-                        source_inventory.refresh_views(config, data, state, read(saved), out)
+                        source_inventory.refresh_views(config, data, state, read(saved), out,
+                                                       aliases=request.get('shell_aliases'))
                         runtime.remember(state, receipt, path)
                         if parent:
                             runtime.after_edit(dict(config, _coverage_post_edit=bool(state.get('coverage_assignment'))),
@@ -949,6 +966,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                         if rows := revision.get('coverage_dispatch'):
                             runtime.restore_depth(state, data)
                             state['observation'] = coverage_dispatch.apply(state, saved, read(saved), rows)
+                            source_inventory.persist(state, out)
                             state['pending_receipt'] = None
                             coverage_conversation.rotate(state, reviewer, state['next_turn'], 'merge', config)
                     except (BudgetStop, DecisionError):
@@ -1101,8 +1119,11 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                             and len(session.initialize(state)['episodes']) >= 2 and material_feedback is None):
                         observation['instruction'] = workflow.REAUDIT
                     if observation and len(json.dumps(observation, separators=(',',':')).encode()) > 4096 and not observation.get('receipt'):
+                        duplicates = observation.get('possible_duplicates', [])
                         observation = dict(status=observation.get('status'), details=str(state_path),
                                            pointer='/observation', instruction='Read the saved observation for this turn.')
+                        if duplicates:
+                            observation.update(possible_duplicates=duplicates[:8], duplicate_pair_count=len(duplicates))
                     attached, page_note = _page(state, state['pending_receipt'], image_limit, deferred=bool(material_remaining))
                     if observation and observation.get('status') in ('operation_failed', 'decision_failed'):
                         observation = {k:v for k,v in observation.items() if k != 'traceback'}
@@ -1504,6 +1525,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                                         for d in state['delivered_receipts'].values())):
                         coverage_conversation.rotate(state, reviewer, number, 'review', config)
                     if operation == 'retry_candidate_verification' and receipt['result'].get('dispatch'):
+                        source_inventory.persist(state, out)
                         coverage_conversation.rotate(state, reviewer, number, 'merge', config)
                 except (BudgetStop, DecisionError, PendingDecision):
                     raise

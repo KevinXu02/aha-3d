@@ -99,6 +99,14 @@ def audit_room(scene, *, tol_m=.003, feet=None, mounts=None, leads=None):
             gravity[key] = measure(o['parts'], o['support_id'], surfaces)
         else:
             automatic.add(key)
+    # Let automatically checked hardware use verified explicit mounts and supports,
+    # while recording failed explicit checks so they cannot anchor other objects.
+    for key, row in {**gravity, **mounted}.items():
+        if key in lookup:
+            if row['status'] == 'contact_observed' and row['target'] in lookup:
+                lookup[key]['support'] = dict(row, target=lookup[row['target']]['id'])
+            else:
+                lookup[key]['support'] = dict(row)
     placement.support_checks(objects, config, [], automatic, strict=True)
     gravity.update({o['id']: o['support'] for o in objects if o['id'] in automatic})
     return dict(units='meters', tolerance_m=tol_m, coverage=coverage, discovery_issues=discovery,

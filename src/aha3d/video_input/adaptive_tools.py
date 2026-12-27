@@ -384,7 +384,7 @@ def room_review(config, data, record, out, before=None):
     """One active pair per run. Immutable candidates share the on-disk exports."""
     if not config.get('runtime', {}).get('blender'):
         return None
-    from .quick_review import Review
+    from .quick_review import Review, review_cache
     cache = Path(config.get('_diagnostic_frames') or out) / 'review'
     context = dict(config, frames=str(data.frames_path), cameras=str(data.cameras_path))
     from . import shell_fit
@@ -392,7 +392,8 @@ def room_review(config, data, record, out, before=None):
     if record.get('shell_layout'):
         frame = shell_fit.load(record['shell_layout'])
     context['_review_frame'] = (frame.get('structural_frame') or {}).get('world_from_parts', np.eye(4).tolist())
-    key = (cache, record['candidate_id'], before and before['candidate_id'])
+    key = (review_cache(context, cache), context['_review_frame'],
+           record['candidate_id'], before and before['candidate_id'])
     if getattr(data, '_review_key', None) != key:
         data._review = Review(context, record['scene'], out, before=before and before['scene'], cache=cache)
         data._review_key = key

@@ -13,9 +13,10 @@ try:
 except (ImportError, OSError):
     cv = None
 
-from aha3d.io import file_key, read, write
+from aha3d.io import file_key, read, signature, write
 from .adaptive_tools import blender, selected_slots
 from .bounds_projection import project_box
+from .reference_grid import grid_sources
 from .review_fit import fit_targets
 from .survey import Survey
 
@@ -30,7 +31,8 @@ def _ms(start):
 class _Side:
     def __init__(self, context, scene, cache, times):
         self.context, self.scene, self.times = context, scene, times
-        self.path = cache / file_key(scene)
+        # Mesh exports and ray hits depend on the authoring frame, unlike the source grid.
+        self.path = cache / signature([file_key(scene), context.get('_review_frame')])[:24]
         start = monotonic()
         if not self.path.exists():
             with TemporaryDirectory(dir=cache) as tmp:
@@ -779,10 +781,23 @@ def _section_panel(side, targets, xyz, rgb, bounds, axes, scale):
     return panel
 
 
+def review_cache(context, cache):
+    """Share the measured world grid across review frames, with metadata-only input keys."""
+    inputs = {k: file_key(context[k]) for k in ('frames', 'cameras', 'reference') if context.get(k)}
+    files, layer_keys = grid_sources(context)
+    if layer_keys is None:
+        inputs.update({path.name: file_key(path) for path in files})
+    return Path(cache).resolve() / signature(inputs)[:24]
+
+
 class Review:
     def __init__(self, context, scene, out, *, before=None, cache=None):
         self.out = Path(out).resolve()
-        self.cache = Path(cache).resolve() if cache else self.out / 'cache'
+        if cache:
+            context = context if isinstance(context, dict) else read(context)
+            self.cache = review_cache(context, cache)
+        else:
+            self.cache = self.out / 'cache'
         self.out.mkdir(parents=True, exist_ok=True)
         self.cache.mkdir(parents=True, exist_ok=True)
         self.s = Survey.open(context, scratch=self.cache / 'survey')

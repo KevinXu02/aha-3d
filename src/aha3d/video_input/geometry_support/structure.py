@@ -5,7 +5,6 @@ incremental authoring decision. Shell records use the existing {path, file} API.
 """
 from itertools import count
 import json
-import os
 from pathlib import Path
 import numpy as np
 
@@ -16,7 +15,7 @@ from aha3d.engine.decision import DecisionError, STRING, INTEGER, array, ask_pay
 from aha3d.engine.geometry import compile_script
 from aha3d.engine.improved import CheckedThread
 from aha3d.io import file_matches, file_record, lock, read, write, write_frozen
-from aha3d.video_input import agent_tools, geometry_review, geometry_review_pages, object_context, shell_fit
+from aha3d.video_input import agent_tools, geometry_review_pages, object_context, shell_fit
 from aha3d.video_input import adaptive_tools as atomic
 from aha3d.engine.decision import BOOLEAN
 PHOTO_BOX = strict_object(dict(slot=INTEGER, bbox_xyxy=array(INTEGER)))
@@ -344,6 +343,8 @@ def prepare(config, data, out, root, thread=None):
                           for i in range(0, len(small), 12)]
                 cameras = out/'selection/source_cameras.json'
                 write(cameras, source_cameras(data, range(len(data.frames))))
+                density = out/'selection/patch_coverage.json'
+                write(density, structure_patches.patch_coverage(config['reference'], data))
                 prompt = (
                     'Focus on primary architectural surfaces: main walls, floor, ceiling and structural columns. '
                     'Use furniture=false and semantic_class wall/floor/ceiling/column. Use one ID per physical '
@@ -353,8 +354,11 @@ def prepare(config, data, out, root, thread=None):
                     'or shallow door/window trim and reveals into separate walls. Openings are cut later with '
                     'shell_opening using start/end arc lengths from the first interior vertex. '
                     'Straight walls have two endpoints. A curved wall has 3+ ordered vertices and one ID. '
-                    'Give one clear visible patch per slot, excluding foreground objects. Both dimensions '
-                    'must exceed 2 native pixels to survive the boundary margin. Prefer '
+                    'Give one large unobstructed interior patch per slot, excluding foreground objects. '
+                    f'Consult {density} for eligible point counts and XY extent per cell (4 rows by 6 columns, '
+                    'top left first). These are upper bounds before masking. Aim well above 32 points after '
+                    'edge trimming and masking, with wall span above 0.275 m. Widen sparse patches along '
+                    'the same surface or choose another view. Use one ceiling ID per continuous pitch. Prefer '
                     '2–3 well-separated cameras per surface from the initial selection (default 8), spanning '
                     'the arc for curved walls. Request extra slots only if a primary wall or corner is absent '
                     'or cannot be resolved there. Record uncertainty without inventing structure. Overview thumbnails '
@@ -527,7 +531,8 @@ def build(config, data, request, out, root, previous=None, *, shell):
     script_path = out / 'author.py'
     script_path.write_text(script)
     spec = dict(frames=str(data.frames_path), cameras=str(data.cameras_path), size=list(data.size),
-                slots=slots, version=out.name, project_root=str(root), build_only=True,
+                slots=slots, version=previous['candidate_id'] if previous else 'initial',
+                project_root=str(root), build_only=True,
                 expected_roots=[o['id'] for o in objects], render_samples=config.get('render_samples', 16),
                 shell_layout=shell)
     if aperture_record:
@@ -540,13 +545,7 @@ def build(config, data, request, out, root, previous=None, *, shell):
         if not isinstance(allowed, list) or any(not isinstance(i, str) for i in allowed):
             raise ValueError('allowed_modified_ids must be a list of stable root IDs')
         spec['allowed_modified_ids'] = sorted(set(allowed))
-    write(out / 'context.json', spec)
-    geometry_review.process(
-        [config['runtime']['blender'], '-b', '-t', str(config['runtime'].get('threads', 4)),
-         '--disable-autoexec', '--python-exit-code', '1', '-P', HERE / 'shell_runner.py', '--',
-         '--script', script_path, '--context', out / 'context.json', '--out', out / 'built'],
-        out / 'build.log', timeout=config.get('blender_timeout', 2400),
-        env=dict(os.environ, CUDA_VISIBLE_DEVICES='', PYTHONPATH=str(root / 'src')))
+    agent_tools.build_artifacts(config, data, request, out, HERE / 'shell_runner.py', spec, objects, previous)
     folder = out / 'built'
     saved = agent_tools.save_candidate(folder / 'room.blend', folder / 'camera.json', objects, data, out,
                                        previous['candidate_id'] if previous else None)

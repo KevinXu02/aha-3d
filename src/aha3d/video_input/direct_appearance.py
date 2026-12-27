@@ -15,6 +15,10 @@ from aha3d.engine.decision import events, turn_usage
 from aha3d.io import file_record, read, write, write_frozen
 
 
+def _headless_env(gpu):
+    return dict(os.environ, **runtime.gpu_env(gpu), SDL_AUDIODRIVER='dummy')
+
+
 def author(config, out):
     work = out / 'author'
     work.mkdir(parents=True, exist_ok=True)
@@ -49,7 +53,7 @@ Helper config: context.json. Specs: {scripts.ROOT / 'docs/minimum_tools/appearan
 Host or Blender: from aha3d.video_input.survey import Survey, mirror_quadrant
 s = Survey.open("context.json")  # best_views, rectify
 Blender: `from aha3d.video_input import direct_joint_blender`. Reuse direct_joint_blender.preview_pairs(scene, [s.frames[i] for i in slots], out) and direct_joint_blender.verify(scene, s.frames, original) with original = direct_joint_blender.geometry(scene, s.frames) before edits.
-Use aha3d.procedural.floor_measure for grain, window_screens for panes and aha3d.video_input.score_views.score directly for RGB on the host. Host handles final review and optional selective_fit.
+Use aha3d.procedural.floor_measure for grain, window_screens for panes and aha3d.video_input.score_views.score with device="auto" for RGB on the host so it uses the reserved GPU when available. Host handles final review and optional selective_fit.
 List: {helper} list --library {shlex.quote(str(library))} --query 'texture crop rectify delight'
 Run: {helper} run --python {python} --script SCRIPT_PATH --spec SPEC.json --out NEW_DIR
 For Blender helpers replace --python and its value with --blender {shlex.quote(str(rt['blender']))} --scene SCENE.
@@ -75,7 +79,8 @@ Use your own scripts for remaining work. {assets}, prior reconstructions, other 
            '-c', 'model_reasoning_effort=' + json.dumps(config['reasoning_effort']),
            '-c', 'project_doc_max_bytes=0',
            *(['-c', 'service_tier="fast"'] if service_tier == 'fast' else []),
-           '--sandbox', 'workspace-write', '--json',
+           # Match Geometry/Minimum/Prep: Codex workspace-write breaks headless Blender shutdown and /dev/nvidia* access.
+           '--sandbox', 'danger-full-access', '--json',
            '--output-last-message', str(out / 'report.md'), '-']
     started = time.monotonic()
     with runtime.gpu_slot(config.get('gpu_lock'), runtime.gpu_choices(rt)) as gpu, log.open('w') as stream:
@@ -85,7 +90,7 @@ Use your own scripts for remaining work. {assets}, prior reconstructions, other 
         write(work / 'context.json', dict(runtime=helper_runtime, frames=config['frames'], cameras=config['cameras'],
                                          **plugins.context_fields(config),
                                          gpu_lock=None, pi3x=config.get('pi3x'), reference=config.get('reference')))
-        env = dict(os.environ, **runtime.gpu_env(gpu))
+        env = _headless_env(gpu)
         env.update(AHA3D_SCRIPT_LIBRARY=str(library), AHA3D_PYTHON=str(rt['python']), PYTHONPATH=str(scripts.ROOT / 'src'))
         subprocess.run(cmd, cwd=work, input=prompt, text=True, stdout=stream, env=env, check=True)
     result = dict(scene=str(scene), scene_file=file_record(scene), usage=turn_usage(events(log)),
@@ -117,7 +122,7 @@ def review_and_fit(config, data, out, authored_scene, *, source_scene=None, revi
     with runtime.gpu_slot(config.get('gpu_lock'), runtime.gpu_choices(rt)) as gpu, (out / 'review.log').open('w') as log:
         subprocess.run([rt['blender'], '-b', '-noaudio', '-t', str(runtime.threads(rt)),
                         '--python-exit-code', '1', '-P', str(script), '--', str(spec)],
-                       stdout=log, stderr=subprocess.STDOUT, check=True, env=dict(os.environ, **runtime.gpu_env(gpu)))
+                       stdout=log, stderr=subprocess.STDOUT, check=True, env=_headless_env(gpu))
     return read(out / 'review_result.json')
 
 

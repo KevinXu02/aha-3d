@@ -388,6 +388,42 @@ def point_card(photo, view, retained_yx, rejected_yx, proc_size, out):
     return str(out)
 
 
+def _reference_samples(reference, data):
+    with np.load(reference, allow_pickle=False) as z:
+        xyz, pixels, frames = z['vertices'], z['pixel_yx'], z['frame_slot']
+        extra = {k: z[k] for k in ('confidence', 'colors', 'non_edge') if k in z.files}
+        valid = np.isfinite(xyz).all(axis=1)
+        if 'measurement_valid' in z.files:
+            valid &= z['measurement_valid'].astype(bool)
+        if 'layer' in z.files:
+            valid &= z['layer'] == 0
+    if xyz.shape != (len(xyz), 3) or pixels.shape != (len(xyz), 2) or frames.shape != (len(xyz),):
+        raise ValueError('Malformed reference point provenance')
+    if np.any(frames < 0) or np.any(frames >= len(data.frames)):
+        raise ValueError('Reference frame slots are outside the source frame list')
+    return xyz, pixels, frames, valid, extra
+
+
+def patch_coverage(reference, data):
+    """Pre-mask upper bounds in a 6 by 4 grid on each calibrated source image."""
+    xyz, pixels, frames, valid, extra = _reference_samples(reference, data)
+    if 'non_edge' in extra:
+        valid &= extra['non_edge'].astype(bool)
+    size = np.asarray(data.cameras['processed_size_wh'][::-1])
+    valid &= ((pixels >= 0) & (pixels < size)).all(1)
+    y, x = ((pixels[valid] + .5) * [4, 6] / size).astype(int).T
+    cells = frames[valid].astype(int) * 24 + y * 6 + x
+    counts = np.bincount(cells, minlength=len(data.frames) * 24)
+    xy = xyz[valid, :2]
+    lo = np.full((len(counts), 2), np.inf)
+    hi = np.full((len(counts), 2), -np.inf)
+    np.minimum.at(lo, cells, xy)
+    np.maximum.at(hi, cells, xy)
+    span = np.linalg.norm(np.maximum(hi - lo, 0), axis=1)
+    return [dict(slot=i, eligible_points=c.tolist(), xy_span_m=d.round(2).tolist())
+            for i, (c, d) in enumerate(zip(counts.reshape(-1, 4, 6), span.reshape(-1, 4, 6)))]
+
+
 def build_context(config, data, objects, mask_sources, out):
     """Lift structural masks one source raster at a time, in inventory order."""
     from PIL import Image
@@ -413,18 +449,7 @@ def build_context(config, data, objects, mask_sources, out):
             entry['views'].append(view)
             slots.setdefault(slot, []).append((view, shell_fit.kind(obj['semantic_class'])))
 
-    with np.load(reference, allow_pickle=False) as z:
-        xyz, pixels, frames = z['vertices'], z['pixel_yx'], z['frame_slot']
-        extra = {k: z[k] for k in ('confidence', 'colors', 'non_edge') if k in z.files}
-        valid = np.isfinite(xyz).all(axis=1)
-        if 'measurement_valid' in z.files:
-            valid &= z['measurement_valid'].astype(bool)
-        if 'layer' in z.files:
-            valid &= z['layer'] == 0
-    if xyz.shape != (len(xyz), 3) or pixels.shape != (len(xyz), 2) or frames.shape != (len(xyz),):
-        raise ValueError('Malformed reference point provenance')
-    if np.any(frames < 0) or np.any(frames >= len(data.frames)):
-        raise ValueError('Reference frame slots are outside the source frame list')
+    xyz, pixels, frames, valid, extra = _reference_samples(reference, data)
     proc_size = data.cameras['processed_size_wh']
     out.mkdir(parents=True, exist_ok=True)
     for slot, views in slots.items():
@@ -493,8 +518,10 @@ def evidence_state(index):
 def support_report(index, clouds, evidence):
     floors=[e for e in evidence if e['kind']=='floor' and e['plane'] and e['plane']['confirmed']]
     ceilings=[e for e in evidence if e['kind']=='ceiling' and e['plane'] and e['plane']['confirmed']]
-    heights=[c['plane']['offset']-f['plane']['offset'] for c in ceilings for f in floors
-             if c['plane']['offset']>f['plane']['offset']]
+    # A tilted plane's offset is not an elevation. Use the low end of its observed span.
+    levels = [c['plane']['observed_xyz'][0][2] if c['plane']['normal'][2] < 1 else c['plane']['offset']
+              for c in ceilings]
+    heights = [z - f['plane']['offset'] for z in levels for f in floors if z > f['plane']['offset']]
     height=min(heights) if heights else None
     walls=[]
     for item in evidence:

@@ -79,7 +79,8 @@ def render_sections(cloud, out, layout=None, *, bands=None):
         xyz = xyz @ inv[:3, :3].T + inv[:3, 3]
         frame = 'Shell parts'
     if layout:
-        corners = np.array([[*xy, z] for p in layout['parts'] for xy in p['xy'] for z in p['z']])
+        corners = np.array([[*xy, z] for p in layout['parts'] for xy in p['xy']
+                            for z in ([p['z'][0] + np.dot(xy, p['z'][1:])] if len(p['z']) == 3 else p['z'])])
         lo, hi = corners.min(0), corners.max(0)
     else:
         lo, hi = np.percentile(xyz, [.5, 99.5], axis=0)

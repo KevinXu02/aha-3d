@@ -238,10 +238,10 @@ def inside(part, point, strict=False):
     return sum(votes) >= 2
 
 
-def samples(part, budget):
+def samples(part, budget=None):
     v=part['v']; centers=v[part['f']].mean(1)
     pts=np.concatenate((v,centers))
-    if len(pts)>budget: pts=pts[np.linspace(0,len(pts)-1,budget,dtype=int)]
+    if budget is not None and len(pts)>budget: pts=pts[np.linspace(0,len(pts)-1,budget,dtype=int)]
     return pts
 
 
@@ -328,7 +328,50 @@ def collision_checks(objects, config, issues, strict=False):
                 max_samples_per_component=config['max_samples'],penetration_tolerance_m=tol)
 
 
-def _mount_contact(o, objects, config, strict, *, wall_or_ceiling=True):
+def _bottom_contact(o, candidates, band):
+    """Confirm missed rim and overhang contacts on the evaluated bottom band."""
+    low = o['lo'][2]
+    points = None
+    best = None
+    for identity, tol, *_, part in candidates:
+        if part['hi'][2] < low - tol or part['lo'][2] > low + band:
+            continue
+        if points is None:
+            points = np.concatenate([samples(p) for p in o['parts'] if p['lo'][2] <= low + band])
+            points = points[points[:, 2] <= low + band]
+        nearby = ((points >= part['lo'] - tol) & (points <= part['hi'] + tol)).all(1)
+        for point in points[nearby]:
+            loc, normal, _, dist = tree(part).find_nearest(Vector(point), tol)
+            if loc is not None and abs(normal.z) > .3 and loc.z <= point[2] + .00005:
+                if best is None or dist < best['gap_m']:
+                    best = dict(status='contact_observed', target=identity, declared=bool(o['support_id']),
+                                gap_m=dist)
+    return best
+
+
+def _grounded(o, target, lookup, *, subjects=None):
+    """Follow gravity and mount contacts to an anchor, rejecting floating loops."""
+    seen = {o['id']}
+    while target and target['id'] not in seen:
+        seen.add(target['id'])
+        if subjects is not None and target['id'] not in subjects and 'support' not in target:
+            return True
+        support = target.get('support', {})
+        status = support.get('status')
+        if status and status not in ('contact_observed', 'not_applicable'):
+            return False
+        if target['fixed'] or target['role'] in STRUCTURE | {'fixture'}:
+            return True
+        if status != 'contact_observed':
+            return False
+        if not support.get('target'):
+            return support.get('mount') != 'attached'
+        target = lookup.get(support['target'])
+    return False
+
+
+def _mount_contact(o, objects, config, strict, *, lookup=None, attachment_depth=0, lateral=True, subjects=None):
+    wall_or_ceiling = lookup is None
     tolerance = config['hard_contact_m'] if strict else max(config['hard_contact_m'], .005)
     nearest = points = None
     for mount in objects:
@@ -336,24 +379,35 @@ def _mount_contact(o, objects, config, strict, *, wall_or_ceiling=True):
             continue
         if (mount['role'] in ('wall', 'ceiling')) != wall_or_ceiling:
             continue
-        if not wall_or_ceiling and not mount['fixed'] and mount['role'] not in STRUCTURE | {'fixture'}:
-            support = mount.get('support', {})
-            if (support.get('status') != 'contact_observed' or support.get('mount') == 'attached'
-                    or support.get('target') == o['id']):
-                continue
         if np.any(o['hi'] < mount['lo'] - tolerance) or np.any(o['lo'] > mount['hi'] + tolerance):
             continue
+        if not wall_or_ceiling:
+            if mount.get('support', {}).get('attachment_depth', 0) != attachment_depth:
+                continue
+            if not _grounded(o, mount, lookup, subjects=subjects):
+                continue
         for part in mount['parts']:
             lo, hi = part['lo'] - tolerance, part['hi'] + tolerance
             if np.any(o['hi'] < lo) or np.any(o['lo'] > hi):
                 continue
+            if not wall_or_ceiling and part['hi'][2] < o['lo'][2]:
+                continue
             if points is None:
                 points = np.concatenate([samples(p, config['max_samples']) for p in o['parts']])
+                # A narrow suspension tip can fall between the sampled indices.
+                top = max(o['parts'], key=lambda p: p['hi'][2])['v']
+                points = np.vstack((points, top[top[:, 2].argmax()]))
             for point in points[((points >= lo) & (points <= hi)).all(1)]:
                 _, normal, _, dist = tree(part).find_nearest(Vector(point))
-                if not wall_or_ceiling and (normal is None or abs(normal.z) >= .5):
+                if dist is None or dist > tolerance:
                     continue
-                if dist is not None and dist <= tolerance and (nearest is None or dist < nearest['gap_m']):
+                # A horizontal mount must meet the top from above, never the resting base.
+                if not wall_or_ceiling and abs(normal.z) >= .5:
+                    if point[2] < o['hi'][2] - tolerance or normal.z > 0:
+                        continue
+                elif not lateral:
+                    continue
+                if nearest is None or dist < nearest['gap_m']:
                     nearest = dict(status='contact_observed', target=mount['id'], declared=False,
                                    gap_m=dist, mount=mount['role'] if wall_or_ceiling else 'attached')
     if nearest:
@@ -370,6 +424,7 @@ def support_checks(objects, config, issues, subjects=None, *, strict=False):
     for o in objects:
         if subjects is not None and o['id'] not in subjects:
             continue
+        o.pop('support', None)
         sid=o['support_id']; declared=bool(sid)
         if sid and sid not in lookup and sid not in names:
             issue(issues,'unverified','missing_support',[o['id']],f'Declared support {sid!r} is absent.', 'Correct support_id or include the support geometry.')
@@ -383,6 +438,9 @@ def support_checks(objects, config, issues, subjects=None, *, strict=False):
         if target and target['role'] in ('wall','ceiling'):
             # Mounting forces cannot be recovered from a gravity drop.
             o['fixed']=True
+            if mount := _mount_contact(o, [target], config, strict):
+                o['support'] = dict(mount, declared=True)
+                continue
             issue(issues,'unverified','attachment',[o['id'],target['id']], 'Declared wall/ceiling attachment is held fixed; mounting contact is not certified.',
                   'Review mounting distance and source view; collision checks still apply.')
             o['support']=dict(status='attachment_unverified',target=target['id']); continue
@@ -452,15 +510,40 @@ def support_checks(objects, config, issues, subjects=None, *, strict=False):
         if not declared and (mount := _mount_contact(o, objects, config, strict)):
             o['support'] = mount
             continue
-        pending.append((o, declared, hit))
+        if contact := _bottom_contact(o, candidate_parts, band):
+            o['support'] = contact
+            continue
+        pending.append((o, target, hit))
 
-    # Resolve gravity and wall/ceiling contacts before using them as attachment targets.
-    for o, declared, hit in pending:
-        if not declared and (not hit or hit[0] > .10):
-            mount = _mount_contact(o, objects, config, strict, wall_or_ceiling=False)
-            if mount:
-                o['support'] = mount
+    # A hook may appear to rest on the dangling item below. Recheck floating
+    # chains, including declared gravity contacts, before certifying any link.
+    for o in objects:
+        if subjects is not None and o['id'] not in subjects:
+            continue
+        support = o.get('support', {})
+        if support.get('status') == 'contact_observed' and not support.get('mount'):
+            target = lookup[support['target']]
+            if not _grounded(o, target, lookup, subjects=subjects):
+                pending.append((o, target if support['declared'] else None, None))
+
+    # Separate passes make the one extra hop independent of root order.
+    for depth in (1, 2):
+        unresolved = []
+        for o, target, hit in pending:
+            if o.get('support') and _grounded(o, lookup[o['support']['target']], lookup, subjects=subjects):
                 continue
+            targets = [target] if target else objects
+            mount = _mount_contact(o, targets, config, strict, lookup=lookup, attachment_depth=depth - 1,
+                                   lateral=not hit or hit[0] > .10, subjects=subjects)
+            if mount:
+                o['support'] = dict(mount, declared=bool(target), attachment_depth=depth)
+            else:
+                unresolved.append((o, target, hit))
+        pending = unresolved
+    for o, target, hit in pending:
+        if o.get('support') and _grounded(o, lookup[o['support']['target']], lookup, subjects=subjects):
+            continue
+        declared = bool(target)
         if hit:
             gap,support=hit
             hint = {} if o['id'] in penetrating else dict(suggested_delta_z_m=round(-float(gap), 4))
@@ -505,9 +588,17 @@ def inventory_support(scene, previous, changed, placement=None):
                            and np.all(v['lo'][:2] <= o['hi'][:2] + 1e-5)
                            and np.all(v['hi'][:2] >= o['lo'][:2] - 1e-5) for v in moved)):
                 subjects.add(o['id'])
-        # A stationary attachment can lose its support when its target loses contact.
-        subjects.update(i for i, prior in previous.items()
-                        if prior.get('mount') == 'attached' and prior['target'] in subjects)
+        # A stationary attachment can lose grounding through any ancestor, including gravity contacts.
+        dependents = {}
+        for identity, prior in previous.items():
+            if prior.get('target'):
+                dependents.setdefault(prior['target'], set()).add(identity)
+        pending = list(subjects)
+        while pending:
+            for identity in dependents.get(pending.pop(), ()):
+                if identity not in subjects:
+                    subjects.add(identity)
+                    pending.append(identity)
         for o in objects:
             if o['id'] not in subjects:
                 o['support'] = previous[o['id']]

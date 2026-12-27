@@ -102,7 +102,10 @@ def shell_mesh(part, openings=(), face_data=None):
         # Agent polygons retain their submitted order in the layout.
         from aha3d.video_input.shell_fit import checked_polygon
         profile = checked_polygon(np.asarray(profile))
-    return prism(profile, bottom, top)
+    vertices, faces = prism(profile, bottom, top)
+    if len(z) == 3:
+        vertices = [(x, y, h + z[1]*x + z[2]*y) for x, y, h in vertices]
+    return vertices, faces
 
 
 def set_mesh(obj, part, openings=()):

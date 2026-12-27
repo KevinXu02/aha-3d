@@ -3,6 +3,7 @@ from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
 from copy import deepcopy
 import fcntl
+from itertools import combinations
 from pathlib import Path
 import os
 import runpy
@@ -54,7 +55,8 @@ def seed(host, parent, ids, instructions=()):
               'profiles, legs, rims and orientation. Fix or flag visible offsets >5 px. Workbench pairs alone can hide shifts. '
               'Check the paired signed depth error map for gradients from depth or rotation errors and white-rimmed '
               'patches (>= +80 mm) that may indicate missing foreground. '
-              'Add clearly missing nonstructural objects visible in your assigned zone using edit_scope.add and add_objects.')
+              'Add clearly missing nonstructural objects visible in your assigned zone using edit_scope.add and add_objects. '
+              'Include source_slots and a short observation on each added declaration when available.')
     state = dict(control_policy=session.POLICY, decision_prefix='action_' + uuid.uuid4().hex[:12],
                  candidates=[parent], delivered_receipts={}, receipts=[], next_turn=0, findings=[],
                  pending_receipt=None, observation=None, repairs=0, coverage_assignment=ids,
@@ -483,6 +485,41 @@ def reopen(state, candidate, episode):
     coverage_queue.remap_seams(q)
 
 
+def _merge_additions(state, record, closed, report, measurements):
+    """Report possible duplicates and transfer evidence only for adopted additions."""
+    added = set(report['added_ids'])
+    owners = {i: row for row in closed for i in row['ids']}
+    added.intersection_update(owners)
+    entries = state['source_inventory']['objects']
+    mapped = {i for key, entry in entries.items() for i in entry.get('model_root_ids', [key])}
+    observations = []
+    for obj in record['objects']:
+        i = obj['id']
+        if i not in added or i in mapped or i in entries:
+            continue
+        decisions = owners[i]['dispositions'][i].values()
+        note = obj.get('observation') or next((d['reason'] for d in decisions if d.get('reason')), '')
+        row = {k: obj[k] for k in ('id', 'name', 'semantic_class') if k in obj}
+        if source_inventory.valid_slots(obj.get('source_slots')):
+            row['source_slots'] = obj['source_slots']
+        if isinstance(obj.get('region'), str):
+            row['region'] = obj['region']
+        observations.append(dict(row, observation=note, status='observed' if obj.get('observation') else 'uncertain'))
+    if observations:
+        source_inventory.update(state, dict(upsert=observations))
+    # A new root can also duplicate an existing root assigned to a sibling.
+    pairs = {(a, b) for code, a, b, _ in measurements if code == 'penetration'
+             and (a in added or b in added) and a in owners and b in owners}
+    boxes = {i: report['world_aabbs'][i]['after'] for i in added if report['world_aabbs'][i]['after']}
+    for a, b in combinations(sorted(boxes), 2):
+        (lo, hi), (low, high) = boxes[a], boxes[b]
+        if all(max(x, y) < min(u, v) for x, y, u, v in zip(lo, low, hi, high)):
+            pairs.add((a, b))
+    overlaps = [dict(endpoints=[a, b], groups=[owners[a]['index'], owners[b]['index']])
+                for a, b in sorted(pairs) if owners[a]['index'] != owners[b]['index']]
+    return dict(added_ids=sorted(added), possible_duplicates=overlaps)
+
+
 def apply(state, candidate, record, rows):
     from .refinement_workflow import shell_ids
     revision = session.require_valid(state, candidate)
@@ -498,6 +535,7 @@ def apply(state, candidate, record, rows):
         owner_baselines.update(dict.fromkeys(baseline['ids'], baseline))
     q, reopened = coverage_queue.refresh_with_owners(state, candidate, record, dispatch_basis=basis,
                                                     owner_baselines=owner_baselines)
+    additions = _merge_additions(state, record, closed, revision['change_report'], q['measurements'])
     prefix = [[i for i in group if i not in reopened] for group in q['groups'][:q['cursor']]]
     retained = {i for group in prefix for i in group}
     prefix.extend([i for i in row['ids'] if i not in retained and i not in reopened]
@@ -527,7 +565,7 @@ def apply(state, candidate, record, rows):
     q['working_parent'] = candidate
     session.select(state, candidate, 'Retain verified coverage merge')
     return dict(status='coverage_dispatched', candidate=candidate, groups=summarize(rows), seams=q['seams'],
-                cursor=q['cursor'], assigned=coverage_queue.current(q))
+                cursor=q['cursor'], assigned=coverage_queue.current(q), **additions)
 
 
 if __name__ == '__main__':

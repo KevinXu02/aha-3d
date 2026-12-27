@@ -156,36 +156,42 @@ def _store(flat, pixel, j, i, z, depth, a):
             flat[key][pixel] = value
 
 
+def grid_sources(context):
+    """Select the measured layers or raw prediction files for both grid and cache identity."""
+    if reference := context.get('reference'):
+        with np.load(reference) as archive:
+            keys = set(archive.files)
+        if {'vertices', 'frame_slot', 'pixel_yx'} <= keys:
+            return [Path(reference)], keys
+    if context.get('pi3x'):
+        bundle = Path(context['pi3x'])
+        if (bundle / 'predictions.npz').is_file():
+            files = [bundle / 'predictions.npz', bundle / 'inputs.json', bundle / 'capture_alignment.json']
+            return [p for p in files if p.is_file()], None
+    return [], None
+
+
 def open_grid(context, scratch=None):
     """Return None for camera-only inputs. Scratch belongs to one bound run."""
     if not isinstance(context, dict):
         scratch = scratch or Path(context).resolve().parent / 'survey'
         context = read(context)
-    reference = context.get('reference')
-    keys = set()
-    if reference:
-        with np.load(reference) as archive:
-            keys = set(archive.files)
-    raw = not {'vertices', 'frame_slot', 'pixel_yx'} <= keys
+    files, keys = grid_sources(context)
+    if not files:
+        return None
+    path = files[0]
+    raw = keys is None
     if raw:
-        if not context.get('pi3x'):
-            return None
-        path = Path(context['pi3x']) / 'predictions.npz'
-        if not path.exists():
-            return None
         with np.load(path) as archive:
             keys = {'points', 'conf'} & set(archive.files)
     else:
-        path = Path(reference)
         keys &= {'vertices', 'frame_slot', 'pixel_yx', 'measurement_valid', 'layer', 'confidence', 'colors'}
     cameras = read(context['cameras'])
     sources = [f['source_frame'] for f in read(context['frames'])['frames']]
     scratch = Path(scratch or Path(context.get('starter_scene', 'scene.blend')).parent / 'survey')
     dest = scratch / ('predictions' if raw else 'layers')
-    files = [path, Path(context['cameras'])]
-    if raw:
-        files += [path.parent / 'inputs.json', path.parent / 'capture_alignment.json']
-    binding = dict(sources=sources, files={str(p.resolve()): file_record(p) for p in files if p.exists()})
+    files.append(Path(context['cameras']))
+    binding = dict(sources=sources, files={str(p.resolve()): file_record(p) for p in files})
     if not dest.exists():
         scratch.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=scratch) as tmp:

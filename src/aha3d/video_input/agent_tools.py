@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import uuid
 
@@ -11,7 +12,7 @@ import numpy as np
 from aha3d.io import file_matches, file_record, file_snapshot, read, write
 from aha3d.engine.geometry import compile_script
 from aha3d.video_input import adaptive_tools as atomic
-from aha3d.video_input import agent_policy, context_query, depth_review, fixed_inputs, image_errors, object_context, pose_icp, shell_fit
+from aha3d.video_input import agent_policy, context_query, depth_review, fixed_inputs, image_errors, object_context, pose_icp, shell_fit, source_inventory
 from aha3d.video_input.geometry_review import process
 
 OPERATIONS = ('read_source_view', 'create_scene', 'edit_scene', 'render_views',
@@ -39,7 +40,8 @@ def candidate(path, data):
             bound = record.get(key)
             if not bound or not file_matches(bound['path'], bound.get('file'), required=True):
                 raise ValueError('Candidate protected ' + key + ' changed')
-        if read(record['shell_state']['path']).get('shell_layout') != record['shell_layout']:
+        shell_state = read(record['shell_state']['path'])
+        if not isinstance(shell_state, dict) or shell_state.get('shell_layout') != record['shell_layout']:
             raise ValueError('Candidate protected shell state belongs to another layout; migrate the binding explicitly')
     return record
 
@@ -127,6 +129,10 @@ def validate_objects(objects):
             raise ValueError('Use distinct stable lower_snake_case root IDs')
         if any(not isinstance(obj.get(k), str) or not obj[k].strip() for k in ('semantic_class', 'name')):
             raise ValueError('Each root needs semantic_class and name')
+        if not source_inventory.valid_slots(obj.get('source_slots', [])):
+            raise ValueError(f'{identity}: source_slots must be a list of integer frame slots')
+        if not isinstance(obj.get('region', ''), str):
+            raise ValueError(f'{identity}: region must be a string')
         ids.add(identity)
     return objects
 
@@ -216,16 +222,95 @@ def adopt(config,data,request,out,root):
     return dict(status='saved',candidate=saved)
 
 
-def scratch_build(config, script, objects, out, *, shell=None):
+def scratch_build(config, script, objects, out, *, shell=None, slots=None):
     """Build from Python source or a Path, without registering a scene operation."""
     from .reconstruction_scripts import ROOT
     if shell is not None:
         config = dict(config, _agent_shell=shell)
     data = fixed_inputs.load_inputs(config['frames'], config['cameras'])
     source = dict(script_path=script) if isinstance(script, Path) else dict(script=script)
+    if slots is not None:
+        source['slots'] = slots
     out = Path(out).resolve()
     out.mkdir(parents=True)
     return build(config, data, dict(objects=objects, **source), out, config.get('project_root', ROOT))
+
+
+def _build_inputs(config, data, spec, previous, script):
+    # Inputs already resolves each photo once when loading the calibrated manifest.
+    paths = [script.resolve(), data.frames_path, data.cameras_path, *(row['path'] for row in data.frames)]
+    if config.get('reference'):
+        paths.append(Path(config['reference']).resolve())
+    paths.extend(spec[k]['path'] for k in ('shell_layout', 'aperture_manifest') if k in spec)
+    inputs = {str(p): file_snapshot(p) for p in paths}
+    if previous:
+        inputs.update(candidate_snapshot(None, previous))
+    return inputs
+
+
+def _build_outputs(folder, spec):
+    required = {'room.blend', 'camera.json', 'authoring.json', 'dependencies.json', 'scene_summary.json'}
+    if 'shell_layout' in spec:
+        required.update(('shell_state.json', 'edit_guard.json'))
+    paths = set(folder.iterdir()) | {folder / name for name in required}
+    outputs = {}
+    for path in paths:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('Expected local scratch artifacts')
+        outputs[str(path)] = (info.st_size, info.st_mtime_ns)
+    outputs.update({p: file_snapshot(p) for p in read(folder / 'dependencies.json')})
+    return outputs
+
+
+def _matching_build(path, config, data, spec, previous, objects, script):
+    scratch = path.parent.resolve()
+    folder = scratch / 'built'
+    source = scratch / 'author.py'
+    snapshot = scratch / 'build_snapshot.json'
+    if path.name != 'candidate.json' or any(p.is_symlink() for p in (path, folder, source, snapshot)):
+        return None
+    record = candidate(path, data)
+    dependencies = read(folder / 'dependencies.json')
+    if (not isinstance(dependencies, dict) or dependencies
+            or Path(record['scene']).resolve() != folder / 'room.blend'
+            or Path(record['camera']).resolve() != folder / 'camera.json'
+            or ('shell_layout' in spec and (not isinstance(record.get('shell_state'), dict)
+                                            or Path(record['shell_state']['path']).resolve() != folder / 'shell_state.json'))
+            or record['parent'] != (previous and previous['candidate_id'])
+            or record['objects'] != objects
+            or read(folder / 'authoring.json')['context'] != spec
+            or source.read_text() != script.read_text()):
+        return None
+    expected = _build_inputs(config, data, spec, previous, source) | _build_outputs(folder, spec)
+    return expected if read(snapshot) == {p: list(stamp) for p, stamp in expected.items()} else None
+
+
+def build_artifacts(config, data, request, out, runner, spec, objects, previous):
+    """Reuse only a successful build with the same inputs. Always issue a new candidate."""
+    write(out / 'context.json', spec)
+    script, folder = out / 'author.py', out / 'built'
+    if path := request.get('scratch_candidate'):
+        try:
+            snapshots = _matching_build(Path(path), config, data, spec, previous, objects, script)
+        except (OSError, ValueError, KeyError, TypeError):
+            snapshots = None
+        if snapshots:
+            shutil.copytree(Path(path).parent / 'built', folder)
+            check_snapshots(snapshots)
+            write(out / 'promotion.json', dict(scratch_candidate=str(path)))
+            return
+    scratch = not (out / 'request.json').exists()
+    if scratch:
+        inputs = _build_inputs(config, data, spec, previous, script)
+    process([config['runtime']['blender'], '-b', '-t', str(config['runtime'].get('threads', 4)),
+             '--disable-autoexec', '--python-exit-code', '1', '-P', runner, '--',
+             '--script', script, '--context', out / 'context.json', '--out', folder],
+            out / 'build.log', timeout=config.get('blender_timeout', 2400),
+            env=dict(os.environ, CUDA_VISIBLE_DEVICES='', PYTHONPATH=str(Path(spec['project_root']) / 'src')))
+    if scratch:
+        check_snapshots(inputs)
+        write(out / 'build_snapshot.json', inputs | _build_outputs(folder.resolve(), spec))
 
 
 def build(config, data, request, out, root, previous=None):
@@ -245,7 +330,8 @@ def build(config, data, request, out, root, previous=None):
     slots = atomic.selected_slots(data, request.get('slots', [0]))
     path = out / 'author.py'; path.write_text(script)
     spec = dict(frames=str(data.frames_path), cameras=str(data.cameras_path), size=list(data.size),
-                slots=slots, version=out.name, project_root=str(root), build_only=True,
+                slots=slots, version=previous['candidate_id'] if previous else 'initial',
+                project_root=str(root), build_only=True,
                 expected_roots=[o['id'] for o in objects], render_samples=config.get('render_samples', 16))
     if previous:
         spec.update(source_scene=previous['scene'], source_camera=previous['camera'])
@@ -253,12 +339,7 @@ def build(config, data, request, out, root, previous=None):
             spec['authoring_frame_layout']=shell_fit.load(shell)
         elif previous.get('authoring_frame'):
             spec['authoring_frame_layout']=previous['authoring_frame']
-    write(out / 'context.json', spec)
-    process([config['runtime']['blender'], '-b', '-t', str(config['runtime'].get('threads', 4)),
-             '--disable-autoexec', '--python-exit-code', '1', '-P', HERE / 'fixed_runner.py', '--',
-             '--script', path, '--context', out / 'context.json', '--out', out / 'built'],
-            out / 'build.log', timeout=config.get('blender_timeout', 2400),
-            env=dict(os.environ, CUDA_VISIBLE_DEVICES='', PYTHONPATH=str(Path(root) / 'src')))
+    build_artifacts(config, data, request, out, HERE / 'fixed_runner.py', spec, objects, previous)
     check_snapshots(snapshots)
     folder = out / 'built'
     saved = save_candidate(folder / 'room.blend', folder / 'camera.json', objects, data, out,

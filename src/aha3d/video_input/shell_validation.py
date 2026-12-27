@@ -143,8 +143,10 @@ def preview(layout, K, pose, size, raster):
             denom = rays[..., :2] @ n
             offset = (np.asarray(part['xy'][0]) - origin[:2]) @ n
         else:
-            denom = rays[..., 2]
-            offset = part['z'][0] - origin[2]
+            z = part['z']
+            n = np.array([-z[1], -z[2], 1.]) if len(z) == 3 else np.array([0., 0., 1.])
+            denom = rays @ n
+            offset = z[0] - origin @ n
         t = np.divide(offset, denom, out=np.zeros_like(denom), where=np.abs(denom) > 1e-8)
         hit = origin + t[..., None] * rays
         if wall:
