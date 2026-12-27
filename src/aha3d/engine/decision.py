@@ -470,11 +470,13 @@ class Thread:
 
     def __init__(self, directory, *, model, effort='high', codex='codex', disable=UNUSED_FEATURES, timeout=3600,
                  env=None, capacity_waits=(60, 180, 600), transport='tool', budget=None, budget_stage='geometry', deadline_unix=None,
-                 max_answer_chars=None, max_json_whitespace_chars=2048, max_json_trailing_whitespace_chars=512):
+                 max_answer_chars=None, max_json_whitespace_chars=2048, max_json_trailing_whitespace_chars=512,
+                 service_tier=None):
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory / 'thread.json'
         self.codex, self.disable, self.timeout, self.env, self.waits = codex, tuple(disable), timeout, env or {}, capacity_waits
+        self.service_tier = service_tier
         self.server, self.pending = None, None
         self._base_codex_home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser().resolve()
         self._codex_home = None
@@ -577,10 +579,32 @@ class Thread:
     def logs(self):
         return [a['log'] for c in self.state['calls'] for a in c['attempts'] if a.get('log')]
 
+    def _runtime_service_tier(self):
+        tier = getattr(self, 'service_tier', None)
+        if tier is not None:
+            return tier
+        context_path = self.directory / 'reconstruction_context.json'
+        if context_path.is_file():
+            with suppress(OSError, ValueError, TypeError):
+                ctx = read(context_path)
+                if isinstance(ctx, dict):
+                    runtime = ctx.get('runtime')
+                    tier = (runtime.get('service_tier') if isinstance(runtime, dict) else None) or ctx.get('service_tier')
+                    if tier is not None:
+                        return tier
+        return self.env.get('AHA3D_SERVICE_TIER') or os.environ.get('AHA3D_SERVICE_TIER')
+
+    def _effective_service_tier(self):
+        if self.budget and self.budget.policy.get('service_tier') is not None:
+            return 'fast' if self.budget.policy['service_tier'] == 'fast' else None
+        return 'fast' if self._runtime_service_tier() == 'fast' else None
+
     def command(self, schema, result, images):
         flags = [part for feature in self.disable for part in ('--disable', feature)]
         # Reconstruction opts into native code tools; fixed decision baselines retain read-only.
         config = ['-c', 'approval_policy="never"', '--sandbox', self.sandbox, '-c', 'project_doc_max_bytes=0']
+        if self._effective_service_tier() == 'fast':
+            config += ['-c', 'service_tier="fast"']
         effort = ['-c', 'model_reasoning_effort="%s"' % self.state['effort']]
         attach = [part for image in images for part in ('--image', str(image))]
         tail = ['--json', '--output-schema', str(schema), '--output-last-message', str(result)]
@@ -598,8 +622,11 @@ class Thread:
                 paths = (json.dumps(str(p.resolve()), ensure_ascii=False).replace('\x7f', r'\u007f') for p in skills)
                 entries = ','.join('{path=' + path + ',enabled=false}' for path in paths)
                 flags += ['-c', 'skills.config=[' + entries + ']']
-        return [*flags, '-c', 'approval_policy="never"', '-c', 'sandbox_mode="%s"' % self.sandbox, '-c', 'project_doc_max_bytes=0',
-                '-c', 'model_reasoning_effort="%s"' % self.state['effort']]
+        config = [*flags, '-c', 'approval_policy="never"', '-c', 'sandbox_mode="%s"' % self.sandbox, '-c', 'project_doc_max_bytes=0',
+                  '-c', 'model_reasoning_effort="%s"' % self.state['effort']]
+        if self._effective_service_tier() == 'fast':
+            config += ['-c', 'service_tier="fast"']
+        return config
 
     def _rollouts(self, sessions, thread_id=None):
         return list(sessions.glob(f'*/*/*/rollout-*-{thread_id or self.thread_id}.jsonl'))
@@ -868,9 +895,11 @@ class Thread:
         for restart in range(2):
             if self.pending is None:
                 # A new turn (first decision, a restarted controller, or a model that ended the turn).
-                server.request('turn/start', dict(threadId=self.thread_id, input=[dict(type='text', text=(TOOL_LOOP.replace('use no other tool', 'use native tools as needed between decisions')
-                    if self.state.get('local_tools') else TOOL_LOOP), text_elements=[])]),
-                               sink=found.append)
+                turn_params = dict(threadId=self.thread_id, input=[dict(type='text', text=(TOOL_LOOP.replace('use no other tool', 'use native tools as needed between decisions')
+                    if self.state.get('local_tools') else TOOL_LOOP), text_elements=[])])
+                if (tier := self._effective_service_tier()) is not None:
+                    turn_params['serviceTierForTurn'] = tier
+                server.request('turn/start', turn_params, sink=found.append)
                 self.pending = self._await_call(server, found, deadline)
                 if self.pending is None:
                     continue
@@ -955,9 +984,10 @@ class Thread:
             controls = dict(self.answer_limits)
             if self.budget:
                 controls['usage_guard'] = self.budget.stream_guard(ticket)
-                controls['service_tier'] = self.budget.policy.get('service_tier')
                 cap = self.budget.policy['max_answer_chars']
                 controls['max_answer_chars'] = min(cap,controls['max_answer_chars']) if controls['max_answer_chars'] is not None else cap
+            if (service_tier := self._effective_service_tier()) is not None:
+                controls['service_tier'] = service_tier
             from aha3d.engine.request_progress import Progress, _clone_timing
             monitor = getattr(server, 'transport_monitor', None)
             if monitor is not None:

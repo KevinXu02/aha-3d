@@ -54,8 +54,8 @@ Appearance uses one `agent_direct` session with `gpt-6.3-astra` to author materi
 | Role | Responsibilities |
 | --- | --- |
 | **You** | Record the room and run `aha3d prep` or [bring your own scan](docs/PLUGINS.md#prepared-bundles). Edit the [example run config](configs/run.example.json), pick models and options, and inspect the final renders. |
-| **Inventory / shell agent** (`geometry.shell_stage.model`, default `gpt-6.2-sol`) | Lists the source objects to reconstruct and fits the room shell before furniture authoring. |
-| **Geometry agent** (`geometry.model`, default `gpt-6.2-astra`) | Writes and edits the Blender scene, calls the built-in helpers (`preview_compare`, `contact_report`, `scene_query`) to compare against the photos, and decides which verified revision to keep. In `parallel` mode, each worker owns one spatial zone with no object count cap. Set the worker limit with `--parallel-workers` (default 6). Their edits merge by root. |
+| **Inventory / shell agent** (`geometry.shell_stage.model`, default `gpt-6.3-astra`) | Lists the source objects to reconstruct and fits the room shell before furniture authoring. |
+| **Geometry agent** (`geometry.model`, default `gpt-6.3-astra`) | Writes and edits the Blender scene, calls the built-in helpers (`preview_compare`, `contact_report`, `scene_query`) to compare against the photos, and decides which verified revision to keep. In `parallel` mode, each worker owns one spatial zone with no object count cap. Set the worker limit with `--parallel-workers` (default 6). Their edits merge by root. |
 | **Appearance agent** (`appearance.model`, default `gpt-6.3-astra`) | Edits UVs, materials and lighting in a separate Blender file and compares renders with the input photos. |
 | **Program** | Verifies geometry and camera calibration, checks packed assets, runs optional selective fitting and records the selected scene. |
 
@@ -85,8 +85,8 @@ To turn a reconstructed `.blend` into a walkable **WebGL2 showcase** with dynami
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| **Geometry model** (`geometry.model`) | `gpt-6.2-astra` | Default for geometry authoring (`reasoning_effort: "high"`). |
-| **Shell / inventory model** (`geometry.shell_stage.model`) | `gpt-6.2-sol` | Default for initial source-object inventory and optional room shell fitting. |
+| **Geometry model** (`geometry.model`) | `gpt-6.3-astra` | Default for geometry authoring (`reasoning_effort: "high"`). |
+| **Shell / inventory model** (`geometry.shell_stage.model`) | `gpt-6.3-astra` | Default for initial source-object inventory and optional room shell fitting. |
 | **Appearance model** (`appearance.model`) | `gpt-6.3-astra` | Authors materials and lighting with high reasoning effort. |
 | **Geometry mode** (`geometry.coverage_mode`) | `parallel` | The coordinator can dispatch up to `geometry.parallel_workers` workers or handle one group directly. Use `agent` for a single controller. |
 | **Refinement rounds** (`geometry.max_refinement_rounds`) | `1` | Set `--rounds N` to change the number of rounds. |
@@ -123,13 +123,17 @@ The two config files follow these templates:
 
 You can also copy a template by hand (`cp configs/run.example.json runs/my_room/run.json`) and edit `name`, `out` and the `input` paths. Every field is described in [Configuration & CLI Reference](docs/CONFIG.md).
 
-### 3. Prepare inputs from video/photo *(skip if you already have frames + cameras)*
+### 3. Prepare inputs from video, photo, or image folder *(skip if you already have frames + cameras)*
 
 ```bash
-aha3d prep --video data/my_room.mp4 --out data/my_room/pi3x
+# Single room: video, single photo, or image directory (--video and --image remain accepted)
+aha3d prep --source data/my_room.mp4 --out data/my_room/pi3x
+
+# Multi-room capture: Master GPT-6.3 Agent splits rooms and writes rooms/<room_id>/run.json
+aha3d prep --source house/ --out data/house --multi-room
 ```
 
-Leave `input.frames` at `null` to extract native frames from the source recorded in the prepared Pi3X bundle.
+`aha3d prep` uses built-in 32×32 patch-SSIM frame selection (`--num-frames auto|N`, no 32/64 cap), writes `diagnostics.json` and `diagnostics_bev.png`, and triggers a built-in `on_anomaly` 1-pass repair when anomalies are detected. Setting `input.pi3x` in `run.json` automatically resolves `observations.json` (when present), `cameras.json`, and `reference_samples.npz`.
 
 ### 4. Validate and run
 
@@ -152,7 +156,7 @@ aha3d export-browser --scene "$scene" --out runs/my_room/browser_demo
 
 Single-view agent reference renders use up to 720 pixels on the shorter side (1280 × 720 for a 16:9 view). Comparison sheets keep each panel at its intended size. Camera calibration and source-pixel coordinates use the original image dimensions.
 
-1. **Prep (`aha3d prep`)** — Extracts calibrated cameras (`cameras.json`), frames, and Pi3X reference point clouds (`reference_samples.npz`).
+1. **Prep (`aha3d prep`)** — Runs `--source <video | image | directory>` with 32×32 patch-SSIM selection (`--num-frames auto|N`), writes `observations.json` (for image folders), `cameras.json`, `reference_samples.npz`, and post-diagnostics (`diagnostics.json`, `diagnostics_bev.png`, with `on_anomaly` 1-pass repair). With `--multi-room`, a Master GPT-6.3 Agent writes `house_manifest.json` and emits per-room `rooms/<room_id>/run.json` files ready for `aha3d run`.
 2. **Geometry (`--stage geometry`)** — Optionally fits a locked room shell (`shell_stage.enabled: true`), then authors and refines editable Blender furniture meshes with built-in visual (`preview_compare`) and physical contact (`contact_report`) checks.
 3. **Appearance (`--stage appearance`)** — The author works from calibrated photos and the selected geometry or `input.source_scene`. Use the `scene` field in `appearance/materials_result.json` for the selected Blender file.
 4. **Browser Export (`aha3d export-browser`)** — Bakes photo textures (and optional Cycles lighting) into atlases and packs an interactive zero-CDN `demo.html` viewer.

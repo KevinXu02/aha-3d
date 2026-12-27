@@ -125,9 +125,12 @@ def run_round(config, context, work, index, previous, deadline):
     log, report = folder / 'trace.jsonl', folder / 'report.md'
     root = Path(context['project_root'])
     library, rt = context['reconstruction_script_library'], context['runtime']
+    service_tier = config.get('service_tier') or (config.get('runtime') or {}).get('service_tier') or rt.get('service_tier')
     cmd = ['codex', 'exec', '--skip-git-repo-check', '--model', config['model'],
            '-c', 'model_reasoning_effort=' + json.dumps(config['reasoning_effort']),
-           '-c', 'project_doc_max_bytes=0', '--sandbox', 'danger-full-access', '--json',
+           '-c', 'project_doc_max_bytes=0',
+           *(['-c', 'service_tier="fast"'] if service_tier == 'fast' else []),
+           '--sandbox', 'danger-full-access', '--json',
            '--output-last-message', str(report), '-']
     env = dict(os.environ, AHA3D_SCRIPT_LIBRARY=str(library), PYTHONPATH=str(root / 'src'),
                AHA3D_PYTHON=rt['python'], AHA3D_BLENDER=rt['blender'])

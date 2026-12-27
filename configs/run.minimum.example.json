@@ -4,19 +4,9 @@
   "out": "runs/example_room_minimum",
   "runtime": "configs/runtime.local.json",
   "input": {
-    "pi3x": "data/example_room/pi3x",
-    "frames": null,
-    "cameras": null,
-    "reference": null
+    "pi3x": "data/example_room/pi3x"
   },
   "minimum": {
-    "enabled": true,
-    "rounds": 1,
-    "model": "gpt-6.3-astra",
-    "reasoning_effort": "high",
-    "task_instructions": null,
-    "timeout_seconds": null
-  },
-  "geometry": {"enabled": false},
-  "appearance": {"enabled": false}
+    "enabled": true
+  }
 }

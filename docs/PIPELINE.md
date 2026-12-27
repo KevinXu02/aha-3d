@@ -6,8 +6,10 @@ AHA-3D reconstructs editable Blender rooms from video or multi-view photos acros
 Video / Photos
   │
   ▼
-[1. Prep]        tools/pi3x/reconstruct.py (aha3d prep)
-  │              -> frames, calibrated cameras.json, reference_samples.npz
+[1. Prep]        aha3d prep (tools/pi3x/reconstruct.py, diagnostics.py, partition.py)
+  │              -> SSIM frame selection -> observations.json, cameras.json, reference_samples.npz
+  │              -> diagnostics.json + diagnostics_bev.png (+ on_anomaly 1-pass repair)
+  │              -> (--multi-room: house_manifest.json -> rooms/<room_id>/run.json)
   ▼
 [2. Geometry]    src/aha3d/video_input/agent_geometry.py
   │              -> room shell -> initial layout -> geometry refinement (G1..GN)
@@ -23,10 +25,13 @@ Video / Photos
 
 ## Stage 1: Prep (`tools/pi3x/reconstruct.py`)
 
-`aha3d prep` invokes `tools/pi3x/reconstruct.py` in the configured Pi3X environment:
+`aha3d prep` runs native hybrid Pi3X preparation in the configured Pi3X environment:
 
-- Samples a video at 32 or 64 frames (or processes a single photograph) with a bounded processed pixel budget (`--pixel-limit`).
-- Predicts per-frame camera intrinsics/extrinsics (`cameras.json`), confidence-filtered reference point clouds (`reference_samples.npz`), and metadata (`inputs.json`).
+- **Unified `--source <video | image | directory>`**: accepts a video file, a single photograph, or a directory of images (`--video` and `--image` remain accepted) with a bounded processed pixel budget (`--pixel-limit`).
+- **Adaptive frame selection (`--num-frames auto|N`)**: removes the old 32/64 cap and defaults to `auto` using built-in 32×32 patch-SSIM selection (`tools/pi3x/selection.py`, VRAM-aware cap in `auto` mode; or pass any integer `N >= 2` or explicit `--frame-indices`).
+- **Calibrated bundle outputs**: predicts per-frame camera intrinsics/extrinsics (`cameras.json`), confidence-filtered reference point clouds (`reference_samples.npz`), and metadata (`inputs.json`). Image directories also emit native `observations.json`, which `input.pi3x` resolves automatically when `input.frames` is omitted.
+- **Automatic post-diagnostics & `on_anomaly` 1-pass repair**: `tools/pi3x/diagnostics.py` writes `diagnostics.json` and a 3-panel bird's-eye/elevation plot (`diagnostics_bev.png`). When `needs_review` is true, `src/aha3d/video_input/prep.py` escalates once to a Codex repair pass (`gpt-6.3-astra`) that inspects `diagnostics_bev.png`, archives attempt 1, repairs floor alignment or bad frames, and re-runs diagnostics (restoring attempt 1 if repair fails).
+- **Multi-room partitioning (`--multi-room`)**: `aha3d prep --source house/ --out data/house --multi-room` (`src/aha3d/video_input/partition.py`) renders numbered contact sheets for a Master GPT-6.3 Agent, splits multi-room captures (merging non-contiguous revisits) into `house_manifest.json` (`room_frames`, `bridge_frames`, `detail_frames`, `rejected_frames`), runs per-room Pi3X + post-diagnostics, and emits standard single-room `rooms/<room_id>/run.json` files ready for `aha3d run`.
 - Outputs are treated strictly as read-only reference geometry; the authored Blender room is constructed cleanly in Stage 2.
 
 ## Stage 2: Geometry (`src/aha3d/video_input/agent_geometry.py`)
@@ -34,12 +39,12 @@ Video / Photos
 Geometry reconstruction builds an editable, semantically grouped Blender room aligned to the recovered source cameras:
 
 1. **Source Inventory & Optional Room Shell Stage** (`source_inventory.py`, `shell_fit.py`, `geometry_support/structure.py`):
-   - Defaults to `gpt-6.2-sol` (`geometry.shell_stage.model`) to build a thorough initial source-object inventory and fit the room shell.
+   - Defaults to `gpt-6.3-astra` (`geometry.shell_stage.model`) to build a thorough initial source-object inventory and fit the room shell.
    - Controlled by `geometry.object_coverage`: `all` (**default**, includes all visible tabletop/shelf/wall/floor small objects) or `main` (major/obvious furniture and structure only).
    - **Optional Room Shell (`geometry.shell_stage.enabled`, default `true`)**: enabled by default (with Pi3X `reference_samples.npz`) to fit and lock structural room surfaces (walls, floors, ceilings, columns, openings) against multi-view depth and camera clearance checks before furniture authoring. Set `enabled: false` to skip the separate shell stage and author the room directly.
 2. **Geometry Refinement: Parallel and Single-Agent Modes** (`agent_geometry.py`, `coverage_dispatch.py`, `coverage_queue.py`, `coverage_merge_blender.py`):
-   - **Single-agent (`coverage_mode: "agent"`)**: a single geometry controller (`gpt-6.2-astra` by default) refines the scene across `max_refinement_rounds` episodes.
-   - **Default (`coverage_mode: "parallel"`, one refinement round)**: zone workers refine the same verified parent concurrently, up to `geometry.parallel_workers` (default 6). The controller merges edits by root (`coverage_merge_blender.py`). Because parallel mode spawns multiple worker conversations per round, it is **significantly more expensive** in API tokens — **`gpt-6.2-sol` is strongly recommended** when using `parallel`.
+   - **Single-agent (`coverage_mode: "agent"`)**: a single geometry controller (`gpt-6.3-astra` by default) refines the scene across `max_refinement_rounds` episodes.
+   - **Default (`coverage_mode: "parallel"`, one refinement round)**: zone workers (`gpt-6.3-astra` by default) refine the same verified parent concurrently, up to `geometry.parallel_workers` (default 6). The controller merges edits by root (`coverage_merge_blender.py`). Because parallel mode spawns multiple worker conversations per round, it uses more API tokens than single-agent mode or Minimum Mode.
    - From Round 2 onward, both modes reopen the full scene for re-audit, including previously accepted roots. Each round has [separate mandatory reviews](CONFIG.md#geometry) for unresolved issues, contacts and depth evidence. The final round must clear the queue.
    - Each revision is verified for structural ownership, placement/contact stability (`placement_check.py`), and source alignment before selection.
    - Static `inspect_xray`, room `compare_depth` without slots, and targeted `diagnose` share [Review](minimum_tools/inspection_and_verification.md). Triggered geometry defaults to V5b X-rays and signed depth (**+ farther / − nearer**). Use exact object IDs or a world-space `bbox` for local context. Workers can run `inspect_bounds`, `inspect_objects`, `measure_depth`, `suggest_fit`, `check_contacts` and `compare_candidate`. Fit suggestions are read-only.

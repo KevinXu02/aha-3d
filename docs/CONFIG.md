@@ -1,6 +1,31 @@
 # Configuration & CLI reference
 
-Create one machine profile with `aha3d init`, then one run file per scene. The runtime profile holds executable paths, checkpoints and GPU choices. The run file binds the source observations, selected stages and output directory. Use a distinct output directory for each configuration. Start from `configs/runtime.example.json` and `configs/run.example.json` (or `configs/run.gpt-6.3-astra.example.json` for an all-`gpt-6.3-astra` run with `agent_direct` appearance).
+Create one machine profile with `aha3d init`, then one run file per scene. The runtime profile holds executable paths, checkpoints and GPU choices. The run file binds the source observations, selected stages and output directory. Use a distinct output directory for each configuration. Start from `configs/runtime.example.json` and `configs/run.example.json` (or `configs/run.gpt-6.3-astra.example.json` for an explicit preset with `"joint_fit": "selective"`).
+
+A standard run file needs only 5 fields (`configs/run.example.json`), and Minimum Mode adds one block (`configs/run.minimum.example.json`):
+
+```json
+{
+  "schema_version": 1,
+  "name": "example_room",
+  "out": "runs/example_room",
+  "runtime": "configs/runtime.local.json",
+  "input": { "pi3x": "data/example_room/pi3x" }
+}
+```
+
+```json
+{
+  "schema_version": 1,
+  "name": "example_room_minimum",
+  "out": "runs/example_room_minimum",
+  "runtime": "configs/runtime.local.json",
+  "input": { "pi3x": "data/example_room/pi3x" },
+  "minimum": { "enabled": true }
+}
+```
+
+Setting `input.pi3x` automatically resolves `observations.json` (when present), `cameras.json`, and `reference_samples.npz`. Omitted `geometry`, `appearance`, and `export_browser` sections use their `gpt-6.3-astra` defaults below.
 
 ## Run modes
 
@@ -63,6 +88,7 @@ The default file is `configs/runtime.local.json` (git-ignored). The tables give 
 | `gpu` | `0` | Nonnegative integer CUDA GPU index for a single-device run. |
 | `gpus` | `null` → single `gpu` | Nonempty list of distinct nonnegative integer indices, or `null`. Spread CUDA jobs across the listed GPUs. |
 | `threads` | `null` → automatic | Positive integer or `null`. CPU thread count for jobs using the runtime thread setting. `INDOOR_THREADS` takes precedence. |
+| `service_tier` | `null` → `"default"` | `"default"`, `"fast"`, or `null`. Propagated to `codex exec` and `codex app-server` sessions. |
 | `gpu_lock` | `null` → `<tempdir>/aha3d-locks/gpu{gpu}.lock` | Lock path or `null`. Include the literal `{gpu}` for a lock per device. A single path uses the first chosen GPU. |
 | `pi3x` | `null` | Object or `null`. Environment for preparing a bundle from raw media. |
 | `pi3x.python` | Required in `pi3x` | Pi3X Python executable. Without a Pi3X block, prep uses `runtime.python`. |
@@ -94,28 +120,33 @@ The default file is `configs/runtime.local.json` (git-ignored). The tables give 
 
 ### Input
 
-All six fields accept a nonempty path or `null`. Supply either a prepared Pi3X directory or both frames and cameras.
+All six fields accept a nonempty path or `null`. Supply either a prepared Pi3X directory or both frames and cameras. Supplying `input.pi3x` automatically resolves `observations.json` (when present), `cameras.json`, and `reference_samples.npz`.
 
 | Input field | Default | Meaning |
 | --- | --- | --- |
 | `video` | `null` | Original source media. During extraction, the path must match the Pi3X source recorded in `inputs.json`. |
-| `frames` | `null` | Native frame manifest or directory containing `manifest.json`. If omitted, extract the indexed frames from the source in the bundle. |
+| `frames` | `null` → `<pi3x>/observations.json` when present | Native frame manifest or directory containing `manifest.json`. When omitted with `input.pi3x`, resolves `<pi3x>/observations.json` if present, otherwise extracts the indexed frames from the source recorded in the bundle. |
 | `cameras` | `null` → `<pi3x>/cameras.json` with a bundle | Calibrated cameras matching the frame slots. |
-| `pi3x` | `null` | Prepared bundle directory. Direct appearance needs photos and cameras and can run without depth predictions. |
+| `pi3x` | `null` | Prepared bundle directory. Auto-resolves `observations.json` (when present), `cameras.json`, and `reference_samples.npz`. Direct appearance needs photos and cameras and can run without depth predictions. |
 | `reference` | `null` → `<pi3x>/reference_samples.npz` when available for shell fitting or Minimum Mode | Reference point samples for geometry and measurement. |
 | `source_scene` | `null` | Existing calibrated Blender scene for appearance-only reconstruction. A full run uses the newly selected geometry. |
 
 ### Geometry
 
+Defaults: `enabled: true`, `model: "gpt-6.3-astra"`, `shell_stage.model: "gpt-6.3-astra"` (`shell_stage.enabled: true`), `coverage_mode: "parallel"` (up to 6 workers), `object_coverage: "all"`, and `max_refinement_rounds: 1`.
+
+<details markdown="1">
+<summary>Advanced geometry parameters</summary>
+
 | Geometry field | Default | Allowed values and meaning |
 | --- | --- | --- |
 | `enabled` | `true` | Boolean. Include geometry in the default run mode. |
-| `model` | `"gpt-6.2-astra"` | Nonempty model ID or `null` for the default. Authors and reviews geometry. |
+| `model` | `"gpt-6.3-astra"` | Nonempty model ID or `null` for the default. Authors and reviews geometry. |
 | `reasoning_effort` | `"high"` | `low`, `medium`, `high`, `xhigh`. Main geometry controller and major furniture coverage workers. |
 | `source_inventory_reasoning_effort` | `"medium"` (`"low"` if `reasoning_effort` is `"low"`) | `low`, `medium`, `high`, `xhigh`, or `null` for default. Initial source-object inventory pass. |
 | `small_object_reasoning_effort` | `"medium"` (`"low"` if `reasoning_effort` is `"low"`) | `low`, `medium`, `high`, `xhigh`, or `null` for default. Non-furniture / small-object coverage workers. |
 | `merge_reasoning_effort` | `"medium"` (`"low"` if `reasoning_effort` is `"low"`) | `low`, `medium`, `high`, `xhigh`, or `null` for default. Coverage merge conversations. |
-| `coverage_mode` | `"parallel"` | `agent` uses one controller. `parallel` lets the controller delegate coverage and typically costs more than single-agent or Minimum Mode. Prefer `gpt-6.3-astra` for parallel quality and token efficiency. |
+| `coverage_mode` | `"parallel"` | `agent` uses one controller. `parallel` lets the controller delegate coverage and typically costs more than single-agent or Minimum Mode. |
 | `parallel_workers` | `6` | Positive upper bound N. The coordinator chooses 1 to N zones, can merge or repartition the proposal and may dispatch up to N workers. It can handle a single group directly at any size. |
 | `object_coverage` | `"all"` | `all` includes visible small objects. `main` focuses on room structure, major furniture and appliances. |
 | `max_refinement_rounds` | `1` | Nonnegative integer episode limit, or `null` for no configured limit. `0` skips refinement. An aborted episode spends a round. |
@@ -124,10 +155,10 @@ All six fields accept a nonempty path or `null`. Supply either a prepared Pi3X d
 | `auto_image_limit` | `12` | Positive integer. Automatic pages stop at the first of 12 images, 9 MP or 3.5 MB before base64. Lower this setting for smaller batches. JPEG previews use a 1280 px long side at most, quality 86 for RGB and 95 with 4:4:4 sampling for overlays. Originals stay on disk. |
 | `context_rotate_tokens` | `200000` | Positive integer or `null` for default. Check the last turn’s input tokens at group and merge boundaries and before delivering a new render review or diagnostics. Rotation waits for queued pages. This is a soft threshold. |
 | `episode_rotate_tokens` | `200000` | Positive integer or `null` for default. Rotate the geometry controller conversation at an episode boundary once the last turn's `input_tokens` reaches this threshold. |
-| `shell_stage` | `{"enabled":true,"record":null,"model":"gpt-6.2-sol","reasoning_effort":"high","review_reasoning_effort":"medium"}` | Object or `null` to skip. In shared agent mode the default shell model is the geometry model. |
+| `shell_stage` | `{"enabled":true,"record":null,"model":"gpt-6.3-astra","reasoning_effort":"high","review_reasoning_effort":"medium"}` | Object or `null` to skip. In shared agent mode the default shell model is the geometry model. |
 | `shell_stage.enabled` | `true` in the default block | Boolean, required when supplying a shell object. Enables structural shell fitting. |
 | `shell_stage.record` | `null` | Reviewed shell record file or `null`. Requires an enabled shell and matching source/reference bindings. |
-| `shell_stage.model` | `"gpt-6.2-sol"` in separate mode | Nonempty model ID or `null` for the default. Covers source-object inventory and shell preparation. Shared mode requires the geometry model. |
+| `shell_stage.model` | `"gpt-6.3-astra"` in separate mode | Nonempty model ID or `null` for the default. Covers source-object inventory and shell preparation. Shared mode requires the geometry model. |
 | `shell_stage.reasoning_effort` | Inherit `geometry.reasoning_effort` (`"high"`) | `low`, `medium`, `high`, `xhigh`, or `null` to inherit. Applies to shell inventory and layout decisions. |
 | `shell_stage.review_reasoning_effort` | `"medium"` (`"low"` if `shell_stage.reasoning_effort` is `"low"`) | `low`, `medium`, `high`, `xhigh`, or `null` for default. Applies to shell patch, layout and repair reviews. |
 | `shell_stage.save_raw_candidates` | `false` | Set to `true` to save full SAM3 candidate masks for offline reselection. Selected masks and review evidence are always retained. |
@@ -151,7 +182,14 @@ Only rounds ending in selection on the final candidate’s lineage count toward 
 
 A `model_budget` object requires a `ledger` file path, positive finite `limit_usd`, `reserve_usd` and `request_timeout_seconds`, positive integer `max_answer_chars` and `max_requests`, and `rates_per_million` mapping each model ID to three nonnegative prices for uncached input, cached input and output tokens. Optional `stage_allowances` entries override the per-stage reservation floor (default `reserve_usd`) and `output_tokens` (default `8000`). Optional `long_context` applies `input_multiplier` and `output_multiplier` above `threshold_input_tokens` (default no threshold). These advanced settings pass through to the geometry controller. Use absolute paths for `initial_candidate`, `repair_seed` and the budget ledger when launching outside the project root.
 
+</details>
+
 ### Appearance
+
+Defaults: `enabled: true`, `model: "gpt-6.3-astra"`, `reasoning_effort: "high"`, `joint_fit: "off"`, and `review_views: 6`.
+
+<details markdown="1">
+<summary>Advanced appearance parameters</summary>
 
 | Appearance field | Default | Allowed values and meaning |
 | --- | --- | --- |
@@ -161,6 +199,8 @@ A `model_budget` object requires a `ledger` file path, positive finite `limit_us
 | `task_instructions` | `null` | Scene-specific instruction string for the appearance agent. |
 | `joint_fit` | `"off"` | Choose `off` to keep the authored result or `selective` to fit regional lighting, material gains, roughness and bump strength. |
 | `review_views` | `6` | Positive integer. Suggested direct author review count and maximum input views for selective fitting and validation together. |
+
+</details>
 
 ### Direct appearance
 
@@ -224,14 +264,21 @@ aha3d check-config --runtime configs/runtime.local.json
 
 ### `aha3d prep`
 
-Run Pi3X on a video or single photograph to produce calibrated cameras and reference point clouds.
+Run native hybrid Pi3X prep on a video, single photograph, or image directory to produce calibrated cameras, reference point clouds, and post-reconstruction diagnostics.
 
 ```bash
-aha3d prep --video data/my_room.mp4 --out data/my_room/pi3x [--num-frames 32|64]
-aha3d prep --image data/my_room.jpg --out data/my_room/pi3x
+aha3d prep --source data/my_room.mp4 --out data/my_room/pi3x [--num-frames auto|N]
+aha3d prep --source data/my_room_photos/ --out data/my_room/pi3x
+aha3d prep --source data/my_room.jpg --out data/my_room/pi3x
+aha3d prep --source house/ --out data/house --multi-room
 ```
 
-Flags: `--video` / `--image`, `--out`, `--runtime`, `--upstream`, `--checkpoint`, `--num-frames` (`32` or `64`), `--frame-indices`, `--pixel-limit` (default `255000`), `--confidence` (default `0.5`), `--dry-run`.
+- **Unified input**: `--source <video | image | directory>` accepts a video file, single photograph, or directory of images (`--video` and `--image` remain accepted).
+- **Frame selection (`--num-frames auto|N`)**: removes the old 32/64 cap and defaults to `auto` using built-in 32×32 patch-SSIM adaptive selection (or pass any integer `N >= 2`). Image directories emit a native `observations.json` that `input.pi3x` resolves automatically.
+- **Post-diagnostics & `on_anomaly` repair**: every prep run writes `diagnostics.json` and `diagnostics_bev.png`. When anomalies are flagged (`needs_review: true`), built-in `on_anomaly` 1-pass agentic repair invokes Codex (`gpt-6.3-astra`) to inspect `diagnostics_bev.png`, fix floor alignment or drop outlier frames, archive attempt 1, and re-run diagnostics.
+- **Multi-room mode (`--multi-room`)**: `aha3d prep --source house/ --out data/house --multi-room` uses a Master GPT-6.3 Agent to split a multi-room capture into individual rooms, writes `house_manifest.json` (`room_frames`, `bridge_frames`, `detail_frames`, `rejected_frames`), runs per-room Pi3X + diagnostics, and emits standard single-room `rooms/<room_id>/run.json` files ready for `aha3d run`.
+
+Flags: `--source` (or `--video` / `--image`), `--out`, `--multi-room`, `--emit-run-json`, `--model` (default `gpt-6.3-astra`), `--runtime`, `--upstream`, `--checkpoint`, `--num-frames` (`auto` or integer `>= 2`), `--max-frames`, `--frame-indices`, `--pixel-limit` (default `255000`), `--confidence` (default `0.5`), `--dry-run`.
 
 ### `aha3d run`
 

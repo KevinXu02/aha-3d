@@ -16,7 +16,7 @@ Open this repository in **Codex**, **Claude Code**, or **Antigravity** and paste
 2. **Scene Configuration (`runs/<scene>/run.json`)**
    - Asks for your input source (raw video/photo, prepared Pi3X bundle, frames+cameras, or existing `.blend`) and desired stages (`prep`, `geometry`, `appearance`, `all`, `export-browser`).
    - Explains that the **Room Shell stage (`geometry.shell_stage.enabled`) is optional** (`true` by default to lock walls/floor/ceiling from Pi3X reference points first; can be set to `false` to skip).
-   - Starts with one parallel refinement round and all visible objects. Geometry uses `gpt-6.2-astra`, inventory and the optional shell use `gpt-6.2-sol`, and direct appearance uses `gpt-6.3-astra`.
+   - Starts with one parallel refinement round and all visible objects. Geometry, inventory/shell, and direct appearance all default to `gpt-6.3-astra`.
    - For appearance alone, pairs the calibrated source scene with its observations. One Blender session authors materials and lighting. Review defaults to six views. The Astra 6.3 preset enables selective fitting.
    - Explains the cost of parallel workers and the single-controller option (`coverage_mode: "agent"`).
 3. **Validation, Dry-Run, and Execution**

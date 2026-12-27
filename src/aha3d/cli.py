@@ -13,8 +13,6 @@ import sys
 from . import oss_config as cfg, plugins
 from . import runtime as rt_helpers
 
-IMAGE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff'})
-
 
 def _default_root() -> Path:
     return Path(__file__).resolve().parents[2]
@@ -206,6 +204,8 @@ def _cmd_check_config(args, root: Path) -> int:
             rows.append(('Python', str(runtime_cfg.get('python', '<missing>'))))
             rows.append(('Blender', str(runtime_cfg.get('blender', '<missing>'))))
             rows.append(('GPU / Threads', f'gpu={runtime_cfg.get("gpu")} threads={runtime_cfg.get("threads") or "auto"}'))
+            if runtime_cfg.get('service_tier'):
+                rows.append(('Service tier', str(runtime_cfg['service_tier'])))
             if runtime_cfg.get('pi3x'):
                 rows.append(('Pi3X', str(runtime_cfg['pi3x'].get('python'))))
             if runtime_cfg.get('sam3'):
@@ -255,53 +255,76 @@ def _cmd_check_config(args, root: Path) -> int:
     return 0
 
 
+def _parse_num_frames(value: str) -> str | int:
+    text = str(value).strip().lower()
+    if text == 'auto':
+        return 'auto'
+    try:
+        parsed = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be 'auto' or an integer >= 2") from exc
+    if parsed < 2:
+        raise argparse.ArgumentTypeError("must be 'auto' or an integer >= 2")
+    return parsed
+
+
 def _cmd_prep(args, root: Path) -> int:
+    if args.multi_room and args.frame_indices:
+        raise ValueError('--frame-indices cannot be combined with --multi-room')
+
     runtime_cfg = cfg.load_runtime(args.runtime, root, check_exists=not args.dry_run)
-    pi3x = runtime_cfg.get('pi3x') or {}
-    python_bin = pi3x.get('python') or runtime_cfg['python']
-
-    upstream = args.upstream or pi3x.get('repo')
-    checkpoint = args.checkpoint or pi3x.get('checkpoint')
-    if not upstream:
-        raise ValueError('Pi3X upstream repo is required (set runtime.pi3x.repo or pass --upstream)')
-    if not checkpoint:
-        raise ValueError('Pi3X checkpoint is required (set runtime.pi3x.checkpoint or pass --checkpoint)')
-
-    upstream_path, u_unres = cfg.resolve_path(root, str(upstream))
-    ckpt_path, c_unres = cfg.resolve_path(root, str(checkpoint))
-    if u_unres or c_unres:
-        raise ValueError(f'Unresolved environment variable in Pi3X path: {", ".join(u_unres + c_unres)}')
-
-    script = root / 'tools/pi3x/reconstruct.py'
-    if not script.is_file():
-        raise ValueError(f'Missing Pi3X script: {script}')
-
-    cmd = [python_bin, str(script)]
-    if args.image:
-        cmd += ['--image', str(Path(args.image).resolve())]
+    source = args.source or args.image or args.video
+    if args.runtime:
+        rt_path = cfg.resolve_runtime_path(root, args.runtime)
+        try:
+            runtime_ref = str(rt_path.relative_to(root))
+        except ValueError:
+            runtime_ref = str(rt_path)
     else:
-        source = Path(args.video).resolve()
-        flag = '--image' if source.suffix.lower() in IMAGE_SUFFIXES else '--video'
-        cmd += [flag, str(source)]
-    cmd += [
-        '--upstream', upstream_path,
-        '--checkpoint', ckpt_path,
-        '--output', str(Path(args.out).resolve()),
-        '--num-frames', str(args.num_frames),
-        '--pixel-limit', str(args.pixel_limit),
-        '--confidence', str(args.confidence),
-    ]
-    if args.frame_indices:
-        cmd += ['--frame-indices', str(Path(args.frame_indices).resolve())]
+        runtime_ref = None
 
-    gpu = rt_helpers.gpu_choices(runtime_cfg)[0]
+    service_tier = runtime_cfg.get('service_tier')
+    if args.multi_room:
+        from .video_input import partition
+        result = partition.partition_and_prepare_house(
+            source=source,
+            out=args.out,
+            runtime_cfg=runtime_cfg,
+            root=root,
+            upstream=str(args.upstream) if args.upstream else None,
+            checkpoint=str(args.checkpoint) if args.checkpoint else None,
+            num_frames=args.num_frames,
+            max_frames=args.max_frames,
+            pixel_limit=args.pixel_limit,
+            confidence=args.confidence,
+            service_tier=service_tier,
+            model=args.model,
+            runtime_ref=runtime_ref,
+            dry_run=args.dry_run,
+        )
+    else:
+        from .video_input import prep
+        result = prep.prepare_room(
+            source=source,
+            out=args.out,
+            runtime_cfg=runtime_cfg,
+            root=root,
+            upstream=str(args.upstream) if args.upstream else None,
+            checkpoint=str(args.checkpoint) if args.checkpoint else None,
+            num_frames=args.num_frames,
+            max_frames=args.max_frames,
+            frame_indices=args.frame_indices,
+            pixel_limit=args.pixel_limit,
+            confidence=args.confidence,
+            service_tier=service_tier,
+            model=args.model,
+            emit_run_json=args.emit_run_json,
+            runtime_ref=runtime_ref,
+            dry_run=args.dry_run,
+        )
+
     if args.dry_run:
-        print(json.dumps({'command': cmd, 'gpu': gpu}, indent=2))
-        return 0
-    if not rt_helpers.visible_gpus([gpu]):
-        raise ValueError(f'Pi3X GPU {gpu} is hidden by CUDA_VISIBLE_DEVICES')
-    env = dict(os.environ, **rt_helpers.gpu_env(gpu))
-    subprocess.run(cmd, cwd=root, env=env, check=True)
+        print(json.dumps(result, indent=2))
     return 0
 
 
@@ -487,19 +510,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument('--runtime', default=None, help='Override runtime profile path or name')
 
     # prep
-    p_prep = subs.add_parser('prep', help='Prepare Pi3X reference geometry and cameras from a video or photograph')
+    p_prep = subs.add_parser('prep', help='Prepare Pi3X reference geometry and cameras from a video, photo directory, or photograph')
     src = p_prep.add_mutually_exclusive_group(required=True)
+    src.add_argument('--source', type=Path, help='Input video file, photo directory, or single photograph')
     src.add_argument('--video', type=Path, help='Input video file (or single image)')
     src.add_argument('--image', type=Path, help='Single input photograph')
-    p_prep.add_argument('--out', type=Path, required=True, help='New output directory for Pi3X bundle')
+    p_prep.add_argument('--out', type=Path, required=True, help='New output directory for Pi3X bundle (or house root with --multi-room)')
     p_prep.add_argument('--runtime', default=None, help='Runtime profile path or name')
     p_prep.add_argument('--upstream', type=Path, default=None, help='Override runtime.pi3x.repo')
     p_prep.add_argument('--checkpoint', type=Path, default=None, help='Override runtime.pi3x.checkpoint')
-    p_prep.add_argument('--num-frames', type=int, choices=(32, 64), default=32, help='Frame count tier for video')
-    p_prep.add_argument('--frame-indices', type=Path, default=None, help='Optional JSON list of native frame indices')
+    p_prep.add_argument('--num-frames', type=_parse_num_frames, default='auto', help="Frame budget: 'auto' (default) or any integer >= 2")
+    p_prep.add_argument('--max-frames', type=int, default=None, help='Optional upper bound when --num-frames auto is used')
+    p_prep.add_argument('--frame-indices', type=Path, default=None, help='Optional JSON list of native frame indices or filenames')
     p_prep.add_argument('--pixel-limit', type=int, default=255000, help='Pi3X processed pixel budget')
     p_prep.add_argument('--confidence', type=float, default=0.5, help='Pi3X point confidence threshold')
-    p_prep.add_argument('--dry-run', action='store_true', help='Print resolved Pi3X command without running')
+    p_prep.add_argument('--multi-room', action='store_true', help='Partition a multi-room house with Master GPT-6.3 Agent and prepare each room')
+    p_prep.add_argument('--emit-run-json', action='store_true', help='Also write a minimal sibling run.json for single-room prep')
+    p_prep.add_argument('--model', default=cfg.DEFAULT_GEOMETRY_MODEL, help='Model ID for anomaly repair and --multi-room partitioning')
+    p_prep.add_argument('--dry-run', action='store_true', help='Print resolved Pi3X prep plan without running')
 
     # run
     p_run = subs.add_parser('run', help='Run reconstruction from a run.json config')

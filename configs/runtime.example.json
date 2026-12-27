@@ -4,6 +4,7 @@
   "blender": "${BLENDER_BIN}",
   "gpu": 0,
   "threads": null,
+  "service_tier": "default",
   "pi3x": {
     "python": "${PI3X_PYTHON}",
     "repo": "${PI3X_REPO}",

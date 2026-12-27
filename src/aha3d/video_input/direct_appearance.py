@@ -70,9 +70,12 @@ Use your own scripts for remaining work. {assets}, prior reconstructions, other 
         prompt += 'USER TASK:\n' + task + '\n'
     (out / 'prompt.txt').write_text(prompt)
     log = out / 'author.jsonl'
+    service_tier = config.get('service_tier') or rt.get('service_tier')
     cmd = ['codex', 'exec', '--skip-git-repo-check', '--model', config['model'],
            '-c', 'model_reasoning_effort=' + json.dumps(config['reasoning_effort']),
-           '-c', 'project_doc_max_bytes=0', '--sandbox', 'workspace-write', '--json',
+           '-c', 'project_doc_max_bytes=0',
+           *(['-c', 'service_tier="fast"'] if service_tier == 'fast' else []),
+           '--sandbox', 'workspace-write', '--json',
            '--output-last-message', str(out / 'report.md'), '-']
     started = time.monotonic()
     with runtime.gpu_slot(config.get('gpu_lock'), runtime.gpu_choices(rt)) as gpu, log.open('w') as stream:

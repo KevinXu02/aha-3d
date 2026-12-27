@@ -15,8 +15,8 @@ from . import plugins, runtime as runtime_helpers
 SCHEMA_VERSION = 1
 DEFAULT_RUNTIME_REL = 'configs/runtime.local.json'
 DEFAULT_MINIMUM_MODEL = 'gpt-6.3-astra'
-DEFAULT_GEOMETRY_MODEL = 'gpt-6.2-astra'
-DEFAULT_SHELL_MODEL = 'gpt-6.2-sol'
+DEFAULT_GEOMETRY_MODEL = 'gpt-6.3-astra'
+DEFAULT_SHELL_MODEL = 'gpt-6.3-astra'
 DEFAULT_APPEARANCE_MODEL = 'gpt-6.3-astra'
 PARALLEL_RECOMMENDED_MODEL = 'gpt-6.3-astra'
 DEFAULT_COVERAGE_MODE = 'parallel'
@@ -33,6 +33,7 @@ GEOMETRY_ROTATE_DEFAULTS = {
 }
 DEFAULT_OBJECT_COVERAGE = 'all'
 REASONING_EFFORTS = ('low', 'medium', 'high', 'xhigh')
+SERVICE_TIERS = ('default', 'fast')
 COVERAGE_MODES = ('agent', 'parallel')
 OBJECT_COVERAGE_LEVELS = ('all', 'main')
 
@@ -56,7 +57,7 @@ _ENV_PATTERN = re.compile(r'\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_
 
 _RUNTIME_KEYS = frozenset({
     'schema_version', 'python', 'blender', 'workbench_blender', 'gpu', 'gpus', 'threads',
-    'pi3x', 'sam3', 'appearance_metrics', 'gpu_lock', 'plugins',
+    'service_tier', 'pi3x', 'sam3', 'appearance_metrics', 'gpu_lock', 'plugins',
 })
 _PI3X_KEYS = frozenset({'python', 'repo', 'checkpoint'})
 _SAM3_KEYS = frozenset({'python', 'checkpoint'})
@@ -263,6 +264,13 @@ def validate_runtime(runtime: dict, root: Path, *, check_exists: bool = True) ->
     else:
         resolved['threads'] = threads
 
+    if 'service_tier' in runtime and runtime['service_tier'] is not None:
+        tier = runtime['service_tier']
+        if tier not in SERVICE_TIERS:
+            errors.append(f'runtime.service_tier: must be null or one of {", ".join(SERVICE_TIERS)}')
+        else:
+            resolved['service_tier'] = tier
+
     if runtime.get('gpu_lock') is not None:
         if not _is_nonempty_str(runtime['gpu_lock']):
             errors.append('runtime.gpu_lock: must be null or a nonempty path')
@@ -439,6 +447,16 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
                     path = path / 'manifest.json'
                 if not (path.is_dir() if key == 'pi3x' else path.is_file()):
                     errors.append(f'run.input.{key}: path not found at {path}')
+
+        if (
+            resolved_input.get('pi3x')
+            and not resolved_input.get('frames')
+            and not resolved_input.get('video')
+            and not unresolved_env_vars(resolved_input['pi3x'])
+        ):
+            obs = Path(resolved_input['pi3x']) / 'observations.json'
+            if obs.is_file():
+                resolved_input['frames'] = str(obs.resolve())
 
         has_frames_cams = bool(resolved_input.get('frames') and resolved_input.get('cameras'))
         has_pi3x = bool(resolved_input.get('pi3x'))
@@ -852,11 +870,14 @@ def compile_pipeline_config(
     if model_override is not None:
         if not _is_nonempty_str(model_override):
             raise ValueError('--model must be a nonempty model ID')
+        override = model_override.strip()
         if stage == 'minimum':
-            minimum['model'] = model_override.strip()
+            minimum['model'] = override
         else:
-            geom['model'] = model_override.strip()
-            app['model'] = model_override.strip()
+            geom['model'] = override
+            app['model'] = override
+            if isinstance(geom.get('shell_stage'), dict):
+                geom['shell_stage'] = dict(geom['shell_stage'], model=override)
     if rounds_override is not None:
         if stage == 'minimum':
             if not _is_int(rounds_override) or rounds_override not in (1, 2):
@@ -902,6 +923,10 @@ def compile_pipeline_config(
     for key in ('video', 'frames', 'cameras', 'pi3x', 'reference', 'source_scene'):
         if inp.get(key):
             compiled[key] = inp[key]
+    if 'frames' not in compiled and not compiled.get('video') and compiled.get('pi3x'):
+        obs = Path(compiled['pi3x']) / 'observations.json'
+        if obs.is_file():
+            compiled['frames'] = str(obs.resolve())
     if 'cameras' not in compiled and compiled.get('pi3x'):
         compiled['cameras'] = str(Path(compiled['pi3x']) / 'cameras.json')
     shell = geom.get('shell_stage')
@@ -976,45 +1001,7 @@ def scaffold_run_config(runtime_ref: str | Path, *, name: str = 'my_room') -> di
         'out': f'runs/{name}',
         'runtime': str(runtime_ref),
         'input': {
-            'video': None,
-            'frames': None,
-            'cameras': f'data/{name}/pi3x/cameras.json',
             'pi3x': f'data/{name}/pi3x',
-            'reference': f'data/{name}/pi3x/reference_samples.npz',
-            'source_scene': None,
-        },
-        'geometry': {
-            'enabled': True,
-            'model': DEFAULT_GEOMETRY_MODEL,
-            'reasoning_effort': 'high',
-            'source_inventory_reasoning_effort': 'medium',
-            'small_object_reasoning_effort': 'medium',
-            'merge_reasoning_effort': 'medium',
-            'coverage_mode': DEFAULT_COVERAGE_MODE,
-            'parallel_workers': DEFAULT_PARALLEL_WORKERS,
-            'object_coverage': DEFAULT_OBJECT_COVERAGE,
-            'max_refinement_rounds': DEFAULT_REFINEMENT_ROUNDS,
-            **GEOMETRY_FEEDBACK_DEFAULTS,
-            **GEOMETRY_ROTATE_DEFAULTS,
-            'shell_stage': {
-                'enabled': True,
-                'record': None,
-                'model': DEFAULT_SHELL_MODEL,
-                'reasoning_effort': 'high',
-                'review_reasoning_effort': 'medium',
-            },
-        },
-        'appearance': {
-            'enabled': True,
-            'model': DEFAULT_APPEARANCE_MODEL,
-            'reasoning_effort': 'high',
-            'joint_fit': 'off',
-            'review_views': 6,
-        },
-        'export_browser': {
-            'enabled': False,
-            'bake_lighting': False,
-            'out': None,
         },
     }
 
