@@ -10,9 +10,8 @@ import numpy as np
 
 from aha3d.io import file_record, read, write, now
 from aha3d.engine.evidence import MAX_IMAGES, display, pages as image_pages
-from aha3d.engine.decision import BOOLEAN, INTEGER, STRING, array, strict_object, NO_TOOLS
+from aha3d.engine.decision import BOOLEAN, INTEGER, STRING, NO_TOOLS, Thread, array, strict_object
 from aha3d.engine.geometry import FINDING
-from aha3d.engine.improved import CheckedThread
 from aha3d.video_input import geometry_review, geometry_review_pages, pose_icp
 
 
@@ -33,10 +32,11 @@ def decision_directory(directory, name, attempts=3):
         records = [r for r in read(state_path).get('calls', []) if r.get('name') == name]
         if not records:
             return candidate
-        if records[-1].get('status') == 'validated':
+        status = records[-1].get('status')
+        if status in ('validated', 'retry_authorized'):
             return candidate
-        if records[-1].get('status') != 'failed':
-            raise ValueError('Decision attempt is incomplete; inspect its writer: ' + str(candidate))
+        if status != 'failed':
+            raise ValueError(f'Decision stopped with {status}. Inspect {candidate} before retrying.')
     raise ValueError('Decision failed after retained attempts: ' + str(directory))
 
 
@@ -45,15 +45,16 @@ def _call(config, directory, name, prompt, schema, images, validate):
     directory = Path(directory)
     if len(next(image_pages(images), [])) != len(images):
         raise ValueError('Review call exceeds page attachment limits: ' + name)
-    thread = CheckedThread(decision_directory(directory, name), model=config.get('review_model', 'gpt-6-astra'),
-                           effort=config.get('review_reasoning_effort', 'high'), transport='app-server')
+    thread = Thread(decision_directory(directory, name), config=config,
+                    model=config.get('review_model', config.get('model')),
+                    effort=config.get('review_reasoning_effort', config.get('reasoning_effort', 'high')),
+                    deadline_unix=config.get('geometry_deadline_unix'))
     if config.get('reconstruction_local_tools'):
         from .reconstruction_scripts import configure_thread
         configure_thread(thread, config, config['project_root'])
     try:
         result = thread.ask(name, NO_TOOLS + '\n' + prompt, schema, images=images, validate=validate)
-        if hasattr(thread, 'usage'):
-            write(directory / 'usage.json', thread.usage())
+        write(directory / 'usage.json', thread.usage())
         return result
     finally:
         thread.close()

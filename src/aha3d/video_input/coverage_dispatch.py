@@ -11,13 +11,13 @@ import shutil
 import subprocess
 import sys
 from threading import Event, Lock, Thread
-import time
 import uuid
 
-from aha3d.engine.decision import PendingDecision
+from aha3d.engine.budget import BudgetStop, TokenBudgetStop
+from aha3d.engine.decision import AuthenticationRequired, PendingDecision, PermissionDenied
 from aha3d.io import read, write
 from aha3d.oss_config import DEFAULT_PARALLEL_WORKERS
-from aha3d.owned_process import cancel_event
+from aha3d.owned_process import _communicate, _stop, cancel_event, interruptible_signals
 from aha3d.runtime import try_file_locks
 from . import authoring_handoff, coverage_queue
 from . import refinement_session as session, repair_priorities, source_inventory
@@ -120,6 +120,16 @@ def saved_result(out):
     return None
 
 
+def _raise_stop(result):
+    """Propagate terminal stops even when replaying a previously saved worker result."""
+    reason = result.get('resource_stop')
+    if reason == 'cancelled':
+        raise CancelledError()
+    for error in (PermissionDenied, AuthenticationRequired, TokenBudgetStop, BudgetStop):
+        if reason == error.resource_stop:
+            raise error(result.get('stop_reason') or reason)
+
+
 def _startup_failure(out, result, parent):
     thread_path = out / 'decisions' / 'thread.json'
     if (not result or result.get('candidate') not in (None, parent)
@@ -127,6 +137,11 @@ def _startup_failure(out, result, parent):
         return None
     thread = read(thread_path)
     calls = thread['calls']
+    if thread.get('transport') == 'acp':
+        attempts = [attempt for call in calls for attempt in call['attempts']]
+        if not thread['thread'] and attempts and all(a.get('startup_failed') for a in attempts):
+            return thread
+        return None
     if thread['thread'] or any(a.get('completed') or a.get('turn_id') for call in calls for a in call['attempts']):
         return None
     # Geometry can turn a DecisionError into a partial without setting worker_failed.
@@ -179,21 +194,22 @@ def dispatch(config, host, parent, batch, folder, root, instructions=()):
     if config.get('_preview_cache'):
         env['AHA3D_PREVIEW_CACHE'] = str(config['_preview_cache'])
 
+    parent_cancel = cancel_event.get()
+    if parent_cancel and parent_cancel.is_set():
+        raise CancelledError()
     cancel = Event()
-    stop_launching = Event()
     jobs_lock = Lock()
     jobs = [None] * len(batch)
 
     def cancel_queued():
         with jobs_lock:
-            stop_launching.set()
             cancel.set()
             for job in jobs:
                 if job is not None:
                     job.cancel()
 
     def worker(item):
-        if stop_launching.is_set():
+        if cancel.is_set():
             raise CancelledError()
         index, ids = item
         out = folder / f'group_{index}'
@@ -202,6 +218,9 @@ def dispatch(config, host, parent, batch, folder, root, instructions=()):
                 if locks is None:
                     return None  # A surviving child owns this group. Retry outside the pool.
                 return run_group(index, ids, out, locks[0].fileno())
+        except (PermissionDenied, AuthenticationRequired):
+            cancel_queued()
+            raise
         except (OSError, ValueError, KeyError) as error:
             return dict(index=index, ids=ids, directory=str(out), status='failed', reason=str(error), usage={})
         except BaseException:
@@ -211,7 +230,7 @@ def dispatch(config, host, parent, batch, folder, root, instructions=()):
     def run_group(index, ids, out, ownership):
         # Serialize admission with cancel_queued(). Admitted groups run concurrently.
         with jobs_lock:
-            if stop_launching.is_set():
+            if cancel.is_set():
                 raise CancelledError()
         row = dict(index=index, ids=ids, directory=str(out))
         if (out/'.agent.lock').exists():
@@ -227,6 +246,8 @@ def dispatch(config, host, parent, batch, folder, root, instructions=()):
             _reset_startup_failure(out, retry_path, retry)
         result = saved_result(out)
         while True:
+            if result:
+                _raise_stop(result)
             startup_failure = _startup_failure(out, result, parent)
             if startup_failure is not None and retry['startup_retries'] == 0:
                 if 'initial_state' not in retry:
@@ -237,8 +258,9 @@ def dispatch(config, host, parent, batch, folder, root, instructions=()):
                 write(retry_path, retry, compact=True)
                 _reset_startup_failure(out, retry_path, retry)
                 with (out/'worker.log').open('a') as log:
-                    log.write('\nRetrying coverage worker after app-server startup failure.\n')
-                time.sleep(3)
+                    log.write('\nRetrying coverage worker after agent startup failure.\n')
+                if cancel.wait(3):
+                    raise CancelledError()
                 result = None
             if result is not None:
                 break
@@ -250,7 +272,10 @@ def dispatch(config, host, parent, batch, folder, root, instructions=()):
             if not config_path.exists():
                 units = host.get('coverage_queues', {}).get(parent, {}).get('furniture_units', ())
                 furniture = {i for unit in units for i in unit}
-                worker_config = dict(config)
+                worker_config = dict(config, **config.get('workers', {}))
+                if config.get('workers'):
+                    # The worker starts with a verified parent and its own conversation.
+                    worker_config['geometry_agent_mode'] = 'separate'
                 worker_config.pop('_preview_cache', None)  # A resumed wave borrows the current coordinator's cache.
                 if furniture.isdisjoint(ids):
                     small_effort = worker_config.get('small_object_reasoning_effort')
@@ -261,15 +286,24 @@ def dispatch(config, host, parent, batch, folder, root, instructions=()):
                 write(config_path, worker_config)
             with (out/'worker.log').open('a') as log:
                 # The child retains ownership if its dispatcher dies before .agent.lock is created.
-                proc = subprocess.run([config['runtime']['python'], '-m', __name__, str(out), str(root)],
-                                      cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT, pass_fds=(ownership,))
+                command = [config['runtime']['python'], '-m', __name__, str(out), str(root)]
+                with subprocess.Popen(command, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                      pass_fds=(ownership,), start_new_session=True) as proc:
+                    try:
+                        _communicate(proc, None, None, cancel)
+                    except BaseException:
+                        _stop(proc, grace=5)
+                        raise
+            if proc.returncode == 130:
+                raise CancelledError()
             if proc.returncode == 75 or (out/'.agent.lock').exists():
                 raise PendingChild(f'Resume coverage child at {out}; see worker.log')
             result = saved_result(out)
             if result is None:
                 return dict(row, status='failed', reason=f'Worker exit {proc.returncode}; see worker.log', usage={})
         queue = result.get('coverage_queue', {})
-        if (result.get('coverage_group_closed') and not result.get('stop_reason')
+        if (result.get('coverage_group_closed') and not result.get('stop_reason') and not result.get('worker_failed')
+                and result.get('handoff', {}).get('integrity') == 'valid'
                 and result['handoff']['accounting']['episodes_completed'] == 1
                 and queue.get('cursor') == 1 and all(queue['dispositions'].get(i) for i in ids)):
             assigned = queue['groups'][0]
@@ -282,7 +316,7 @@ def dispatch(config, host, parent, batch, folder, root, instructions=()):
     def submit(positions):
         for position in positions:
             with jobs_lock:
-                if stop_launching.is_set():
+                if cancel.is_set():
                     break
                 job = pool.submit(worker, batch[position])
                 jobs[position] = job
@@ -308,7 +342,7 @@ def dispatch(config, host, parent, batch, folder, root, instructions=()):
             cancel_event.reset(token)
 
     workers = min(config.get('parallel_workers', DEFAULT_PARALLEL_WORKERS), len(batch))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with interruptible_signals(), ThreadPoolExecutor(max_workers=workers) as pool:
         prefetch_thread = None
         try:
             if config.get('_preview_cache'):
@@ -322,15 +356,17 @@ def dispatch(config, host, parent, batch, folder, root, instructions=()):
             deferred = []
             submit(sorted(range(len(batch)), key=lambda position: -len(batch[position][1])))
             while pending:
-                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                if parent_cancel and parent_cancel.is_set():
+                    raise CancelledError()
+                done, _ = wait(pending, timeout=0.1 if parent_cancel else None, return_when=FIRST_COMPLETED)
                 # Fatal workers signal cancellation before publishing their exception.
-                if stop_launching.is_set():
+                if cancel.is_set():
                     break
                 for job in done:
                     position = pending.pop(job)
                     if job.result() is None:
                         deferred.append(position)
-                if deferred and len(pending) < workers and not stop_launching.wait(0.1):
+                if deferred and len(pending) < workers and not cancel.wait(0.1):
                     submit(deferred)
                     deferred.clear()
 
@@ -580,7 +616,10 @@ if __name__ == '__main__':
     from . import agent_geometry
     out = Path(sys.argv[1])
     try:
-        agent_geometry.run(read(out/'worker_config.json'), out, Path(sys.argv[2]))
+        with interruptible_signals():
+            agent_geometry.run(read(out/'worker_config.json'), out, Path(sys.argv[2]))
+    except (CancelledError, KeyboardInterrupt):
+        sys.exit(130)
     except PendingDecision as error:
         print(error, flush=True)
         sys.exit(75)

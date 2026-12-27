@@ -1,5 +1,5 @@
 """Direct first authoring and an agent-selected sequence of atomic room tools."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 import json
@@ -7,6 +7,7 @@ import os
 import uuid
 import subprocess
 import tempfile
+from threading import Event
 import time
 from pathlib import Path
 
@@ -14,11 +15,14 @@ import numpy as np
 
 from aha3d.oss_config import DEFAULT_COVERAGE_MODE, DEFAULT_PARALLEL_WORKERS, DEFAULT_REFINEMENT_ROUNDS, geometry_feedback
 from aha3d.engine import evidence
-from aha3d.engine.budget import BudgetStop
-from aha3d.engine.decision import DecisionError, PendingDecision, STRING, Thread, array, strict_object, _finite_json_float
-from aha3d.engine.improved import CheckedThread
+from aha3d.engine.budget import BudgetStop, acp_usage
+from aha3d.engine.decision import (
+    AuthenticationRequired, DecisionError, PendingDecision, PermissionDenied, STRING, Thread, array,
+    strict_object, _finite_json_float,
+)
 from aha3d.io import file_record, lock, read, write, write_frozen
-from aha3d.video_input import agent_inbox, agent_policy, agent_tools, repair_depth, source_inventory, material_geometry_feedback as feedback
+from aha3d.owned_process import cancel_event
+from aha3d.video_input import agent_inbox, agent_policy, agent_tools, source_inventory, material_geometry_feedback as feedback
 from aha3d.video_input import refinement_workflow as workflow
 from aha3d.video_input import refinement_session as session, refinement_runtime as runtime
 from aha3d.video_input import coverage_conversation, coverage_dispatch, coverage_queue, diagnostic_worker, refinement_context
@@ -499,38 +503,55 @@ def finish(request, state, data):
 SHELL_DECISIONS = ('shell/decisions', 'shell/recovery_01/decisions', 'shell/recovery_02/decisions')
 
 
-def _record_preparation_usage(config, state, out, preparation=None):
+def _record_preparation_usage(state, out, preparation=None):
     """Recompute from each conversation once, including interrupted shell attempts."""
     if state.get('preparation_mode') != 'independent':
         state['preparation_usage'] = preparation.usage()
         return
-    model = agent_policy.preparation_model(config)
 
-    def saved(directory, effort='high'):
-        # Opening existing metadata for usage() never starts a server or a turn.
-        return Thread(out / directory, model=model, effort=effort).usage()
+    def saved(directory):
+        path = out / directory
+        meta = read(path / 'thread.json')
+        if meta['transport'] == 'acp':
+            return acp_usage(meta)
+        return Thread(path, model=meta['model'], effort=meta['effort']).usage()
 
     if preparation is not None:
         main = preparation.usage()
     elif (out / 'preparation/decisions/thread.json').is_file():
-        main = saved('preparation/decisions', config.get('reasoning_effort', 'high'))
+        main = saved('preparation/decisions')
     else:
         previous = state.get('preparation_usage', {})
         main = previous.get('main', previous)
-    shell_effort = config.get('reasoning_effort', 'high')
-    shell = {directory: saved(directory, shell_effort) for directory in SHELL_DECISIONS
+    shell = {directory: saved(directory) for directory in SHELL_DECISIONS
              if (out / directory / 'thread.json').is_file()}
     state['preparation_usage'] = coverage_conversation.usage(main, shell)
 
 
 def _parallel_preparation(inventory, shell_config, data, out, root):
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        shell = pool.submit(agent_policy.prepare_shell, shell_config, data, out / 'shell', root, thread=None)
+    stop = cancel_event.get() or Event()
+
+    def prepare(action, *args):
+        token = cancel_event.set(stop)
         try:
-            inventory()
+            if stop.is_set():
+                raise CancelledError()
+            return action(*args)
+        except (PermissionDenied, AuthenticationRequired, CancelledError, KeyboardInterrupt, BudgetStop):
+            stop.set()
+            raise
+        finally:
+            cancel_event.reset(token)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        shell = pool.submit(prepare, agent_policy.prepare_shell, shell_config, data, out / 'shell', root)
+        try:
+            prepare(inventory)
         except BaseException as error:
             other = shell.exception()
             if other is not None:
+                if isinstance(error, CancelledError) and not isinstance(other, CancelledError):
+                    raise other from error
                 # A pending decision requires explicit recovery even if the other side stopped.
                 if isinstance(error, Exception) and not isinstance(error, PendingDecision) and (
                         isinstance(other, PendingDecision) or
@@ -557,7 +578,8 @@ def prepare_geometry(config, data, state, out, root, modeling_thread):
     """Source inventory and shell preparation; both roles share the G budget."""
     from .reconstruction_scripts import configure_thread
     separate = config['geometry_agent_mode'] == 'separate'
-    prep_model = agent_policy.preparation_model(config)
+    prep_config = agent_policy.preparation_settings(config)
+    prep_model = prep_config['shell_model']
     need_inventory = 'source_inventory' not in state
     need_shell = not state['candidates']
     options = agent_policy.shell_options(config) or {}
@@ -593,14 +615,13 @@ def prepare_geometry(config, data, state, out, root, modeling_thread):
             cloud = cleanup.enter_context(ThreadPoolExecutor(max_workers=1)).submit(survey.section_points)
         preparation = None if separate else modeling_thread
         if separate and (need_inventory or not independent):
-            preparation = CheckedThread(out / 'preparation/decisions', model=prep_model,
-                effort=config.get('reasoning_effort', 'high'), transport='app-server',
-                budget=config.get('model_budget'), deadline_unix=deadline)
+            preparation = Thread(out / 'preparation/decisions', config=prep_config, model=prep_model,
+                                 effort=config.get('reasoning_effort', 'high'), deadline_unix=deadline)
             cleanup.push(_cleanup(preparation.close))
         if separate:
-            cleanup.push(_cleanup(_record_preparation_usage, config, state, out, preparation))
+            cleanup.push(_cleanup(_record_preparation_usage, state, out, preparation))
             if preparation is not None:
-                configure_thread(preparation, config, root)
+                configure_thread(preparation, prep_config, root)
 
         shell = None
         if independent and need_shell:
@@ -677,7 +698,10 @@ def conversation_effort(directory, config):
 
 def run(config, out, root, thread=None, executor=None, *, material_feedback=None, continuation_deadline=None, runtime_overrides=None):
     root, out = Path(root).resolve(), Path(out).resolve()
-    config = dict(config, project_root=str(root), geometry_agent_mode=config.get('geometry_agent_mode', 'separate'))
+    config = dict(config, project_root=str(root), _geometry_out=str(out),
+                  geometry_agent_mode=config.get('geometry_agent_mode', 'separate'))
+    if config.get('token_budget'):
+        config.setdefault('_token_ledger', str(out / 'token_budget.json'))
     if config['geometry_agent_mode'] not in ('separate', 'shared'):
         raise ValueError('geometry_agent_mode must be separate or shared')
     config.setdefault('coverage_mode', DEFAULT_COVERAGE_MODE)
@@ -686,9 +710,8 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
     if config['coverage_mode'] not in ('agent', 'parallel'):
         raise ValueError('coverage_mode must be agent or parallel')
     config['object_coverage'] = agent_policy.object_coverage(config)
-    model = agent_policy.geometry_model(config)
     agent_policy.refinement_limit(config)
-    agent_policy.preparation_model(config)
+    agent_policy.preparation_settings(config)
     out.mkdir(parents=True, exist_ok=True)
     data = load_inputs(config['frames'], config['cameras'])
     binding = dict(config=config, source=data.binding)
@@ -737,7 +760,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                         if state.get('preparation_mode') == 'independent' and directory in (
                                 'preparation/decisions', *SHELL_DECISIONS):
                             resources.push(_cleanup(write, state_path, state, compact=True))
-                            resources.push(_cleanup(_record_preparation_usage, config, state, out))
+                            resources.push(_cleanup(_record_preparation_usage, state, out))
                         raise PendingDecision(call['name'], thread_path.parent)
         cached_result=out/'geometry_result.json' if (out/'geometry_result.json').is_file() else out/'geometry_partial.json'
         if material_feedback is None and state.get('material_returns'):
@@ -831,10 +854,11 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
         from .reconstruction_scripts import configure_thread
 
         def open_conversation(directory, supplied=None):
-            reviewer = supplied or CheckedThread(out / directory, model=model,
-                effort=conversation_effort(directory, config), transport='app-server',
-                budget=config.get('model_budget'), deadline_unix=deadline)
-            configure_thread(reviewer, dict(config, decision_deadline_unix=deadline), root)
+            merge = config.get('merge', {}) if directory.startswith('coverage_decisions/merge_') else {}
+            settings = dict(config, **merge, decision_deadline_unix=deadline)
+            reviewer = supplied or Thread(out / directory, config=settings, model=settings.get('model'),
+                effort=merge.get('reasoning_effort', conversation_effort(directory, config)), deadline_unix=deadline)
+            configure_thread(reviewer, settings, root)
             if hasattr(reviewer, 'deadline_unix'):
                 reviewer.deadline_unix = deadline
             return reviewer
@@ -1057,7 +1081,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                         raise
                     except (BudgetStop, DecisionError) as error:
                         pf.update(terminal_outcome='stopped', stop_reason=str(error),
-                                  resource_stop='model_budget' if isinstance(error, BudgetStop) else None)
+                                  resource_stop=error.resource_stop)
                         raise
                     except Exception as error:
                         if session.initialize(state)['active_episode'] is None:
@@ -1079,14 +1103,6 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                 if material_return:
                     # A retry or cached decision from before admission has a different identity.
                     turn_name += '_material_' + feedback_dir.name
-                conversation = getattr(reviewer, 'thread_id', None)
-                if not isinstance(conversation, str):
-                    conversation = str((out/directory).resolve())
-                material_remaining = []
-                if material_return:
-                    pages = material_return.get('deliveries', {}).get(conversation, {})
-                    seen = {p for images in pages.values() for p in images}
-                    material_remaining = [p for p in packet['images'] if p not in seen]
                 native_state = getattr(reviewer, 'state', {})
                 calls = native_state.get('calls', []) if isinstance(native_state, dict) else []
                 interrupted = next((c for c in calls if c['status'] in ('running', 'retry_authorized')
@@ -1106,6 +1122,26 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     result=partial('Started repair episode cap reached; no paid G finalization')
                     result['resource_stop']='refinement_episode_cap'
                     break
+                updates = agent_inbox.messages(out)
+                unseen = agent_inbox.pending(out, updates)
+                decision_name = interrupted['name'] if interrupted else turn_name
+                if unseen and not interrupted:
+                    decision_name += '_update_' + unseen[-1]['id']
+                prior = next((c for c in calls if c['name'] == decision_name), None)
+                cached = prior if prior and prior['status'] == 'validated' else None
+                replay = interrupted or cached
+                if (not prior or interrupted) and isinstance(reviewer, Thread) and reviewer.reconnect():
+                    coverage_conversation.redeliver(state)
+                    context_resync_required = True
+                    checkpoint()
+                conversation = getattr(reviewer, 'thread_id', None)
+                if not isinstance(conversation, str):
+                    conversation = str((out/directory).resolve())
+                material_remaining = []
+                if material_return:
+                    pages = material_return.get('deliveries', {}).get(conversation, {})
+                    seen = {p for images in pages.values() for p in images}
+                    material_remaining = [p for p in packet['images'] if p not in seen]
                 page_note = ""
                 if number == 0:
                     payload, attached = initial_modeling_evidence(config, data, state, out, reviewer)
@@ -1167,14 +1203,6 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     if number == 0 or context_resync_required:
                         prompt += '\n'+coverage_conversation.WORKER_FINISH
                 prompt += '\nAllowed operations now: ' + ', '.join(allowed)
-                updates = agent_inbox.messages(out)
-                unseen = agent_inbox.pending(out, updates)
-                decision_name = interrupted['name'] if interrupted else turn_name
-                if unseen and not interrupted:
-                    decision_name += '_update_' + unseen[-1]['id']
-                # A legacy cached answer did not receive a newly prepared packet.
-                cached = next((c for c in calls if c['name'] == decision_name and c['status'] == 'validated'), None)
-                replay = interrupted or cached
                 findings = workflow.quality_findings(state, current)
                 summary = workflow.summary(config, data, state, findings)
                 sources = []
@@ -1241,14 +1269,14 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                 compactions_before = len((getattr(reviewer, 'state', None) or {}).get('context_compactions', ()))
                 try:
                     try:
-                        action = reviewer.ask(decision_name,prompt,schema,images=attached,validate=validate_action,corrections=1,model=model,
+                        action = reviewer.ask(decision_name,prompt,schema,images=attached,validate=validate_action,corrections=1,
                                               resync=context_resync_required and number > 0)
                     finally:
                         if state.get('planned_controller') == directory and isinstance(getattr(reviewer, 'thread_id', None), str):
                             del state['planned_controller']
                 except DecisionError as error:
                     if not getattr(error,'recoverable',False):
-                        result=partial(str(error));break
+                        raise
                     state['observation']=dict(status='decision_failed',reason=str(error),instruction='Correct the response or diagnose the failure in this same conversation.')
                     state['next_turn']+=1
                     checkpoint()
@@ -1539,7 +1567,8 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                 checkpoint()
         except (BudgetStop, DecisionError) as error:
             result = partial(str(error))
-            if isinstance(error,BudgetStop): result['resource_stop']='model_budget'
+            if error.resource_stop:
+                result['resource_stop'] = error.resource_stop
         except CheckpointError as error:
             failure = error.__cause__
         except PendingDecision as error:
@@ -1554,6 +1583,8 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                               accepted=False, review_complete=False, stop_reason=reason)
                 if selected:
                     result.update(partial(reason, selected))
+                if isinstance(error, (CancelledError, KeyboardInterrupt)):
+                    result['resource_stop'] = 'cancelled'
         finally:
             with recovery_step('Restore deadline'):
                 if old_deadline is None:os.environ.pop('AHA3D_DEADLINE_UNIX',None)
@@ -1602,9 +1633,9 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                                   max_refinement_rounds=config.get('max_refinement_rounds'))
                     result['usage'] = coverage_conversation.usage(main.usage(), state.get('coverage_usage', {}))
                     result['source_inventory'] = source_inventory.summarize(state, out, result if candidate else None)
-                    if config.get('model_budget'):
-                        ledger = Path(config['model_budget']['ledger'])
-                        if ledger.exists(): result['budget'] = read(ledger)
+                    ledger = config.get('_token_ledger') or (config.get('model_budget') or {}).get('ledger')
+                    if ledger and Path(ledger).exists():
+                        result['budget'] = read(ledger)
                 filename = 'geometry_result.json' if result['status'] == 'completed_G' else 'geometry_partial.json'
                 if failure is None and not state.get('coverage_assignment') and result.get('handoff', {}).get('integrity') == 'valid':
                     from aha3d.blender.portable_paths import publish_scene

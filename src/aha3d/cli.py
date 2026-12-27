@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import CancelledError
 from contextlib import nullcontext
 import json
 import os
 import shlex
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -77,6 +79,7 @@ def _cmd_init(args, root: Path) -> int:
         print('AHA-3D runtime setup')
         print(f'  Detected GPUs : {tools["gpus"] or ["none (defaulting to 0)"]}')
         print(f'  Detected codex: {tools["codex"] or "not found on PATH"}')
+        print(f'  Detected ACP harnesses: {", ".join(tools["harnesses"]) or "none on PATH"}')
         print(f'  Detected node : {tools["node"] or "not found on PATH"}')
         python_bin = _prompt('Python executable', python_bin)
         blender_bin = _prompt('Blender executable', blender_bin)
@@ -134,6 +137,41 @@ def _print_table(rows: list[tuple[str, str]]) -> None:
         print(f'  {key:<{width}} : {value}')
 
 
+def _check_agents(roles, runtime, probe, rows, errors, warnings):
+    """Check a harness once, then validate each role against its capabilities."""
+    by_harness = {}
+    for role, settings in roles:
+        name, model = settings['harness'], settings.get('model')
+        rows.append((f'{role} agent', f'harness={name} model={model or "(harness default)"}'))
+        by_harness.setdefault(name, []).append((role, model))
+
+    for name, assignments in by_harness.items():
+        command = ['codex'] if name == 'native' else runtime['harnesses'].get(name)
+        if not command:
+            errors.append(f'Unknown harness {name!r}. Register it in runtime.harnesses')
+            continue
+        if not shutil.which(command[0]):
+            (errors if probe else warnings).append(f'Agent executable for {name} not found: {command[0]}')
+            continue
+        if not probe or name == 'native':
+            continue
+
+        from .engine import harness
+        try:
+            info = harness.probe(name, runtime)
+        except (OSError, ValueError) as error:
+            errors.append(f'Cannot start {name}: {error}')
+            continue
+        efforts = ', '.join(info['efforts']) or 'agent default'
+        rows.append((name, f'images={info["images"]} restore={info["restore"]} '
+                           f'default_model={info["model"]} effort={efforts}'))
+        for role, model in assignments:
+            if not info['images'] and role in ('Geometry', 'Inventory', 'Inventory / shell', 'Workers', 'Merge'):
+                errors.append(f'{role}: {name} does not accept image prompts')
+            if model and model not in info['models']:
+                errors.append(f'{role}: {name} does not advertise model {model!r}')
+
+
 def _cmd_check_config(args, root: Path) -> int:
     if not args.config and not args.runtime:
         print('aha3d check-config: provide --config <run.json> and/or --runtime <runtime.json>', file=sys.stderr)
@@ -159,7 +197,9 @@ def _cmd_check_config(args, root: Path) -> int:
             except (OSError, json.JSONDecodeError) as exc:
                 errors.append(f'Failed to read run config: {exc}')
             else:
-                run_cfg, r_errs, r_warns = cfg.validate_run_config(raw_run, root, check_exists=True, stage=args.stage)
+                run_cfg, r_errs, r_warns = cfg.validate_run_config(
+                    raw_run, root, check_exists=True, stage=args.stage, harness_override=args.harness,
+                )
                 errors.extend(r_errs)
                 warnings.extend(r_warns)
                 if runtime_spec is None:
@@ -171,20 +211,13 @@ def _cmd_check_config(args, root: Path) -> int:
                 exp = run_cfg.get('export_browser', {})
                 shell = geom.get('shell_stage')
                 shell_state = 'on' if isinstance(shell, dict) and shell.get('enabled') else 'off'
-                shell_model = (shell.get('model') or cfg.DEFAULT_SHELL_MODEL) if shell_state == 'on' else None
-                shell_info = f'shell={shell_state}(optional)' + (f' shell_model={shell_model}' if shell_model else '')
                 rows.append((
                     'Geometry',
-                    f'enabled={geom.get("enabled")} mode={geom.get("coverage_mode")} parallel_workers={geom.get("parallel_workers")} '
-                    f'objects={geom.get("object_coverage", cfg.DEFAULT_OBJECT_COVERAGE)} '
-                    f'{shell_info} rounds={geom.get("max_refinement_rounds")} '
-                    f'model={geom.get("model") or cfg.DEFAULT_GEOMETRY_MODEL}',
+                    f'enabled={geom.get("enabled")} mode={geom.get("coverage_mode")} '
+                    f'parallel_workers={geom.get("parallel_workers")} objects={geom.get("object_coverage")} '
+                    f'shell={shell_state} rounds={geom.get("max_refinement_rounds")}',
                 ))
-                rows.append((
-                    'Appearance',
-                    f'enabled={app.get("enabled")} '
-                    f'model={app.get("model") or cfg.DEFAULT_APPEARANCE_MODEL}',
-                ))
+                rows.append(('Appearance', f'enabled={app.get("enabled")}'))
                 rows.append(('Browser export', f'enabled={exp.get("enabled")} bake_lighting={exp.get("bake_lighting")}'))
 
     rt_path = cfg.resolve_runtime_path(root, runtime_spec)
@@ -222,7 +255,7 @@ def _cmd_check_config(args, root: Path) -> int:
             rows.append(('Plugins', f"{plugin['id']} ({detail}, {state})"))
         minimum = run_cfg.get('minimum', {})
         if minimum.get('enabled') or stage == 'minimum':
-            rows.append(('Minimum', f'enabled={minimum["enabled"]} model={minimum["model"]} rounds={minimum["rounds"]}'))
+            rows.append(('Minimum', f'enabled={minimum["enabled"]} rounds={minimum["rounds"]}'))
         geom = run_cfg.get('geometry', {})
         shell = geom.get('shell_stage')
         inp = run_cfg.get('input', {})
@@ -240,6 +273,9 @@ def _cmd_check_config(args, root: Path) -> int:
             elif geometry and (shell or {}).get('enabled'):
                 errors.append('geometry.shell_stage.enabled=true requires input.reference or input.pi3x')
 
+    if runtime_cfg and (run_cfg or args.probe_agents):
+        roles = cfg.agent_roles(run_cfg, stage) if run_cfg else [('Default', dict(harness=args.harness or cfg.DEFAULT_HARNESS))]
+        _check_agents(roles, runtime_cfg, args.probe_agents and not errors, rows, errors, warnings)
     print('AHA-3D Configuration Check')
     _print_table(rows)
     if warnings:
@@ -283,7 +319,9 @@ def _cmd_prep(args, root: Path) -> int:
     else:
         runtime_ref = None
 
-    service_tier = runtime_cfg.get('service_tier')
+    name = args.harness or cfg.DEFAULT_HARNESS
+    if name != 'native' and name not in runtime_cfg['harnesses']:
+        raise ValueError(f'Unknown harness {name!r}. Register it in runtime.harnesses')
     if args.multi_room:
         from .video_input import partition
         result = partition.partition_and_prepare_house(
@@ -297,7 +335,7 @@ def _cmd_prep(args, root: Path) -> int:
             max_frames=args.max_frames,
             pixel_limit=args.pixel_limit,
             confidence=args.confidence,
-            service_tier=service_tier,
+            harness=name,
             model=args.model,
             runtime_ref=runtime_ref,
             dry_run=args.dry_run,
@@ -316,7 +354,7 @@ def _cmd_prep(args, root: Path) -> int:
             frame_indices=args.frame_indices,
             pixel_limit=args.pixel_limit,
             confidence=args.confidence,
-            service_tier=service_tier,
+            harness=name,
             model=args.model,
             emit_run_json=args.emit_run_json,
             runtime_ref=runtime_ref,
@@ -393,7 +431,7 @@ def _cmd_export_browser(args, root: Path) -> int:
 
 
 def _cmd_run(args, root: Path) -> int:
-    run_cfg = cfg.load_run_config(args.config, root, check_exists=False, stage=args.stage)
+    run_cfg = cfg.load_run_config(args.config, root, stage=args.stage, harness_override=args.harness)
     runtime_spec = args.runtime if args.runtime is not None else run_cfg.get('runtime')
     runtime_cfg = cfg.load_runtime(runtime_spec, root, check_exists=not args.dry_run)
     runtime_cfg, note = cfg.resolve_devices(runtime_cfg, args.gpus)
@@ -417,7 +455,8 @@ def _cmd_run(args, root: Path) -> int:
 
     geom_compiled = pipeline_cfg.get('geometry', {})
     if stage in ('geometry', 'all') and geom_compiled.get('coverage_mode') == 'parallel':
-        print(f'[WARN] {cfg.parallel_mode_warning(geom_compiled.get("model"))}', file=sys.stderr)
+        warning = cfg.parallel_mode_warning(geom_compiled['model'], geom_compiled['harness'])
+        print(f'[WARN] {warning}', file=sys.stderr)
 
     export_cfg = dict(run_cfg.get('export_browser', {}))
     if args.export_browser:
@@ -469,6 +508,13 @@ def _cmd_run(args, root: Path) -> int:
     return 0
 
 
+def _agent_options(parser):
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--harness', help='Default ACP harness, keeping explicit role choices')
+    selection.add_argument('--native', dest='harness', action='store_const', const='native',
+                           help='Use native Codex as the default instead of ACP')
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog='aha3d',
@@ -506,6 +552,9 @@ def build_parser() -> argparse.ArgumentParser:
     # check-config
     p_check = subs.add_parser('check-config', help='Validate run and runtime configs and verify executables/paths')
     p_check.add_argument('--stage', choices=stages, help='Override pipeline stage')
+    _agent_options(p_check)
+    p_check.add_argument('--probe-agents', action='store_true',
+                         help='Open temporary ACP sessions to check advertised capabilities without sending prompts')
     p_check.add_argument('--config', type=Path, default=None, help='Path to run.json')
     p_check.add_argument('--runtime', default=None, help='Override runtime profile path or name')
 
@@ -524,9 +573,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument('--frame-indices', type=Path, default=None, help='Optional JSON list of native frame indices or filenames')
     p_prep.add_argument('--pixel-limit', type=int, default=255000, help='Pi3X processed pixel budget')
     p_prep.add_argument('--confidence', type=float, default=0.5, help='Pi3X point confidence threshold')
-    p_prep.add_argument('--multi-room', action='store_true', help='Partition a multi-room house with Master GPT-6.3 Agent and prepare each room')
+    p_prep.add_argument('--multi-room', action='store_true', help='Partition a multi-room house with the selected agent and prepare each room')
     p_prep.add_argument('--emit-run-json', action='store_true', help='Also write a minimal sibling run.json for single-room prep')
-    p_prep.add_argument('--model', default=cfg.DEFAULT_GEOMETRY_MODEL, help='Model ID for anomaly repair and --multi-room partitioning')
+    _agent_options(p_prep)
+    p_prep.add_argument('--model', help='Model ID for anomaly repair and --multi-room partitioning')
     p_prep.add_argument('--dry-run', action='store_true', help='Print resolved Pi3X prep plan without running')
 
     # run
@@ -538,6 +588,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="GPUs of this run: one index (e.g. 2), a comma list (1,3) or 'cpu'; default the runtime "
                             "profile's gpus, else its single gpu. Without a usable GPU the run uses the CPU.")
     p_run.add_argument('--stage', choices=stages, default=None, help='Override pipeline stage')
+    _agent_options(p_run)
     p_run.add_argument('--model', default=None, help='Override model ID for the selected stages')
     p_run.add_argument('--rounds', type=int, default=None, help='Minimum Mode total sessions (1 or 2), or geometry refinement rounds (0 or more)')
     p_run.add_argument(
@@ -582,6 +633,9 @@ def main(argv=None) -> int:
     }
     try:
         return handlers[args.command](args, root)
+    except (CancelledError, KeyboardInterrupt):
+        print('aha3d: cancelled', file=sys.stderr)
+        return 130
     except (ValueError, RuntimeError, OSError, KeyError, subprocess.SubprocessError) as exc:
         print(f'aha3d: {exc}', file=sys.stderr)
         return 1

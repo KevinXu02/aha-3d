@@ -1,5 +1,4 @@
 """Calibrated starter scene and one or two independently verified reconstruction sessions."""
-import json
 import os
 from pathlib import Path
 from shlex import quote
@@ -7,8 +6,8 @@ import subprocess
 import time
 
 from aha3d import owned_process, plugins, runtime
-from aha3d.core.token_usage import run_usage
-from aha3d.engine.decision import events, turn_usage
+from aha3d.engine import harness
+from aha3d.engine.budget import TokenBudgetStop, sum_usage
 from aha3d.io import file_record, read, write, write_frozen
 from aha3d.video_input import reconstruction_scripts as scripts
 from aha3d.video_input.fixed_inputs import load_inputs
@@ -99,39 +98,32 @@ Use the catalog GPU launcher for custom GPU workers. Publish reusable improvemen
 {instructions or ''}""" + ('\n' + guides if guides else '')
 
 
-def _usage(logs):
-    try:
-        usage = run_usage(logs)
-    except (OSError, ValueError):
-        usage = {}
-    if usage.get('calls'):
-        return usage
-    return turn_usage(event for log in logs for event in events(log))
-
-
 def run_round(config, context, work, index, previous, deadline):
     started = time.monotonic()
     folder = work.parent / f'round{index}'
-    if folder.exists():
-        # Owned process logs are exclusive. Preserve the interrupted attempt for diagnosis.
+    log, report = folder / 'trace.jsonl', folder / 'report.md'
+    if (budget := config.get('token_budget')) is not None:
+        if log.exists():
+            raise TokenBudgetStop('Interrupted Minimum Mode usage is unknown. Use a new output and budget.')
+        spent = previous['usage'].get('total_tokens') if previous else 0
+        if spent is None or spent >= budget:
+            raise TokenBudgetStop('No confirmed token allowance remains for Minimum Mode refinement')
+        config = dict(config, token_budget=budget - spent)
+    if folder.exists() or work.exists():
+        # Keep interrupted attempts separate so a stale scene cannot pass verification.
         archive = folder.with_name(f'round{index}.failed-{time.time_ns()}')
-        folder.rename(archive)
+        if folder.exists():
+            folder.rename(archive)
+        else:
+            archive.mkdir()
         if work.exists():
             work.rename(archive / 'work')
     folder.mkdir()
-    work.mkdir(exist_ok=True)
+    work.mkdir()
     prompt = startup_prompt(context, work, index, previous, config.get('task_instructions'))
     (folder / 'prompt.txt').write_text(prompt)
-    log, report = folder / 'trace.jsonl', folder / 'report.md'
     root = Path(context['project_root'])
     library, rt = context['reconstruction_script_library'], context['runtime']
-    service_tier = config.get('service_tier') or (config.get('runtime') or {}).get('service_tier') or rt.get('service_tier')
-    cmd = ['codex', 'exec', '--skip-git-repo-check', '--model', config['model'],
-           '-c', 'model_reasoning_effort=' + json.dumps(config['reasoning_effort']),
-           '-c', 'project_doc_max_bytes=0',
-           *(['-c', 'service_tier="fast"'] if service_tier == 'fast' else []),
-           '--sandbox', 'danger-full-access', '--json',
-           '--output-last-message', str(report), '-']
     env = dict(os.environ, AHA3D_SCRIPT_LIBRARY=str(library), PYTHONPATH=str(root / 'src'),
                AHA3D_PYTHON=rt['python'], AHA3D_BLENDER=rt['blender'])
     timeout = None
@@ -140,9 +132,8 @@ def run_round(config, context, work, index, previous, deadline):
         if timeout <= 0:
             raise TimeoutError(f'Minimum Mode deadline reached before round {index}')
         env['AHA3D_DEADLINE_UNIX'] = str(deadline)
-    receipt = owned_process.run(cmd, log, cwd=work, env=env, timeout=timeout, prompt=prompt)
-    if receipt['returncode']:
-        raise RuntimeError(f"Minimum Mode round {index} agent exited with {receipt['returncode']}, see {log}")
+    usage = harness.run_job(config, prompt, cwd=work, env=env, log=log, report=report,
+                            writable='full', timeout=timeout)
 
     scene = work / 'scene.blend'
     verification = verify_scene(config, scene, context['starter_camera'], folder)
@@ -151,7 +142,7 @@ def run_round(config, context, work, index, previous, deadline):
     result = dict(index=index, scene=str(scene), scene_file=file_record(scene), work=str(work),
                   prompt=str(folder / 'prompt.txt'), trace=str(log), report=str(report),
                   verification=verification, verification_path=str(folder / 'verification.json'),
-                  seconds=time.monotonic()-started, usage=_usage([log]))
+                  seconds=time.monotonic() - started, usage=usage)
     write(folder / 'result.json', result)
     return result
 
@@ -203,10 +194,17 @@ def run(config, out, root):
         rounds.append(row)
 
     final = rounds[-1]
-    result = dict(mode='minimum', model=config['model'], reasoning_effort=config['reasoning_effort'],
+    usage = final['usage']
+    if count > 1:
+        if config.get('harness') == 'native':
+            usage = harness.native_usage([Path(r['trace']) for r in rounds])
+        else:
+            usage = sum_usage(r['usage'] for r in rounds)
+    result = dict(mode='minimum', harness=config.get('harness', harness.DEFAULT_HARNESS), model=config.get('model'),
+                  reasoning_effort=config['reasoning_effort'],
                   scene=final['scene'], scene_file=final['scene_file'], starter_scene=str(starter),
                   verification=final['verification'],
-                  usage=final['usage'] if count == 1 else _usage([Path(r['trace']) for r in rounds]),
+                  usage=usage,
                   rounds=rounds, seconds=time.monotonic()-started,
                   trace=final['trace'], report=final['report'], accepted=False, formal_acceptance=False,
                   source_fidelity='unaccepted')

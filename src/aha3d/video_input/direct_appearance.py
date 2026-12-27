@@ -1,5 +1,4 @@
 """One native Blender authoring session followed by optional selective photometric fitting."""
-import json
 import os
 from pathlib import Path
 import shlex
@@ -9,10 +8,10 @@ import time
 from PIL import Image
 
 from aha3d import plugins, runtime
-from aha3d.video_input import reconstruction_scripts as scripts
-from aha3d.core.token_usage import run_usage
-from aha3d.engine.decision import events, turn_usage
+from aha3d.engine import harness
+from aha3d.engine.budget import TokenBudgetStop
 from aha3d.io import file_record, read, write, write_frozen
+from aha3d.video_input import reconstruction_scripts as scripts
 
 
 def _headless_env(gpu):
@@ -20,14 +19,28 @@ def _headless_env(gpu):
 
 
 def author(config, out):
-    work = out / 'author'
-    work.mkdir(parents=True, exist_ok=True)
     receipt = out / 'author.json'
     if receipt.exists():
         saved = read(receipt)
         if file_record(saved['scene']) != saved['scene_file']:
             raise ValueError('Direct appearance scene changed')
         return saved
+
+    work = out / 'author'
+    log, report = out / 'author.jsonl', out / 'report.md'
+    if log.exists() and config.get('token_budget') is not None:
+        raise TokenBudgetStop('Interrupted appearance usage is unknown. Use a new output and budget.')
+    if work.exists() or log.exists() or report.exists():
+        if Path(config['source_scene']).resolve().is_relative_to(work.resolve()):
+            raise ValueError('Use an appearance workspace separate from the input scene')
+        # Without a receipt the old workspace may contain a partial authored.blend.
+        archive = out / f'author.failed-{time.time_ns()}'
+        archive.mkdir()
+        for path in (log, log.with_suffix('.progress.json'), out / 'agent.stderr.log', report,
+                     out / 'author.jsonl.exit', out / 'author.jsonl.process.json', out / 'prompt.txt', work):
+            if path.exists():
+                path.rename(archive / path.name)
+    work.mkdir(parents=True)
     rt = config['runtime']
     scene = work / 'authored.blend'
     library = Path(config.get('reconstruction_script_library', scripts.default_library(scripts.ROOT))).resolve()
@@ -73,17 +86,8 @@ Use your own scripts for remaining work. {assets}, prior reconstructions, other 
     if task := config.get('task_instructions'):
         prompt += 'USER TASK:\n' + task + '\n'
     (out / 'prompt.txt').write_text(prompt)
-    log = out / 'author.jsonl'
-    service_tier = config.get('service_tier') or rt.get('service_tier')
-    cmd = ['codex', 'exec', '--skip-git-repo-check', '--model', config['model'],
-           '-c', 'model_reasoning_effort=' + json.dumps(config['reasoning_effort']),
-           '-c', 'project_doc_max_bytes=0',
-           *(['-c', 'service_tier="fast"'] if service_tier == 'fast' else []),
-           # Match Geometry/Minimum/Prep: Codex workspace-write breaks headless Blender shutdown and /dev/nvidia* access.
-           '--sandbox', 'danger-full-access', '--json',
-           '--output-last-message', str(out / 'report.md'), '-']
     started = time.monotonic()
-    with runtime.gpu_slot(config.get('gpu_lock'), runtime.gpu_choices(rt)) as gpu, log.open('w') as stream:
+    with runtime.gpu_slot(config.get('gpu_lock'), runtime.gpu_choices(rt)) as gpu:
         # The author already holds this GPU for the session. Helpers must not reacquire its lock.
         helper_runtime = dict(rt) if gpu is None else dict(rt, gpus=[gpu], gpu=gpu)
         helper_runtime.pop('gpu_lock', None)
@@ -92,8 +96,9 @@ Use your own scripts for remaining work. {assets}, prior reconstructions, other 
                                          gpu_lock=None, pi3x=config.get('pi3x'), reference=config.get('reference')))
         env = _headless_env(gpu)
         env.update(AHA3D_SCRIPT_LIBRARY=str(library), AHA3D_PYTHON=str(rt['python']), PYTHONPATH=str(scripts.ROOT / 'src'))
-        subprocess.run(cmd, cwd=work, input=prompt, text=True, stdout=stream, env=env, check=True)
-    result = dict(scene=str(scene), scene_file=file_record(scene), usage=turn_usage(events(log)),
+        usage = harness.run_job(config, prompt, cwd=work, env=env, log=log, report=report,
+                                writable='workspace', timeout=None)
+    result = dict(scene=str(scene), scene_file=file_record(scene), usage=usage,
                   seconds=time.monotonic() - started, trace=str(log))
     write(receipt, result)
     return result
@@ -139,16 +144,10 @@ def run(config, out, data):
     authored = author(config, out)
     started = time.monotonic()
     review = review_and_fit(config, data, out, authored['scene'], source_scene=config['source_scene'])
-    usage = authored['usage']
-    try:
-        recorded = run_usage([authored['trace']])
-        if recorded.get('calls'):
-            usage = recorded
-    except (OSError, ValueError):
-        pass  # CLI totals remain available when a machine does not retain session logs.
-    result = dict(mode='agent_direct', model=config['model'], reasoning_effort=config['reasoning_effort'],
+    result = dict(mode='agent_direct', harness=config.get('harness', harness.DEFAULT_HARNESS), model=config.get('model'),
+                  reasoning_effort=config['reasoning_effort'],
                   appearance_method='agent_direct', scene=review['scene'], scene_file=file_record(review['scene']),
-                  author=authored, usage=usage, joint_policy=config['joint_fit'], review=review,
+                  author=authored, usage=authored['usage'], joint_policy=config['joint_fit'], review=review,
                   review_seconds=time.monotonic() - started, accepted=False, formal_acceptance=False,
                   source_fidelity='unaccepted')
     write(result_path, result)

@@ -14,6 +14,14 @@ from . import plugins, runtime as runtime_helpers
 
 SCHEMA_VERSION = 1
 DEFAULT_RUNTIME_REL = 'configs/runtime.local.json'
+DEFAULT_HARNESS = 'codex'
+CODEX_HARNESSES = ('codex', 'native')
+DEFAULT_HARNESSES = {
+    'codex': ['codex-acp'],
+    'omp': ['omp', 'acp'],
+    'claude': ['claude-agent-acp'],
+    'opencode': ['opencode', 'acp'],
+}
 DEFAULT_MINIMUM_MODEL = 'gpt-6.3-astra'
 DEFAULT_GEOMETRY_MODEL = 'gpt-6.3-astra'
 DEFAULT_SHELL_MODEL = 'gpt-6.3-astra'
@@ -42,13 +50,15 @@ def geometry_feedback(config: dict) -> dict:
     return {key: config.get(key, default) for key, default in GEOMETRY_FEEDBACK_DEFAULTS.items()}
 
 
-def parallel_mode_warning(model: str | None = None) -> str:
+def parallel_mode_warning(model: str | None = None, harness: str = DEFAULT_HARNESS) -> str:
     """Return the standard cost/experimental warning for parallel coverage mode."""
     base = (
         "geometry.coverage_mode='parallel' is EXPERIMENTAL and significantly more expensive "
-        "in tokens/API cost than single-agent ('agent') or Minimum Mode. "
-        f"Prefer '{PARALLEL_RECOMMENDED_MODEL}' for parallel quality and token efficiency"
+        "in tokens/API cost than single-agent ('agent') or Minimum Mode."
     )
+    if harness not in CODEX_HARNESSES:
+        return base
+    base += f" Prefer '{PARALLEL_RECOMMENDED_MODEL}' for parallel quality and token efficiency"
     if model and model != PARALLEL_RECOMMENDED_MODEL:
         return f"{base} (currently configured: '{model}')."
     return f'{base}.'
@@ -57,31 +67,33 @@ _ENV_PATTERN = re.compile(r'\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_
 
 _RUNTIME_KEYS = frozenset({
     'schema_version', 'python', 'blender', 'workbench_blender', 'gpu', 'gpus', 'threads',
-    'service_tier', 'pi3x', 'sam3', 'appearance_metrics', 'gpu_lock', 'plugins',
+    'service_tier', 'pi3x', 'sam3', 'appearance_metrics', 'gpu_lock', 'plugins', 'harnesses',
 })
 _PI3X_KEYS = frozenset({'python', 'repo', 'checkpoint'})
 _SAM3_KEYS = frozenset({'python', 'checkpoint'})
 _METRICS_KEYS = frozenset({'python', 'HF_HOME', 'TORCH_HOME'})
 
 _RUN_KEYS = frozenset({
-    'schema_version', 'name', 'out', 'runtime', 'input',
+    'schema_version', 'name', 'out', 'runtime', 'input', 'harness',
     'geometry', 'appearance', 'minimum', 'export_browser', 'plugins',
 })
-_MINIMUM_KEYS = frozenset({'enabled', 'rounds', 'model', 'reasoning_effort', 'task_instructions', 'timeout_seconds'})
+_AGENT_KEYS = frozenset({'harness', 'model', 'reasoning_effort'})
+_STAGE_KEYS = _AGENT_KEYS | {'enabled', 'task_instructions', 'token_budget'}
+_MINIMUM_KEYS = _STAGE_KEYS | {'rounds', 'timeout_seconds'}
 _INPUT_KEYS = frozenset({'video', 'frames', 'cameras', 'pi3x', 'reference', 'source_scene'})
 _GEOMETRY_KEYS = frozenset({
     *GEOMETRY_FEEDBACK_DEFAULTS,
     *GEOMETRY_ROTATE_DEFAULTS,
-    'enabled', 'model', 'reasoning_effort', 'source_inventory_reasoning_effort',
+    *_STAGE_KEYS, 'workers', 'merge', 'source_inventory_reasoning_effort',
     'small_object_reasoning_effort', 'merge_reasoning_effort', 'coverage_mode', 'parallel_workers', 'object_coverage',
-    'max_refinement_rounds', 'shell_stage', 'geometry_agent_mode', 'task_instructions',
+    'max_refinement_rounds', 'shell_stage', 'geometry_agent_mode',
     'model_budget', 'geometry_deadline_unix', 'initial_candidate', 'workbench_device',
 })
 _SHELL_KEYS = frozenset({
-    'enabled', 'record', 'model', 'reasoning_effort', 'review_reasoning_effort',
+    *_AGENT_KEYS, 'enabled', 'record', 'review_reasoning_effort',
     'save_raw_candidates', 'repair_seed', 'recovery_attempts',
 })
-_APPEARANCE_KEYS = frozenset({'enabled', 'model', 'reasoning_effort', 'joint_fit', 'review_views', 'task_instructions'})
+_APPEARANCE_KEYS = _STAGE_KEYS | {'joint_fit', 'review_views'}
 _EXPORT_KEYS = frozenset({'enabled', 'bake_lighting', 'bake_indirect', 'no_albedo_bake', 'static', 'out'})
 
 
@@ -157,6 +169,7 @@ def probe_tools() -> dict:
             pass
     return {
         'codex': shutil.which('codex'),
+        'harnesses': [name for name, cmd in DEFAULT_HARNESSES.items() if shutil.which(cmd[0])],
         'node': shutil.which('node'),
         'gpus': gpus,
     }
@@ -225,7 +238,28 @@ def validate_runtime(runtime: dict, root: Path, *, check_exists: bool = True) ->
     if type(runtime.get('schema_version')) is not int or runtime['schema_version'] != SCHEMA_VERSION:
         errors.append(f'runtime.schema_version must be {SCHEMA_VERSION}')
 
-    resolved: dict = {'schema_version': SCHEMA_VERSION}
+    resolved: dict = {
+        'schema_version': SCHEMA_VERSION,
+        'harnesses': {name: list(argv) for name, argv in DEFAULT_HARNESSES.items()},
+    }
+    commands = runtime.get('harnesses', {})
+    if not isinstance(commands, dict):
+        errors.append('runtime.harnesses: must be an object mapping names to ACP commands')
+    else:
+        for name, argv in commands.items():
+            if name == 'native':
+                errors.append('runtime.harnesses.native: reserved for the native Codex CLI')
+            elif not _is_nonempty_str(name) or name != name.strip():
+                errors.append('runtime.harnesses: expected a nonempty name without surrounding whitespace')
+            elif not isinstance(argv, list) or not argv or not all(_is_nonempty_str(arg) for arg in argv):
+                errors.append(f'runtime.harnesses.{name}: expected an array of command and argument strings')
+            else:
+                command = expand_str(argv[0])
+                if unresolved_env_vars(command):
+                    errors.append(f'runtime.harnesses.{name}: unresolved environment variable in executable')
+                if '/' in command and not Path(command).is_absolute():
+                    command = str(root / command)
+                resolved['harnesses'][name] = [command, *argv[1:]]
 
     # Keep the venv Python symlink when resolving executables.
     for field, follow in (('python', False), ('blender', True), ('workbench_blender', True)):
@@ -392,8 +426,45 @@ def load_runtime(path_or_name: str | Path | None, root: Path, *, check_exists: b
     return resolved
 
 
-def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False,
-                        stage: str | None = None) -> tuple[dict, list[str], list[str]]:
+def _harness(value, label, errors):
+    if not _is_nonempty_str(value):
+        errors.append(f'{label}.harness: must be a nonempty harness name')
+        return DEFAULT_HARNESS
+    return value.strip()
+
+
+def _effort(raw, key, default, label, errors, harness):
+    value = raw.get(key)
+    if value is None:
+        value = default
+    if not _is_nonempty_str(value):
+        errors.append(f'{label}.{key}: must be a nonempty effort identifier')
+        return default
+    value = value.strip()
+    if harness == 'native' and value not in REASONING_EFFORTS:
+        errors.append(f'{label}.{key}: must be one of {", ".join(REASONING_EFFORTS)}')
+    return value
+
+
+def _agent_settings(raw, label, errors, parent, *, codex_model, effort='high'):
+    """Never inherit a model ID across different agent harnesses."""
+    harness = _harness(raw.get('harness', parent['harness']), label, errors)
+    model = raw.get('model')
+    if model is None:
+        if harness in CODEX_HARNESSES:
+            model = codex_model
+        elif harness == parent['harness']:
+            model = parent.get('model')
+    elif _is_nonempty_str(model):
+        model = model.strip()
+    else:
+        errors.append(f'{label}.model: must be null or a nonempty string')
+    selected_effort = _effort(raw, 'reasoning_effort', effort, label, errors, harness)
+    return dict(harness=harness, model=model, reasoning_effort=selected_effort)
+
+
+def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False, stage: str | None = None,
+                        harness_override: str | None = None) -> tuple[dict, list[str], list[str]]:
     """Validate and resolve a run configuration. Returns ``(resolved, errors, warnings)``."""
     root = Path(root).resolve()
     errors: list[str] = []
@@ -463,250 +534,174 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
         if not (has_frames_cams or has_pi3x):
             errors.append('run.input: provide either (frames + cameras) or a prepared pi3x bundle directory')
 
-    raw_min = run_cfg.get('minimum', {})
-    if not isinstance(raw_min, dict):
-        errors.append('run.minimum: must be an object')
-        raw_min = {}
-    _check_unknown_keys(raw_min, _MINIMUM_KEYS, 'run.minimum', errors)
-    minimum = dict(enabled=False, rounds=1, model=None, reasoning_effort='high', task_instructions=None, timeout_seconds=None)
-    minimum.update(raw_min)
+    default = harness_override if harness_override is not None else run_cfg.get('harness', DEFAULT_HARNESS)
+    harness = _harness(default, 'run', errors)
+
+    def stage_settings(key, keys, default_model, default_enabled):
+        label = f'run.{key}'
+        raw = run_cfg.get(key, {})
+        if raw is None and key != 'minimum':
+            raw = {}
+        elif not isinstance(raw, dict):
+            errors.append(f'{label}: must be an object')
+            raw = {}
+        _check_unknown_keys(raw, keys, label, errors)
+        settings = _agent_settings(raw, label, errors, {'harness': harness}, codex_model=default_model)
+        if key != 'minimum' and run_cfg.get(key) is not None:
+            default_enabled = True
+        settings['enabled'] = raw.get('enabled', default_enabled)
+        if type(settings['enabled']) is not bool:
+            errors.append(f'{label}.enabled: must be a boolean')
+        budget = raw.get('token_budget')
+        if budget is not None:
+            if not _is_int(budget) or budget < 1:
+                errors.append(f'{label}.token_budget: must be a positive integer or null')
+            else:
+                settings['token_budget'] = budget
+            if key != 'geometry' and settings['harness'] == 'native':
+                errors.append(f'{label}.token_budget requires ACP')
+        instructions = raw.get('task_instructions')
+        if instructions is not None:
+            if isinstance(instructions, str):
+                settings['task_instructions'] = instructions
+            else:
+                errors.append(f'{label}.task_instructions: must be a string or null')
+        return raw, settings
+
+    raw_min, minimum = stage_settings('minimum', _MINIMUM_KEYS, DEFAULT_MINIMUM_MODEL, False)
+    minimum['rounds'] = raw_min.get('rounds', 1)
+    timeout = raw_min.get('timeout_seconds')
+    minimum['timeout_seconds'] = timeout
+    minimum.setdefault('task_instructions', None)
     min_on = minimum['enabled'] is True
-    if type(minimum['enabled']) is not bool:
-        errors.append('run.minimum.enabled: must be a boolean')
     if not _is_int(minimum['rounds']) or minimum['rounds'] not in (1, 2):
         errors.append('run.minimum.rounds: must be integer 1 or 2')
-    if minimum['model'] is None:
-        minimum['model'] = DEFAULT_MINIMUM_MODEL
-    elif not _is_nonempty_str(minimum['model']):
-        errors.append('run.minimum.model: must be null or a nonempty string')
-    else:
-        minimum['model'] = minimum['model'].strip()
-    if minimum['reasoning_effort'] not in REASONING_EFFORTS:
-        errors.append(f'run.minimum.reasoning_effort: must be one of {", ".join(REASONING_EFFORTS)}')
-    if minimum['task_instructions'] is not None and not isinstance(minimum['task_instructions'], str):
-        errors.append('run.minimum.task_instructions: must be a string or null')
-    timeout = minimum['timeout_seconds']
     if timeout is not None and (not _is_int(timeout) or timeout < 1):
         errors.append('run.minimum.timeout_seconds: must be a positive integer or null')
 
-    # geometry block
-    raw_geom = run_cfg.get('geometry')
-    resolved_geom: dict = {
-        'enabled': not min_on,
-        'model': DEFAULT_GEOMETRY_MODEL,
-        'reasoning_effort': 'high',
-        'source_inventory_reasoning_effort': 'medium',
-        'small_object_reasoning_effort': 'medium',
-        'merge_reasoning_effort': 'medium',
-        'coverage_mode': DEFAULT_COVERAGE_MODE,
-        'parallel_workers': DEFAULT_PARALLEL_WORKERS,
-        'object_coverage': DEFAULT_OBJECT_COVERAGE,
-        'max_refinement_rounds': DEFAULT_REFINEMENT_ROUNDS,
-        **GEOMETRY_FEEDBACK_DEFAULTS,
-        **GEOMETRY_ROTATE_DEFAULTS,
-        'shell_stage': {
-            'enabled': True,
-            'record': None,
-            'model': DEFAULT_SHELL_MODEL,
-            'reasoning_effort': 'high',
-            'review_reasoning_effort': 'medium',
-        },
-    }
-    if raw_geom is not None:
-        if not isinstance(raw_geom, dict):
-            errors.append('run.geometry: must be an object')
+    raw_geom, resolved_geom = stage_settings('geometry', _GEOMETRY_KEYS, DEFAULT_GEOMETRY_MODEL, not min_on)
+    if 'workbench_device' in raw_geom:
+        if raw_geom['workbench_device'] not in ('cpu', 'gpu'):
+            errors.append('run.geometry.workbench_device: must be cpu or gpu')
         else:
-            _check_unknown_keys(raw_geom, _GEOMETRY_KEYS, 'run.geometry', errors)
-            enabled = raw_geom.get('enabled', True)
-            if type(enabled) is not bool:
-                errors.append('run.geometry.enabled: must be a boolean')
+            resolved_geom['workbench_device'] = raw_geom['workbench_device']
+
+    effort = resolved_geom['reasoning_effort']
+    sub_default = 'low' if effort == 'low' else 'medium'
+    for key, role in (
+        ('source_inventory_reasoning_effort', 'shell_stage'),
+        ('small_object_reasoning_effort', 'workers'),
+        ('merge_reasoning_effort', 'merge'),
+    ):
+        selected = raw_geom.get(role)
+        name = selected.get('harness') if isinstance(selected, dict) else None
+        resolved_geom[key] = _effort(raw_geom, key, sub_default, 'run.geometry', errors, name or resolved_geom['harness'])
+
+    for role in ('workers', 'merge'):
+        if role not in raw_geom:
+            continue
+        raw_role = raw_geom[role]
+        label = f'run.geometry.{role}'
+        if not isinstance(raw_role, dict):
+            errors.append(f'{label}: must be an object')
+            continue
+        _check_unknown_keys(raw_role, _AGENT_KEYS, label, errors)
+        resolved_geom[role] = _agent_settings(
+            raw_role, label, errors, resolved_geom,
+            codex_model=resolved_geom['model'] if resolved_geom['harness'] in CODEX_HARNESSES else DEFAULT_GEOMETRY_MODEL,
+            effort=resolved_geom['merge_reasoning_effort'] if role == 'merge' else effort,
+        )
+        if role == 'workers' and raw_role.get('reasoning_effort') and not raw_geom.get('small_object_reasoning_effort'):
+            resolved_geom['small_object_reasoning_effort'] = resolved_geom[role]['reasoning_effort']
+
+    for key, choices, default in (
+        ('coverage_mode', COVERAGE_MODES, DEFAULT_COVERAGE_MODE),
+        ('object_coverage', OBJECT_COVERAGE_LEVELS, DEFAULT_OBJECT_COVERAGE),
+    ):
+        resolved_geom[key] = raw_geom.get(key, default)
+        if resolved_geom[key] not in choices:
+            errors.append(f'run.geometry.{key}: must be one of {", ".join(choices)}')
+    rounds = raw_geom.get('max_refinement_rounds', DEFAULT_REFINEMENT_ROUNDS)
+    if rounds is not None and (not _is_int(rounds) or rounds < 0):
+        errors.append('run.geometry.max_refinement_rounds: must be a nonnegative integer')
+    resolved_geom['max_refinement_rounds'] = rounds
+
+    for key, default in dict(GEOMETRY_FEEDBACK_DEFAULTS, parallel_workers=DEFAULT_PARALLEL_WORKERS).items():
+        value = raw_geom.get(key, default)
+        if not _is_int(value) or value < 1:
+            errors.append(f'run.geometry.{key}: must be a positive integer')
+        resolved_geom[key] = value
+    for key, default in GEOMETRY_ROTATE_DEFAULTS.items():
+        value = raw_geom.get(key)
+        if value is not None and (not _is_int(value) or value < 1):
+            errors.append(f'run.geometry.{key}: must be null or a positive integer')
+        resolved_geom[key] = default if value is None else value
+
+    shared = raw_geom.get('geometry_agent_mode') == 'shared'
+    shell = raw_geom.get('shell_stage', {'enabled': True})
+    resolved_geom['shell_stage'] = None
+    if shell is not None and not isinstance(shell, dict):
+        errors.append('run.geometry.shell_stage: must be an object or null')
+    elif shell is not None:
+        label = 'run.geometry.shell_stage'
+        _check_unknown_keys(shell, _SHELL_KEYS, label, errors)
+        if type(shell.get('enabled')) is not bool:
+            errors.append(f'{label}.enabled: required boolean')
+        shell_out = _agent_settings(
+            shell, label, errors, resolved_geom,
+            codex_model=resolved_geom['model'] if shared else DEFAULT_SHELL_MODEL,
+            effort=effort,
+        )
+        if shared:
+            for key in ('harness', 'model'):
+                if shell_out[key] != resolved_geom[key]:
+                    errors.append(f'{label}.{key} must match geometry.{key} in shared mode')
+        shell_out['enabled'] = shell.get('enabled', False)
+        shell_out['review_reasoning_effort'] = _effort(
+            shell, 'review_reasoning_effort', 'low' if shell_out['reasoning_effort'] == 'low' else 'medium',
+            label, errors, shell_out['harness'],
+        )
+        if type(shell.get('save_raw_candidates', False)) is not bool:
+            errors.append(f'{label}.save_raw_candidates: must be boolean')
+        shell_out['record'] = None
+        if shell.get('record') is not None:
+            if not _is_nonempty_str(shell['record']):
+                errors.append(f'{label}.record: must be null or a nonempty path')
             else:
-                resolved_geom['enabled'] = enabled
+                rpath, unresolved = resolve_path(root, shell['record'])
+                shell_out['record'] = rpath
+                if unresolved:
+                    errors.append(f'{label}.record: unresolved env var(s): {", ".join(unresolved)}')
+                elif check_exists and not Path(rpath).is_file():
+                    errors.append(f'{label}.record: file not found at {rpath}')
+            if not shell_out['enabled']:
+                errors.append(f'{label}: disabled shell_stage cannot specify a record')
+        for extra in ('repair_seed', 'recovery_attempts', 'save_raw_candidates'):
+            if shell.get(extra) is not None:
+                shell_out[extra] = shell[extra]
+        resolved_geom['shell_stage'] = shell_out
 
-            if 'workbench_device' in raw_geom:
-                device = raw_geom['workbench_device']
-                if device not in ('cpu', 'gpu'):
-                    errors.append('run.geometry.workbench_device: must be cpu or gpu')
-                else:
-                    resolved_geom['workbench_device'] = device
-
-            if 'model' in raw_geom:
-                if raw_geom['model'] is None:
-                    resolved_geom['model'] = DEFAULT_GEOMETRY_MODEL
-                elif not _is_nonempty_str(raw_geom['model']):
-                    errors.append('run.geometry.model: must be null or a nonempty string')
-                else:
-                    resolved_geom['model'] = raw_geom['model'].strip()
-
-            effort = raw_geom.get('reasoning_effort', 'high')
-            if effort not in REASONING_EFFORTS:
-                errors.append(f'run.geometry.reasoning_effort: must be one of {", ".join(REASONING_EFFORTS)}')
-            else:
-                resolved_geom['reasoning_effort'] = effort
-
-            sub_default = 'low' if resolved_geom['reasoning_effort'] == 'low' else 'medium'
-            for effort_key in ('source_inventory_reasoning_effort', 'small_object_reasoning_effort', 'merge_reasoning_effort'):
-                raw_sub = raw_geom.get(effort_key)
-                if raw_sub is None:
-                    resolved_geom[effort_key] = sub_default
-                elif raw_sub not in REASONING_EFFORTS:
-                    errors.append(f'run.geometry.{effort_key}: must be null or one of {", ".join(REASONING_EFFORTS)}')
-                else:
-                    resolved_geom[effort_key] = raw_sub
-
-            cmode = raw_geom.get('coverage_mode', DEFAULT_COVERAGE_MODE)
-            if cmode not in COVERAGE_MODES:
-                errors.append(f'run.geometry.coverage_mode: must be one of {", ".join(COVERAGE_MODES)}')
-            else:
-                resolved_geom['coverage_mode'] = cmode
-
-            ocov = raw_geom.get('object_coverage', DEFAULT_OBJECT_COVERAGE)
-            if ocov not in OBJECT_COVERAGE_LEVELS:
-                errors.append(f'run.geometry.object_coverage: must be one of {", ".join(OBJECT_COVERAGE_LEVELS)}')
-            else:
-                resolved_geom['object_coverage'] = ocov
-
-            rounds = raw_geom.get('max_refinement_rounds', DEFAULT_REFINEMENT_ROUNDS)
-            if rounds is not None and (not _is_int(rounds) or rounds < 0):
-                errors.append('run.geometry.max_refinement_rounds: must be a nonnegative integer')
-            else:
-                resolved_geom['max_refinement_rounds'] = rounds
-
-            for key, default in dict(GEOMETRY_FEEDBACK_DEFAULTS, parallel_workers=DEFAULT_PARALLEL_WORKERS).items():
-                value = raw_geom.get(key, default)
-                if not _is_int(value) or value < 1:
-                    errors.append(f'run.geometry.{key}: must be a positive integer')
-                else:
-                    resolved_geom[key] = value
-
-            for key, default in GEOMETRY_ROTATE_DEFAULTS.items():
-                raw_rot = raw_geom.get(key)
-                if raw_rot is None:
-                    resolved_geom[key] = default
-                elif not _is_int(raw_rot) or raw_rot < 1:
-                    errors.append(f'run.geometry.{key}: must be null or a positive integer')
-                else:
-                    resolved_geom[key] = raw_rot
-
-            if 'shell_stage' in raw_geom:
-                shell = raw_geom['shell_stage']
-                if shell is None:
-                    resolved_geom['shell_stage'] = None
-                elif not isinstance(shell, dict):
-                    errors.append('run.geometry.shell_stage: must be an object or null')
-                else:
-                    _check_unknown_keys(shell, _SHELL_KEYS, 'run.geometry.shell_stage', errors)
-                    s_enabled = shell.get('enabled')
-                    if type(s_enabled) is not bool:
-                        errors.append('run.geometry.shell_stage.enabled: required boolean')
-                        s_enabled = False
-                    default_s_model = (
-                        resolved_geom['model']
-                        if raw_geom.get('geometry_agent_mode') == 'shared'
-                        else DEFAULT_SHELL_MODEL
-                    )
-                    s_out: dict = {'enabled': s_enabled, 'record': None, 'model': default_s_model}
-                    s_effort = shell.get('reasoning_effort')
-                    if s_effort is None:
-                        s_out['reasoning_effort'] = resolved_geom['reasoning_effort']
-                    elif s_effort not in REASONING_EFFORTS:
-                        errors.append(f'run.geometry.shell_stage.reasoning_effort: must be null or one of {", ".join(REASONING_EFFORTS)}')
-                        s_out['reasoning_effort'] = resolved_geom['reasoning_effort']
-                    else:
-                        s_out['reasoning_effort'] = s_effort
-                    s_review_effort = shell.get('review_reasoning_effort')
-                    if s_review_effort is None:
-                        s_out['review_reasoning_effort'] = 'low' if s_out['reasoning_effort'] == 'low' else 'medium'
-                    elif s_review_effort not in REASONING_EFFORTS:
-                        errors.append(f'run.geometry.shell_stage.review_reasoning_effort: must be null or one of {", ".join(REASONING_EFFORTS)}')
-                    else:
-                        s_out['review_reasoning_effort'] = s_review_effort
-                    if type(shell.get('save_raw_candidates', False)) is not bool:
-                        errors.append('run.geometry.shell_stage.save_raw_candidates: must be boolean')
-                    if shell.get('record') is not None:
-                        if not _is_nonempty_str(shell['record']):
-                            errors.append('run.geometry.shell_stage.record: must be null or a nonempty path')
-                        else:
-                            rpath, unresolved = resolve_path(root, shell['record'], follow_symlinks=True)
-                            s_out['record'] = rpath
-                            if unresolved:
-                                errors.append(f'run.geometry.shell_stage.record: unresolved env var(s): {", ".join(unresolved)}')
-                            elif check_exists and not Path(rpath).is_file():
-                                errors.append(f'run.geometry.shell_stage.record: file not found at {rpath}')
-                    if not s_enabled and s_out['record']:
-                        errors.append('run.geometry.shell_stage: disabled shell_stage cannot specify a record')
-                    if shell.get('model') is not None:
-                        if not _is_nonempty_str(shell['model']):
-                            errors.append('run.geometry.shell_stage.model: must be null or a nonempty string')
-                        else:
-                            s_out['model'] = shell['model'].strip()
-                            if raw_geom.get('geometry_agent_mode') == 'shared' and s_out['model'] != resolved_geom['model']:
-                                errors.append('run.geometry.shell_stage.model must match geometry.model in shared mode')
-                    for extra in ('repair_seed', 'recovery_attempts', 'save_raw_candidates'):
-                        if extra in shell and shell[extra] is not None:
-                            s_out[extra] = shell[extra]
-                    resolved_geom['shell_stage'] = s_out
-            else:
-                resolved_geom['shell_stage']['reasoning_effort'] = resolved_geom['reasoning_effort']
-                resolved_geom['shell_stage']['review_reasoning_effort'] = sub_default
-                if raw_geom.get('geometry_agent_mode') == 'shared':
-                    resolved_geom['shell_stage']['model'] = resolved_geom['model']
-
-            for extra in ('geometry_agent_mode', 'task_instructions', 'model_budget',
-                          'geometry_deadline_unix', 'initial_candidate'):
-                if extra in raw_geom and raw_geom[extra] is not None:
-                    resolved_geom[extra] = raw_geom[extra]
-
-    # appearance block
-    raw_app = run_cfg.get('appearance')
-    resolved_app: dict = {
-        'enabled': not min_on,
-        'model': DEFAULT_APPEARANCE_MODEL,
-        'reasoning_effort': 'high',
-        'joint_fit': 'off',
-        'review_views': 6,
-    }
-    if raw_app is not None:
-        if not isinstance(raw_app, dict):
-            errors.append('run.appearance: must be an object')
+    roles = [resolved_geom, *(resolved_geom[role] for role in ('shell_stage', 'workers', 'merge') if resolved_geom.get(role))]
+    if raw_geom.get('model_budget') is not None:
+        if any(role['harness'] != 'native' for role in roles):
+            errors.append('run.geometry.model_budget requires native Codex for all geometry roles. Use token_budget for ACP.')
         else:
-            _check_unknown_keys(raw_app, _APPEARANCE_KEYS, 'run.appearance', errors)
-            enabled = raw_app.get('enabled', True)
-            if type(enabled) is not bool:
-                errors.append('run.appearance.enabled: must be a boolean')
-            else:
-                resolved_app['enabled'] = enabled
+            resolved_geom['model_budget'] = raw_geom['model_budget']
+    if 'token_budget' in resolved_geom and any(role['harness'] == 'native' for role in roles):
+        errors.append('run.geometry.token_budget requires ACP for all geometry roles')
 
-            if 'model' in raw_app:
-                if raw_app['model'] is None:
-                    resolved_app['model'] = DEFAULT_APPEARANCE_MODEL
-                elif not _is_nonempty_str(raw_app['model']):
-                    errors.append('run.appearance.model: must be null or a nonempty string')
-                else:
-                    resolved_app['model'] = raw_app['model'].strip()
+    for extra in ('geometry_agent_mode', 'geometry_deadline_unix', 'initial_candidate'):
+        if raw_geom.get(extra) is not None:
+            resolved_geom[extra] = raw_geom[extra]
 
-            effort = raw_app.get('reasoning_effort', 'high')
-            if effort not in REASONING_EFFORTS:
-                errors.append(f'run.appearance.reasoning_effort: must be one of {", ".join(REASONING_EFFORTS)}')
-            else:
-                resolved_app['reasoning_effort'] = effort
-
-            if raw_app.get('task_instructions') is not None:
-                if isinstance(raw_app['task_instructions'], str):
-                    resolved_app['task_instructions'] = raw_app['task_instructions']
-                else:
-                    errors.append('run.appearance.task_instructions: must be a string or null')
-            if 'joint_fit' in raw_app:
-                if raw_app['joint_fit'] not in ('off', 'selective'):
-                    errors.append('run.appearance.joint_fit: must be off or selective')
-                else:
-                    resolved_app['joint_fit'] = raw_app['joint_fit']
-            if 'review_views' in raw_app:
-                count = raw_app['review_views']
-                if not _is_int(count) or count < 1:
-                    errors.append('run.appearance.review_views: must be a positive integer')
-                else:
-                    resolved_app['review_views'] = count
+    raw_app, resolved_app = stage_settings('appearance', _APPEARANCE_KEYS, DEFAULT_APPEARANCE_MODEL, not min_on)
+    resolved_app['joint_fit'] = raw_app.get('joint_fit', 'off')
+    if resolved_app['joint_fit'] not in ('off', 'selective'):
+        errors.append('run.appearance.joint_fit: must be off or selective')
+    count = raw_app.get('review_views', 6)
+    if not _is_int(count) or count < 1:
+        errors.append('run.appearance.review_views: must be a positive integer')
+    resolved_app['review_views'] = count
 
     if stage is None:
         try:
@@ -715,7 +710,7 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
             pass  # An explicit stage can still resolve an ambiguous selection.
     geometry_active = stage in (None, 'geometry', 'all') and resolved_geom['enabled']
     if geometry_active and resolved_geom['coverage_mode'] == 'parallel':
-        warnings.append(parallel_mode_warning(resolved_geom['model']))
+        warnings.append(parallel_mode_warning(resolved_geom['model'], resolved_geom['harness']))
 
     if check_exists and resolved_input.get('pi3x'):
         bundle = Path(resolved_input['pi3x'])
@@ -777,6 +772,7 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
         'name': name.strip() if _is_nonempty_str(name) else name,
         'out': resolved_out,
         'runtime': runtime_spec,
+        'harness': harness,
         'input': resolved_input,
         'geometry': resolved_geom,
         'appearance': resolved_app,
@@ -788,13 +784,16 @@ def validate_run_config(run_cfg: dict, root: Path, *, check_exists: bool = False
     return resolved, errors, warnings
 
 
-def load_run_config(path: str | Path, root: Path, *, check_exists: bool = False, stage: str | None = None) -> dict:
+def load_run_config(path: str | Path, root: Path, *, check_exists: bool = False, stage: str | None = None,
+                    harness_override: str | None = None) -> dict:
     """Load, validate, and resolve a run configuration JSON file."""
     source = Path(path).resolve()
     if not source.is_file():
         raise ValueError(f'Run config not found: {source}')
     data = read(source)
-    resolved, errors, _ = validate_run_config(data, root, check_exists=check_exists, stage=stage)
+    resolved, errors, _ = validate_run_config(
+        data, root, check_exists=check_exists, stage=stage, harness_override=harness_override,
+    )
     if errors:
         raise ValueError(f'Invalid run config ({source}):\n  - ' + '\n  - '.join(errors))
     return resolved
@@ -846,6 +845,23 @@ def resolve_devices(runtime_cfg: dict, gpus: str | None = None, detected: list[i
     return out, None
 
 
+def agent_roles(config: dict, stage: str):
+    """Map the selected pipeline stages to the conversations they can start."""
+    if stage == 'minimum':
+        yield 'Minimum', config['minimum']
+        return
+    if stage in ('geometry', 'all'):
+        geometry = config['geometry']
+        shell = geometry.get('shell_stage')
+        yield 'Inventory / shell' if shell and shell['enabled'] else 'Inventory', shell or geometry
+        yield 'Geometry', geometry
+        if geometry['coverage_mode'] == 'parallel':
+            yield 'Workers', geometry.get('workers', geometry)
+            yield 'Merge', geometry.get('merge', geometry)
+    if stage in ('appearance', 'all'):
+        yield 'Appearance', config['appearance']
+
+
 def compile_pipeline_config(
     run_cfg: dict,
     runtime_cfg: dict,
@@ -870,14 +886,21 @@ def compile_pipeline_config(
     if model_override is not None:
         if not _is_nonempty_str(model_override):
             raise ValueError('--model must be a nonempty model ID')
-        override = model_override.strip()
+        model = model_override.strip()
         if stage == 'minimum':
-            minimum['model'] = override
+            minimum['model'] = model
         else:
-            geom['model'] = override
-            app['model'] = override
-            if isinstance(geom.get('shell_stage'), dict):
-                geom['shell_stage'] = dict(geom['shell_stage'], model=override)
+            # A model ID belongs to its harness. Preserve independent role choices.
+            target = app['harness'] if stage == 'appearance' else geom['harness']
+            if geom['harness'] == target:
+                for role in ('shell_stage', 'workers', 'merge'):
+                    selected = geom.get(role)
+                    if (selected and selected['harness'] == target
+                            and (role == 'shell_stage' or selected['model'] == geom['model'])):
+                        geom[role] = dict(selected, model=model)
+                geom['model'] = model
+            if app['harness'] == target:
+                app['model'] = model
     if rounds_override is not None:
         if stage == 'minimum':
             if not _is_int(rounds_override) or rounds_override not in (1, 2):
@@ -941,55 +964,20 @@ def compile_pipeline_config(
     workbench_default = 'gpu' if runtime_cfg.get('device') != 'cpu' and runtime_cfg.get('gpus') else 'cpu'
     if stage != 'minimum' and geom.get('workbench_device') == 'gpu' and workbench_default == 'cpu':
         raise ValueError("geometry.workbench_device='gpu' requires a GPU in the resolved runtime")
-    geom_effort = geom.get('reasoning_effort', 'high')
-    geom_sub_default = 'low' if geom_effort == 'low' else 'medium'
-    geom_out: dict = {
-        **geometry_feedback(geom),
-        **{key: geom.get(key) or default for key, default in GEOMETRY_ROTATE_DEFAULTS.items()},
-        'workbench_device': geom.get('workbench_device', workbench_default),
-        'reasoning_effort': geom_effort,
-        'source_inventory_reasoning_effort': geom.get('source_inventory_reasoning_effort') or geom_sub_default,
-        'small_object_reasoning_effort': geom.get('small_object_reasoning_effort') or geom_sub_default,
-        'merge_reasoning_effort': geom.get('merge_reasoning_effort') or geom_sub_default,
-        'coverage_mode': geom.get('coverage_mode', DEFAULT_COVERAGE_MODE),
-        'parallel_workers': geom.get('parallel_workers', DEFAULT_PARALLEL_WORKERS),
-        'object_coverage': geom.get('object_coverage', DEFAULT_OBJECT_COVERAGE),
-        'max_refinement_rounds': geom.get('max_refinement_rounds', DEFAULT_REFINEMENT_ROUNDS),
-        'model': geom.get('model') or DEFAULT_GEOMETRY_MODEL,
-    }
-    if isinstance(shell, dict):
-        shell_out: dict = {'enabled': bool(shell['enabled'])}
-        if shell.get('record'):
-            shell_out['record'] = shell['record']
-        if geom.get('geometry_agent_mode') == 'shared':
-            shell_out['model'] = geom_out['model']
-        else:
-            shell_out['model'] = shell.get('model') or DEFAULT_SHELL_MODEL
-        shell_effort = shell.get('reasoning_effort') or geom_effort
-        shell_out['reasoning_effort'] = shell_effort
-        shell_out['review_reasoning_effort'] = shell.get('review_reasoning_effort') or (
-            'low' if shell_effort == 'low' else 'medium'
-        )
-        for extra in ('repair_seed', 'recovery_attempts', 'save_raw_candidates'):
-            if shell.get(extra) is not None:
-                shell_out[extra] = shell[extra]
-        geom_out['shell_stage'] = shell_out
-    for extra in ('geometry_agent_mode', 'task_instructions', 'model_budget',
-                  'geometry_deadline_unix', 'initial_candidate'):
-        if geom.get(extra) is not None:
-            geom_out[extra] = geom[extra]
-    compiled['geometry'] = geom_out
-
-    # Appearance section (merged over top-level by fixed_pipeline.run)
-    compiled['appearance'] = {
-        'reasoning_effort': app.get('reasoning_effort', 'high'),
-        'model': app.get('model') or DEFAULT_APPEARANCE_MODEL,
-        'joint_fit': app.get('joint_fit', 'off'),
-        'review_views': app.get('review_views', 6),
-    }
-
-    if app.get('task_instructions') is not None:
-        compiled['appearance']['task_instructions'] = app['task_instructions']
+    geom.setdefault('workbench_device', workbench_default)
+    geom.pop('enabled', None)
+    if shell is None:
+        geom.pop('shell_stage', None)
+    else:
+        geom['shell_stage'] = dict(shell)
+        if not shell.get('record'):
+            geom['shell_stage'].pop('record', None)
+    app.pop('enabled', None)
+    compiled['geometry'] = geom
+    compiled['appearance'] = app
+    for role, settings in agent_roles(compiled, stage):
+        if settings['harness'] != 'native' and settings['harness'] not in runtime_cfg['harnesses']:
+            raise ValueError(f"{role}: unknown harness {settings['harness']!r}. Register it in runtime.harnesses")
     return compiled
 
 

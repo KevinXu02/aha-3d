@@ -1,6 +1,7 @@
-"""Single-room Hybrid Pi3X prep with automatic on-anomaly Codex self-repair."""
+"""Single-room Hybrid Pi3X prep with automatic agent-assisted repair."""
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
 import json
 import os
 from pathlib import Path
@@ -10,36 +11,19 @@ import subprocess
 import sys
 import time
 
-from aha3d import io, oss_config as cfg, owned_process, runtime as rt_helpers
+from aha3d import io, oss_config as cfg, runtime as rt_helpers
+from aha3d.engine import harness as jobs
+from aha3d.engine.decision import AuthenticationRequired, PermissionDenied
 
 DEFAULT_PREP_MODEL = cfg.DEFAULT_GEOMETRY_MODEL
 _IMAGE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff'})
 
 
-def codex_exec_command(
-    *,
-    model: str,
-    report: Path,
-    reasoning_effort: str = 'high',
-    service_tier: str | None = None,
-) -> list[str]:
-    """Build a standard `codex exec` command matching repository conventions."""
-    cmd = [
-        'codex', 'exec',
-        '--skip-git-repo-check',
-        '--model', model,
-        '-c', 'model_reasoning_effort=' + json.dumps(reasoning_effort),
-        '-c', 'project_doc_max_bytes=0',
-    ]
-    if service_tier == 'fast':
-        cmd += ['-c', 'service_tier="fast"']
-    cmd += [
-        '--sandbox', 'danger-full-access',
-        '--json',
-        '--output-last-message', str(report),
-        '-',
-    ]
-    return cmd
+def prep_agent(runtime, harness, model, service_tier):
+    if model is None and harness in cfg.CODEX_HARNESSES:
+        model = DEFAULT_PREP_MODEL
+    return dict(runtime=runtime, harness=harness, model=model,
+                service_tier=service_tier or runtime.get('service_tier'))
 
 
 def resolve_pi3x_runtime(
@@ -122,12 +106,14 @@ def _build_run_config(
     *,
     runtime_ref: str | None = None,
     room_name: str | None = None,
+    harness: str = cfg.DEFAULT_HARNESS,
 ) -> dict:
     room_dir = run_json_path.parent
     name = (room_name or room_dir.name).strip() or 'room'
     return {
         'schema_version': cfg.SCHEMA_VERSION,
         'name': name,
+        'harness': harness,
         'out': str(room_dir / 'recon'),
         'runtime': str(runtime_ref) if runtime_ref else cfg.DEFAULT_RUNTIME_REL,
         'input': {
@@ -242,13 +228,12 @@ def _run_anomaly_repair(
     pixel_limit: int,
     confidence: float,
     gpu: int | None,
-    model: str,
-    service_tier: str | None,
+    agent: dict,
 ) -> dict:
     started = time.monotonic()
-    codex_bin = shutil.which('codex')
-    if not codex_bin:
-        msg = 'diagnostics flagged needs_review=true, but codex CLI was not found on PATH; keeping initial Pi3X bundle'
+    executable = jobs.command(agent, 'repair_report.md')[0]
+    if not shutil.which(executable):
+        msg = f'Diagnostics requested review but {executable} was not found. Keeping the initial Pi3X bundle.'
         print(f'[WARN] {msg}', file=sys.stderr)
         return {'attempted': False, 'status': 'skipped', 'reason': msg}
 
@@ -260,7 +245,7 @@ def _run_anomaly_repair(
     attempt1_dir = pi3x_dir.parent / f'{pi3x_dir.name}_attempt1'
     if attempt1_dir.exists():
         attempt1_dir = pi3x_dir.parent / f'{pi3x_dir.name}_attempt1_{time.time_ns()}'
-    # Snapshot the full working attempt-1 bundle on the host before invoking Codex.
+    # Snapshot the full working attempt-1 bundle on the host before invoking the agent.
     shutil.copytree(pi3x_dir, attempt1_dir, symlinks=True)
 
     diagnostics_script = root / 'tools/pi3x/diagnostics.py'
@@ -284,12 +269,6 @@ def _run_anomaly_repair(
     (repair_dir / 'prompt.txt').write_text(prompt)
     trace_log = repair_dir / 'trace.jsonl'
     report_path = repair_dir / 'repair_report.md'
-    cmd = codex_exec_command(
-        model=model,
-        report=report_path,
-        reasoning_effort='high',
-        service_tier=service_tier,
-    )
     env = dict(
         os.environ,
         PYTHONPATH=str(root / 'src'),
@@ -303,13 +282,11 @@ def _run_anomaly_repair(
     restored = False
     completed_ok = False
     try:
-        receipt = owned_process.run(cmd, trace_log, cwd=repair_dir, env=env, prompt=prompt)
-        returncode = receipt.get('returncode')
-        if returncode:
-            error_msg = f'Repair agent exited with code {returncode}; see {trace_log}'
-            print(f'[WARN] {error_msg}', file=sys.stderr)
-        else:
-            completed_ok = True
+        jobs.run_job(agent, prompt, cwd=repair_dir, env=env, log=trace_log, report=report_path, writable='full')
+        returncode = 0
+        completed_ok = True
+    except (CancelledError, AuthenticationRequired, PermissionDenied):
+        raise
     except Exception as exc:
         error_msg = f'Repair agent failed: {exc}'
         print(f'[WARN] {error_msg}', file=sys.stderr)
@@ -333,8 +310,9 @@ def _run_anomaly_repair(
     return {
         'attempted': True,
         'status': status,
-        'model': model,
-        'service_tier': service_tier,
+        'harness': agent['harness'],
+        'model': agent['model'],
+        'service_tier': agent['service_tier'],
         'returncode': returncode,
         'seconds': round(time.monotonic() - started, 3),
         'repair_dir': str(repair_dir),
@@ -360,14 +338,15 @@ def prepare_room(
     pixel_limit: int = 255000,
     confidence: float = 0.5,
     service_tier: str | None = None,
-    model: str = DEFAULT_PREP_MODEL,
+    model: str | None = None,
+    harness: str = cfg.DEFAULT_HARNESS,
     emit_run_json: bool = False,
     run_json_path: Path | None = None,
     runtime_ref: str | None = None,
     room_name: str | None = None,
     dry_run: bool = False,
 ) -> dict:
-    """Run Pi3X prep for one room, escalate once to Codex on diagnostics anomaly, and optionally emit run.json."""
+    """Run Pi3X prep for one room, escalate once to the agent on diagnostics anomaly, and optionally emit run.json."""
     started = time.monotonic()
     root = Path(root).resolve()
     source = Path(source).resolve()
@@ -393,8 +372,9 @@ def prepare_room(
     gpus = rt_helpers.gpu_choices(runtime_cfg)
     visible = rt_helpers.visible_gpus(gpus)
     gpu = visible[0] if visible else (gpus[0] if gpus else None)
+    agent = prep_agent(runtime_cfg, harness, model, service_tier)
     run_config = (
-        _build_run_config(pi3x_dir, target_run_json, runtime_ref=runtime_ref, room_name=room_name)
+        _build_run_config(pi3x_dir, target_run_json, runtime_ref=runtime_ref, room_name=room_name, harness=harness)
         if target_run_json is not None
         else None
     )
@@ -410,9 +390,10 @@ def prepare_room(
             'run_config': run_config,
             'on_anomaly_repair': {
                 'enabled': True,
-                'model': model,
-                'service_tier': service_tier,
-                'codex_available': bool(shutil.which('codex')),
+                'harness': harness,
+                'model': agent['model'],
+                'service_tier': agent['service_tier'],
+                'available': bool(shutil.which(jobs.command(agent, 'repair_report.md')[0])),
             },
         }
 
@@ -442,8 +423,7 @@ def prepare_room(
             pixel_limit=pixel_limit,
             confidence=confidence,
             gpu=gpu,
-            model=model,
-            service_tier=service_tier,
+            agent=agent,
         )
 
     final_diagnostics = _read_diagnostics(pi3x_dir) if repair_info.get('attempted') else initial_diagnostics

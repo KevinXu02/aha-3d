@@ -13,7 +13,9 @@ These instructions cover the current [`1.1` branch](https://github.com/KevinXu02
 
 ## Quickstart
 
-> **Execution access.** Geometry, Direct Appearance, Minimum Mode, automatic `prep` anomaly repair and multi-room partitioning run Codex with `--sandbox danger-full-access`. The working directory does not confine filesystem access. Prep can make model calls and run local commands before reconstruction validation. Use only trusted inputs and repositories.
+> **Execution access.** Agents can run local commands during preparation and reconstruction. Native Codex uses `--sandbox danger-full-access`. ACP permissions depend on the agent and task. The working directory does not confine filesystem access. Use only trusted agents, inputs and repositories.
+
+AHA uses [ACP](docs/HARNESSES.md) by default. Install and sign in to one agent. The default Codex adapter is `codex-acp`. To use OpenCode, Claude Code or Oh My Pi, pass `--harness opencode`, `--harness claude` or `--harness omp` to `prep`, `check-config` and `run`. **Pass `--native` to keep using the original Codex CLI.**
 
 ### Run with a coding agent
 
@@ -25,7 +27,7 @@ The [reconstruction skill](.agents/skills/aha3d-reconstruct/SKILL.md) checks dep
 
 ### Manual Quickstart (CLI)
 
-For one room, start at the repository root with `data/my_room.mp4`. Follow [Setup](docs/SETUP.md) for Linux or WSL2, Python 3.11+, Blender 5.x, an NVIDIA CUDA GPU, Pi3X, SAM3 and authenticated Codex. Headless Linux previews need Xvfb.
+For one room, start at the repository root with `data/my_room.mp4`. Follow [Setup](docs/SETUP.md) for Linux or WSL2, Python 3.11+, Blender 5.x, an NVIDIA CUDA GPU, Pi3X, SAM3 and your chosen agent. Headless Linux previews need Xvfb.
 
 This example assumes a new machine profile and unused bundle and run directories. If you already have a profile, [keep it and create just the scene file](docs/SETUP.md#machine-profile). Otherwise enter both Pi3X and SAM3 paths at the prompts. Run one line at a time, stop on errors and review the preview before the last command.
 

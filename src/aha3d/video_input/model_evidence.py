@@ -8,7 +8,8 @@ def fresh_images(thread, images):
     """Deduplicate only proven successful deliveries in this exact persisted thread."""
     sent = {}
     for call in thread.state.get('calls', []):
-        if call.get('status') != 'validated': continue
+        if call.get('status') != 'validated' or call.get('session_id', thread.thread_id) != thread.thread_id:
+            continue
         for row in call.get('images', []): sent[str(Path(row['path']).resolve())] = row.get('file')
     fresh, seen = [], set()
     for path in images:

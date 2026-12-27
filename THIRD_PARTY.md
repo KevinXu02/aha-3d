@@ -10,6 +10,7 @@ Concrete installation steps and verification boundaries are in
 
 | Component | Source | Role |
 | --- | --- | --- |
+| Agent Client Protocol | [Python SDK](https://github.com/agentclientprotocol/python-sdk) | Communication with [separately installed agents](docs/HARNESSES.md) |
 | Blender | [project](https://www.blender.org/) | Asset authoring, assembly and rendering |
 | Pi3/Pi3X | [upstream](https://github.com/yyfz/Pi3) | Image-only reference geometry/cameras |
 | SAM 3 | [upstream](https://github.com/facebookresearch/sam3) | Optional object segmentation |

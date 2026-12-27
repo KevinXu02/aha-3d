@@ -1,8 +1,10 @@
 """Prepare observations for Minimum Mode or the geometry and appearance stages."""
+import fcntl
 import os
 from pathlib import Path
 
 from aha3d import plugins
+from aha3d.runtime import try_file_locks
 from aha3d.io import file_matches, file_record, read, write, write_frozen
 from aha3d.scale_bundle import rescale_inputs
 from aha3d.video_input import frames
@@ -13,6 +15,14 @@ def run(config, out, root, *, stage='all'):
     if stage not in ('geometry', 'appearance', 'all', 'minimum'):
         raise ValueError('Unknown video pipeline stage: ' + str(stage))
     root, out = Path(root).resolve(), Path(out).resolve()
+    # Never archive an interrupted workspace while its producer is still writing.
+    with try_file_locks([(out / '.pipeline.lock', fcntl.LOCK_EX)]) as locks:
+        if locks is None:
+            raise RuntimeError(f'A reconstruction is already running in {out}')
+        return _run(config, out, root, stage)
+
+
+def _run(config, out, root, stage):
     config = dict(config, project_root=str(root))
     saved_geometry = out / 'geometry/geometry_result.json'
     if not saved_geometry.exists() and (out / 'geometry/geometry_partial.json').exists():
@@ -25,7 +35,6 @@ def run(config, out, root, *, stage='all'):
         path = root / 'configs/runtimes' / (name + '.local.json')
         runtime = read(path if path.exists() else path.with_name(name + '.json'))
     config['runtime'] = runtime
-    out.mkdir(parents=True, exist_ok=True)
     frame_path = config.get('frames')
     extracted_from_pi3x = False
     if frame_path:
@@ -103,9 +112,9 @@ def run(config, out, root, *, stage='all'):
         if stage in ('geometry', 'all'):
             geometry_config = dict(config, **config.get('geometry', {}))
             from aha3d.video_input import agent_geometry
-            result['geometry'] = agent_geometry.run(geometry_config, out / 'geometry', root)
-            if (result['geometry'].get('status') != 'completed_G' and
-                    result['geometry'].get('handoff', {}).get('integrity') != 'valid'):
+            geometry = result['geometry'] = agent_geometry.run(geometry_config, out / 'geometry', root)
+            stopped = geometry.get('resource_stop') in ('permission_denied', 'authentication_required', 'cancelled')
+            if stopped or (geometry.get('status') != 'completed_G' and geometry.get('handoff', {}).get('integrity') != 'valid'):
                 result['status'] = result['geometry'].get('status', 'partial_G')
                 write(out / ('%s_result.json' % stage), result)
                 return result

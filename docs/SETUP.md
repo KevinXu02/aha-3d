@@ -1,6 +1,6 @@
 # Setup & Installation
 
-> **Execution access.** Geometry, Direct Appearance, Minimum Mode, automatic `prep` anomaly repair and multi-room partitioning run Codex with `--sandbox danger-full-access`. The working directory does not confine filesystem access. Prep can make model calls and run local commands before reconstruction validation. Use only trusted inputs and repositories.
+> **Execution access.** Agents can run local commands during preparation and reconstruction. Native Codex uses `--sandbox danger-full-access`. ACP permissions depend on the agent and task. The working directory does not confine filesystem access. Use only trusted agents, inputs and repositories.
 
 For a new installation and one raw video, follow the [single-room Quickstart](https://github.com/KevinXu02/aha-3d/blob/1.1/README.md#manual-quickstart-cli). Use this guide to prepare dependencies or complete an existing installation.
 
@@ -13,7 +13,7 @@ For a new installation and one raw video, follow the [single-room Quickstart](ht
 | **Blender** | 5.x (validated with Blender 5.2) with bundled NumPy | Geometry, Appearance, Browser Export |
 | **GPU** | NVIDIA GPU with CUDA driver (OptiX/CUDA Cycles & Vulkan/EGL Workbench) | Fast Cycles renders, GPU denoising, Pi3X, SAM3 |
 | **Headless display** | `Xvfb` with `-displayfd` support (Ubuntu package `xvfb`) | Linux Workbench previews |
-| **Agent CLI** | `codex` on `PATH` (authenticated) | Reconstruction, multi-room partitioning and automatic prep repair |
+| **Agent CLI** | One authenticated [agent harness](HARNESSES.md) on `PATH` | Reconstruction, multi-room partitioning and automatic prep repair |
 | **Node.js** | 20+ with Playwright Chromium | Interactive browser export (`aha3d export-browser`) |
 | **SAM3** | Separate Python env + SAM3 checkpoint | Geometry measurements, shell patches and optional Minimum Mode masks |
 | **Pi3X** *(optional)* | Separate Python env + Pi3X repo & checkpoint | `aha3d prep` from a video, photo or image directory |
@@ -21,6 +21,8 @@ For a new installation and one raw video, follow the [single-room Quickstart](ht
 ## Install the Python package
 
 From the repository root, use `pip install -e ".[pipeline]"` for geometry, Direct Appearance and Minimum Mode. Alternatively, `pip install -r requirements-core.txt` installs the same extra with the core constraints. Install `.[reference]` for additional Open3D processing.
+
+The Python package includes the ACP client. Install the agent separately. For default Codex, install `@agentclientprotocol/codex-acp` with `npm install -g @agentclientprotocol/codex-acp` and sign in to Codex. Use `--native` with an existing Codex CLI to skip the adapter.
 
 The CLI inherits the launch environment. To use the optional Bash environment helper, run `source tools/env.sh` in the launching shell. Verify the installation with `aha3d --help`.
 

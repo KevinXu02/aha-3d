@@ -1,6 +1,7 @@
-"""Multi-room Master GPT-6.3 partitioning and per-room Pi3X preparation."""
+"""Multi-room agent partitioning and per-room Pi3X preparation."""
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
 import math
 import os
 from pathlib import Path
@@ -10,13 +11,14 @@ import shutil
 import sys
 import time
 
-from aha3d import io, oss_config as cfg, owned_process
+from aha3d import io, oss_config as cfg
+from aha3d.engine import harness as jobs
+from aha3d.engine.decision import AuthenticationRequired, PermissionDenied
 from aha3d.video_input.prep import (
-    DEFAULT_PREP_MODEL,
     _build_run_config,
     _is_valid_bundle,
     _read_diagnostics,
-    codex_exec_command,
+    prep_agent,
     prepare_room,
 )
 
@@ -343,12 +345,8 @@ def _run_master_agent(
     manifest_path: Path,
     runtime_cfg: dict,
     root: Path,
-    model: str,
-    service_tier: str | None,
+    agent: dict,
 ) -> dict:
-    if not shutil.which('codex'):
-        raise RuntimeError('codex CLI not found on PATH; required for --multi-room partitioning')
-
     sheets_dir = master_dir / 'contact_sheets'
     sheets = build_contact_sheets(frames_dir, frame_names, sheets_dir)
     frames_index_path = master_dir / 'frames_index.json'
@@ -362,7 +360,7 @@ def _run_master_agent(
     if trace_log.exists():
         archive = master_dir / f'prev-{time.time_ns()}'
         archive.mkdir(parents=True, exist_ok=True)
-        for name in ('trace.jsonl', 'trace.jsonl.process.json', 'trace.jsonl.exit', 'prompt.txt', 'report.md'):
+        for name in ('trace.jsonl', 'trace.jsonl.process.json', 'trace.jsonl.exit', 'trace.progress.json', 'agent.stderr.log', 'prompt.txt', 'report.md'):
             p = master_dir / name
             if p.exists():
                 p.rename(archive / name)
@@ -377,20 +375,12 @@ def _run_master_agent(
     )
     (master_dir / 'prompt.txt').write_text(prompt)
 
-    cmd = codex_exec_command(
-        model=model,
-        report=report_path,
-        reasoning_effort='high',
-        service_tier=service_tier,
-    )
     env = dict(
         os.environ,
         PYTHONPATH=str(root / 'src'),
         AHA3D_PYTHON=str(runtime_cfg['python']),
     )
-    receipt = owned_process.run(cmd, trace_log, cwd=master_dir, env=env, prompt=prompt)
-    if receipt.get('returncode'):
-        raise RuntimeError(f"Master partitioning agent exited with {receipt['returncode']}; see {trace_log}")
+    jobs.run_job(agent, prompt, cwd=master_dir, env=env, log=trace_log, report=report_path, writable='full')
     if not manifest_path.is_file():
         raise RuntimeError(f'Master partitioning agent did not create {manifest_path}; see {trace_log}')
 
@@ -417,11 +407,12 @@ def partition_and_prepare_house(
     pixel_limit: int = 255000,
     confidence: float = 0.5,
     service_tier: str | None = None,
-    model: str = DEFAULT_PREP_MODEL,
+    model: str | None = None,
+    harness: str = cfg.DEFAULT_HARNESS,
     runtime_ref: str | None = None,
     dry_run: bool = False,
 ) -> dict:
-    """Partition a multi-room capture via Master GPT-6.3 Agent and prepare every room with Pi3X."""
+    """Partition a multi-room capture with the selected agent and prepare every room with Pi3X."""
     started = time.monotonic()
     root = Path(root).resolve()
     source = Path(source).resolve()
@@ -430,6 +421,7 @@ def partition_and_prepare_house(
     frames_dir, frame_names, source_kind = collect_source_frames(
         source, out / 'source_frames', dry_run=dry_run,
     )
+    agent = prep_agent(runtime_cfg, harness, model, service_tier)
     master_dir = out / 'master'
     manifest_path = out / 'house_manifest.json'
 
@@ -449,18 +441,14 @@ def partition_and_prepare_house(
             confidence=confidence,
             service_tier=service_tier,
             model=model,
+            harness=harness,
             emit_run_json=True,
             run_json_path=sample_room / 'run.json',
             runtime_ref=runtime_ref,
             room_name='<room_id>',
             dry_run=True,
         )
-        master_cmd = codex_exec_command(
-            model=model,
-            report=master_dir / 'report.md',
-            reasoning_effort='high',
-            service_tier=service_tier,
-        )
+        master_cmd = jobs.command(agent, master_dir / 'report.md')
         return {
             'dry_run': True,
             'source': str(source),
@@ -473,9 +461,10 @@ def partition_and_prepare_house(
                 'num_sheets': math.ceil(len(frame_names) / DEFAULT_FRAMES_PER_SHEET),
             },
             'master_agent': {
-                'model': model,
-                'service_tier': service_tier,
-                'codex_available': bool(shutil.which('codex')),
+                'harness': harness,
+                'model': agent['model'],
+                'service_tier': agent['service_tier'],
+                'available': bool(shutil.which(master_cmd[0])),
                 'command': master_cmd,
                 'manifest_path': str(manifest_path),
             },
@@ -496,8 +485,7 @@ def partition_and_prepare_house(
             manifest_path=manifest_path,
             runtime_cfg=runtime_cfg,
             root=root,
-            model=model,
-            service_tier=service_tier,
+            agent=agent,
         )
         manifest = master_res['manifest']
         master_info = {
@@ -525,7 +513,7 @@ def partition_and_prepare_house(
             if not run_json_path.is_file():
                 io.write(
                     run_json_path,
-                    _build_run_config(pi3x_dir, run_json_path, runtime_ref=runtime_ref, room_name=room_id),
+                    _build_run_config(pi3x_dir, run_json_path, runtime_ref=runtime_ref, room_name=room_id, harness=harness),
                 )
             run_cmd = f'aha3d run --config {shlex.quote(str(run_json_path))}'
             run_commands.append((room_id, run_cmd))
@@ -557,6 +545,7 @@ def partition_and_prepare_house(
                 confidence=confidence,
                 service_tier=service_tier,
                 model=model,
+                harness=harness,
                 emit_run_json=True,
                 run_json_path=run_json_path,
                 runtime_ref=runtime_ref,
@@ -576,6 +565,8 @@ def partition_and_prepare_house(
                 'diagnostics': prep_res.get('diagnostics'),
                 'repair': prep_res.get('repair'),
             }
+        except (CancelledError, AuthenticationRequired, PermissionDenied):
+            raise
         except Exception as exc:
             failed_rooms.append(room_id)
             print(f'[WARN] Room {room_id!r} preparation failed: {exc}', file=sys.stderr)

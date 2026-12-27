@@ -23,6 +23,8 @@ def large_history(thread, limit=ROTATE_AT_INPUT_TOKENS):
     if not calls or not calls[-1].get('attempts'):
         return False
     attempt = calls[-1]['attempts'][-1]
+    if 'context_tokens' in attempt:
+        return attempt['context_tokens'] >= limit
     usage = attempt.get('observed_transport_usage') or attempt.get('usage') or {}
     return (usage.get('input_tokens') or 0) >= limit
 
@@ -43,18 +45,47 @@ def switch(state, directory, reviewer=None):
     state['coverage_conversation'] = directory
 
 
+def _pending_pages(state):
+    """The next reviewer needs whole receipts, including pages already shown."""
+    pending = state.pop('display_queue', [])
+    for page in pending:
+        shown = state.get('delivered_receipts', {}).get(page['receipt'], {}).get('images', [])
+        page['remaining'] = list(dict.fromkeys(shown + page['remaining']))
+    return pending
+
+
+def redeliver(state):
+    """A replacement ACP session cannot inherit the previous session's visual review."""
+    pages = _pending_pages(state)
+    queued = {page['receipt'] for page in pages}
+    active = state.get('active_candidate')
+    for path, delivery in state.get('delivered_receipts', {}).items():
+        if active and delivery.get('render_candidate') == active and path not in queued:
+            pages.append(dict(receipt=path, remaining=delivery['images']))
+    state['display_queue'] = pages
+    state['delivered_receipts'] = {}
+    state.pop('source_inventory_delivered', None)
+    state.pop('workflow_context_delivered', None)
+
+
 def rotate(state, reviewer, number, boundary, config=None):
     """A new controller owns its next receipt and snapshot, never earlier deliveries."""
     cfg = config or {}
     key = 'episode_rotate_tokens' if boundary == 'episode' else 'context_rotate_tokens'
     limit = cfg.get(key) or GEOMETRY_ROTATE_DEFAULTS[key]
-    if state.get('coverage_assignment') or state.get('display_queue') or not large_history(reviewer, limit):
+    dedicated_merge = boundary == 'merge' and cfg.get('merge')
+    if state.get('coverage_assignment') or state.get('planned_controller'):
+        return
+    if not dedicated_merge and (state.get('display_queue') or not large_history(reviewer, limit)):
         return
     directory = f'coverage_decisions/{boundary}_{number:05d}'
     if boundary != 'group':
         state['controller_conversation'] = directory
         state['planned_controller'] = directory
+    pending = _pending_pages(state) if dedicated_merge else []
     switch(state, directory, reviewer)
+    if pending:
+        state.setdefault('display_queue', []).extend(pending)
 
 
 def _placement_partners(placements):
@@ -297,7 +328,7 @@ def usage(main, workers):
     all_usage = [main, *workers.values()]
     result = dict(main=main, coverage_conversations=workers,
                   accounting_available=all(u.get('accounting_available') for u in all_usage))
-    keys = ('calls', 'input_tokens', 'output_tokens', 'uncached_input_tokens',
+    keys = ('calls', 'total_tokens', 'input_tokens', 'output_tokens', 'uncached_input_tokens',
             'cached_input_tokens', 'reasoning_output_tokens')
     measured = all(u.get('accounting_status') == 'measured' for u in all_usage)
     result['accounting_status'] = 'measured' if measured else 'reported' if result['accounting_available'] else 'partial'

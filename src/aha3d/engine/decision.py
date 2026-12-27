@@ -5,6 +5,7 @@ applies the decision. Tool transport exchanges successive requests in a single
 app-server turn. The other transports start or resume a turn per decision.
 Validated decisions are recorded by name for resuming an interrupted stage.
 """
+from concurrent.futures import CancelledError
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime
 from fnmatch import fnmatch
@@ -16,6 +17,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import random
 import selectors
 import shutil
 import signal
@@ -25,7 +27,9 @@ import time
 import tomllib
 
 from aha3d.io import file_record, now, read, write
-from aha3d.engine.budget import BudgetStop
+from aha3d.engine.budget import BudgetStop, admit, acp_usage
+from aha3d.oss_config import DEFAULT_HARNESS
+from aha3d.owned_process import cancel_event
 
 # Codex features a decision turn never uses; fewer tools means a shorter fixed prefix.
 UNUSED_FEATURES = ('multi_agent', 'plugins', 'apps', 'image_generation', 'browser_use', 'computer_use',
@@ -78,13 +82,29 @@ returns as a request to correct it.'''
 
 
 class DecisionError(ValueError):
-    pass
+    resource_stop = None
+
+
+class AuthenticationRequired(DecisionError):
+    resource_stop = 'authentication_required'
+
+
+class PermissionDenied(DecisionError):
+    resource_stop = 'permission_denied'
 
 
 class AppServerShutdownError(DecisionError):
     def __init__(self, server):
         super().__init__(f'Could not reap codex app-server PID {server.process.pid}; see {server.transcript}.stderr')
         self.server = server
+
+
+class StartupError(DecisionError):
+    """The agent exited or timed out before it received a prompt."""
+
+
+class CapacityError(DecisionError):
+    """A provider declined a request before any observable work began."""
 
 
 class PendingDecision(RuntimeError):
@@ -466,12 +486,18 @@ def app_turn(found):
 
 
 class Thread:
-    """One Codex thread of decision turns, persisted in DIRECTORY/thread.json."""
+    """One conversation of decision turns, persisted in DIRECTORY/thread.json."""
 
     def __init__(self, directory, *, model, effort='high', codex='codex', disable=UNUSED_FEATURES, timeout=3600,
                  env=None, capacity_waits=(60, 180, 600), transport='tool', budget=None, budget_stage='geometry', deadline_unix=None,
                  max_answer_chars=None, max_json_whitespace_chars=2048, max_json_trailing_whitespace_chars=512,
-                 service_tier=None):
+                 service_tier=None, config=None):
+        self.agent_config = config or {}
+        harness = self.agent_config.get('harness', DEFAULT_HARNESS)
+        if config is not None:
+            transport = 'app-server' if harness == 'native' else 'acp'
+            budget = config.get('model_budget')
+            service_tier = config.get('runtime', {}).get('service_tier')
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory / 'thread.json'
@@ -491,21 +517,27 @@ class Thread:
         from aha3d.engine.budget import ModelBudget
         self.budget = ModelBudget(budget) if budget else None
         self.budget_stage = budget_stage
-        if self.path.exists():
-            self.state = read(self.path)
-            if (self.state['model'], self.state['effort']) != (model, effort):
-                raise DecisionError('Decision thread model/effort changed; use a new directory')
-            self.state.setdefault('transport', 'exec')
-        else:
-            if transport not in ('tool', 'app-server', 'exec'):
-                raise DecisionError('Unknown decision transport: ' + transport)
-            self.state = dict(model=model, effort=effort, thread=None, calls=[], created_at=now(), transport=transport,
-                              policy='One thread per stage; one tool-free turn per decision; corrections in the same thread')
-            self._save()
+        if transport not in ('tool', 'app-server', 'exec', 'acp'):
+            raise DecisionError('Unknown decision transport: ' + transport)
+        with self._lock_thread() if transport == 'acp' else nullcontext():
+            if self.path.exists():
+                self.state = read(self.path)
+                if (self.state['model'], self.state['effort']) != (model, effort):
+                    raise DecisionError('Decision thread model/effort changed; use a new directory')
+                self.state.setdefault('transport', 'exec')
+                if (self.state['transport'] == 'acp') != (transport == 'acp') or (
+                        transport == 'acp' and self.state.get('harness') != harness):
+                    raise DecisionError('Decision harness changed. Use a new directory.')
+            else:
+                self.state = dict(model=model, effort=effort, thread=None, calls=[], created_at=now(), transport=transport,
+                                  policy='One thread per stage; one tool-free turn per decision; corrections in the same thread')
+                if transport == 'acp':
+                    self.state['harness'] = harness
+                self._save()
         if self.budget and self.state['transport'] != 'app-server':
             raise DecisionError('Budgeted model calls require the metered app-server transport')
 
-    def enable_local_tools(self, cwd, instructions, *, resend=None, call_work_dir=None):
+    def enable_local_tools(self, cwd, instructions, *, resend=None, call_work_dir=None, writable='full'):
         """Opt reconstruction threads into native code tools, including resumed sessions.
 
         By default the instructions are prepended to every decision (geometry). Opt-in
@@ -517,10 +549,14 @@ class Thread:
             raise DecisionError('Unknown tool-instruction policy: %s' % resend)
         workdir = str(Path(cwd).resolve())
         changed = not self.state.get('local_tools') or self.state.get('tool_workdir') != workdir
+        if self.state['transport'] == 'acp':
+            changed = changed or writable != self.state.get('access')
         if changed and self.server:
             self.close()
             self.server = None
         with self._producer():
+            if self.state['transport'] == 'acp':
+                self.state['access'] = writable
             if self.state.get('tool_instructions') != instructions:
                 self.state.pop('instructions_delivered_to', None)
             self.state.update(local_tools=True, tool_workdir=workdir, tool_instructions=instructions,
@@ -752,7 +788,18 @@ class Thread:
                 self._save()
 
     def session(self):
-        """The stage's app-server process; a restarted controller resumes the recorded thread."""
+        """Start one persistent agent for this conversation, restoring it when possible."""
+        if self.state['transport'] == 'acp':
+            if self.server is None:
+                previous = self.thread_id
+                self.server = self._open()
+                self.state['thread'] = self.server.session_id
+                if previous and not self.server.restored:
+                    self.state.pop('instructions_delivered_to', None)
+                    self.state['replaced_session'] = previous
+                    self.state['needs_context'] = True
+                self._save()
+            return self.server
         if self.server:
             if self.server.alive() and not self.server.closing:
                 return self.server
@@ -820,7 +867,8 @@ class Thread:
                 if self.server:
                     self.server.close()
                     self.server = None
-                self._sync_rollouts()
+                if self.state['transport'] != 'acp':
+                    self._sync_rollouts()
                 if self._owns_codex_home and not self._unpublished_rollout:
                     shutil.rmtree(self._codex_home)
                 self._codex_home = None
@@ -852,7 +900,9 @@ class Thread:
         record.setdefault('payloads', []).append(payload)
         self._save()
         try:
-            if self.state['transport'] == 'tool':
+            if self.state['transport'] == 'acp':
+                answer = self._acp_turn(call, record, text, images)
+            elif self.state['transport'] == 'tool':
                 answer = self._tool_turn(call, record, text, images)
             elif self.state['transport'] == 'app-server':
                 with self.budget.turn_lock if self.budget else nullcontext():
@@ -871,6 +921,102 @@ class Thread:
             failed_app_turn = payload['status'] == 'failed' and self.state['transport'] == 'app-server'
             with suppress(Exception) if failed_app_turn else nullcontext():
                 self._save()
+
+    def _remaining(self):
+        if self.deadline_unix is None:
+            return self.timeout
+        remaining = self.deadline_unix - time.time()
+        if remaining <= 0:
+            raise BudgetStop('Stage deadline reached before starting the next decision')
+        return remaining
+
+    def _open(self):
+        from .acp_session import Session
+        timeout = min(120, self._remaining())
+        client = Session(self.agent_config, self.workdir, self.env, self.state.get('access', 'read'), self.directory)
+        return client.start(self.thread_id, timeout)
+
+    def reconnect(self):
+        """Resolve a saved session before deciding which images still need delivery."""
+        if self.state['transport'] != 'acp' or self.server or not self.thread_id:
+            return False
+        with self._producer():
+            self.session()
+            return bool(self.state.get('needs_context'))
+
+    def _context(self):
+        """Point a replacement agent at the verified revision and saved decisions."""
+        answers = [call['answer'] for call in self.state['calls'] if call['status'] == 'validated']
+        context = dict(decision_log=str(self.path), latest_answers=answers[-4:])
+        if root := self.agent_config.get('_geometry_out'):
+            state = Path(root) / 'agent_state.json'
+            if state.exists():
+                scene = read(state)
+                context.update(state=str(state), candidate=scene.get('active_candidate'),
+                               preparation=scene.get('preparation_handoff'), operations=str(state.with_name('operations.md')))
+        if answers and not self.state.get('local_tools'):
+            context['prior_answer'] = read(answers[-1])
+        return ('Resuming in a fresh session. Use the verified scene and saved decisions below. '
+                'Inspect previous evidence again as needed. Do not repeat completed operations.\n'
+                + json.dumps(context, separators=(',', ':')) + '\n')
+
+    def _acp_turn(self, call, record, text, images):
+        from .answer_guard import AnswerGuard
+
+        schema = read(call / 'schema.json')
+        contract = (f"\nDecision: {record['name']}\nReturn exactly one JSON object with no markdown or other text. "
+                    "Use this JSON Schema:\n" + json.dumps(schema, separators=(',', ':')))
+        for wait in (*self.waits, None):
+            index = len(record['attempts']) + 1
+            log = call / f'turn_{index:02d}.jsonl'
+            attempt = dict(log=str(log), at=now(), images=len(images), completed=False, usage_incomplete=True)
+            record['attempts'].append(attempt)
+            self._save()
+            try:
+                agent = self.session()
+                record['session_id'] = self.thread_id
+                prompt = text + contract
+                if self.state.get('needs_context'):
+                    prompt = self._context() + prompt
+                if self.state.get('local_tools') and self.state.get('instructions_delivered_to') != self.thread_id:
+                    prompt = self.state['tool_instructions'] + '\n' + prompt
+                with admit(self.agent_config, attempt) as remaining:
+                    timeout = self._remaining()
+                    if remaining is not None:
+                        prompt += f'\nRemaining geometry token budget: {remaining}. Prioritize the most important work.'
+                    (call / f'prompt_{index:02d}.md').write_text(prompt)
+                    self._save()
+                    guard = AnswerGuard(
+                        self.answer_limits['max_answer_chars'],
+                        self.answer_limits['max_json_whitespace_chars'],
+                        self.answer_limits['max_json_trailing_whitespace_chars'],
+                    )
+                    answer = agent.turn(
+                        prompt, images, schema=schema, model=record['model'], effort=record['effort'],
+                        timeout=timeout, log=log, attempt=attempt, guard=guard,
+                        idle_timeout=self.timeout if self.deadline_unix else None,
+                    )
+                self.state.pop('needs_context', None)
+                if attempt.get('context_compactions'):
+                    self.state.setdefault('context_compactions', []).append(dict(call=record['name'], at=now()))
+                    self.state.pop('instructions_delivered_to', None)
+                elif self.state.get('local_tools'):
+                    self.state['instructions_delivered_to'] = self.thread_id
+                return answer
+            except StartupError:
+                attempt['startup_failed'] = True
+                raise
+            except CapacityError:
+                if wait is None or self.agent_config.get('token_budget'):
+                    raise
+                attempt['retry_after'] = random.uniform(wait / 2, wait)
+                self._save()
+            delay = min(attempt['retry_after'], self._remaining())
+            cancel = cancel_event.get()
+            if cancel is None:
+                time.sleep(delay)
+            elif cancel.wait(delay):
+                raise CancelledError()
 
     def _await_call(self, server, found, deadline):
         """Messages until the model's next submit_decision call; None when the turn ended instead."""
@@ -1164,25 +1310,28 @@ class Thread:
 
     def _ask(self, name, prompt, schema, images, validate, corrections, model, resync,
              response_instructions, payload_schema, effort=None):
-        managed = self.state.get('host_managed_reconstruction')
+        acp = self.state['transport'] == 'acp'
+        managed = acp or self.state.get('host_managed_reconstruction')
         instructions = self.state.get('tool_instructions') if self.state.get('local_tools') else None
         # Opt-in (enable_local_tools resend=...): instructions only when due, per attempt below.
         once = bool(instructions and self.state.get('tool_instructions_policy'))
         if instructions:
             prompt = prompt.replace(NO_TOOLS, '')
             delivered = 'instructions_delivered_to' in self.state and self.state['instructions_delivered_to'] == self.thread_id
-            if not once and (not managed or resync or not delivered) and not prompt.startswith(instructions + '\n'):
+            if acp and resync:
+                self.state.pop('instructions_delivered_to', None)
+            if not acp and not once and (not managed or resync or not delivered) and not prompt.startswith(instructions + '\n'):
                 prompt = instructions + '\n' + prompt
         effective_effort = self.state['effort'] if effort is None else effort
         if not isinstance(effective_effort, str) or not effective_effort.strip():
             raise DecisionError('Decision effort must be a nonempty string')
-        if effective_effort != self.state['effort'] and self.state['transport'] != 'app-server':
-            raise DecisionError('Per-decision effort selection requires app-server transport')
+        if effective_effort != self.state['effort'] and self.state['transport'] not in ('app-server', 'acp'):
+            raise DecisionError('Per-decision effort selection requires app-server or ACP transport')
         effective_model = self.state['model'] if model is None else model
-        if not isinstance(effective_model, str) or not effective_model.strip():
+        if not acp and (not isinstance(effective_model, str) or not effective_model.strip()):
             raise DecisionError('Decision model must be a nonempty string')
-        if effective_model != self.state['model'] and self.state['transport'] != 'app-server':
-            raise DecisionError('Per-decision model selection requires app-server transport')
+        if effective_model != self.state['model'] and self.state['transport'] not in ('app-server', 'acp'):
+            raise DecisionError('Per-decision model selection requires app-server or ACP transport')
         record = next((c for c in self.state['calls'] if c['name'] == name), None)
         if record and record.get('effort', self.state['effort']) != effective_effort:
             raise DecisionError('Cached decision effort changed; use a new output')
@@ -1197,7 +1346,10 @@ class Thread:
             if record['status'] == 'running':
                 raise PendingDecision(name, self.directory)
             if record['status'] != 'retry_authorized':
-                raise DecisionError('Decision %s ended as %s; explicitly resume_failed after its producer stops' % (name, record['status']))
+                error = DecisionError(f"Decision {name} ended as {record['status']}. Inspect it before retrying.")
+                if record['status'] in ('permission_denied', 'authentication_required', 'cancelled'):
+                    error.resource_stop = record['status']
+                raise error
             call = Path(record['directory'])
             if not _same_schema(read(call / 'schema.json'), schema):
                 raise DecisionError('Resumed decision schema changed')
@@ -1239,8 +1391,16 @@ class Thread:
                 answer = self._turn(call, record, text, attached)
                 if managed and instructions and text.startswith(instructions + '\n'):
                     self.state['instructions_delivered_to'] = self.thread_id
-            except (DecisionError, BudgetStop) as exc:
-                record.update(status='budget_stopped' if isinstance(exc, BudgetStop) else 'aborted' if isinstance(exc,OutputGuardError) else 'failed', finished_at=now())
+            except (DecisionError, BudgetStop, CancelledError, KeyboardInterrupt) as exc:
+                status = getattr(exc, 'resource_stop', None) or 'failed'
+                if isinstance(exc, (CancelledError, KeyboardInterrupt)):
+                    status = 'cancelled'
+                elif isinstance(exc, OutputGuardError):
+                    status = 'aborted'
+                elif isinstance(exc, BudgetStop) and not acp:
+                    status = 'budget_stopped'
+                record.update(status=status, finished_at=now())
+                self.state.pop('instructions_delivered_to', None)
                 if once:
                     # What the model kept of a failed turn is unknown: send the instructions again.
                     self.state['tool_instructions_due'] = 'after_failed_turn'
@@ -1248,7 +1408,11 @@ class Thread:
                     self._save()
                 raise
             try:
-                value = json.loads(answer)
+                if acp:
+                    value = json.loads(answer, parse_float=_finite_json_float, parse_constant=_finite_json_float)
+                    _validate_schema(value, schema)
+                else:
+                    value = json.loads(answer)
                 if validate:
                     checked = validate(value)
                     value = value if checked is None else checked
@@ -1276,6 +1440,8 @@ class Thread:
         exec's cumulative snapshots cannot be summed as per-attempt usage.
         Unknown totals are omitted and identified explicitly, never set to zero.
         """
+        if self.state['transport'] == 'acp':
+            return acp_usage(self.state)
         try:
             from aha3d.core.token_usage import CACHE_MISS_THRESHOLD, rollout, thread_usage
             if not self.thread_id:

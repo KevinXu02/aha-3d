@@ -9,15 +9,14 @@ from pathlib import Path
 import numpy as np
 
 from aha3d import json_query
-from aha3d.video_input import agent_policy, shell_review_context, wall_geometry
+from aha3d.video_input import shell_review_context, wall_geometry
 
-from aha3d.engine.decision import DecisionError, STRING, INTEGER, array, ask_payload, strict_object
+from aha3d.engine.decision import BOOLEAN, INTEGER, STRING, DecisionError, Thread, array, ask_payload, strict_object
 from aha3d.engine.geometry import compile_script
-from aha3d.engine.improved import CheckedThread
 from aha3d.io import file_matches, file_record, lock, read, write, write_frozen
 from aha3d.video_input import agent_tools, geometry_review_pages, object_context, shell_fit
 from aha3d.video_input import adaptive_tools as atomic
-from aha3d.engine.decision import BOOLEAN
+
 PHOTO_BOX = strict_object(dict(slot=INTEGER, bbox_xyxy=array(INTEGER)))
 OBJECT = strict_object(dict(id=STRING, semantic_class=STRING, name=STRING, furniture=BOOLEAN,
                             observation=STRING, photo_boxes=array(PHOTO_BOX)))
@@ -50,7 +49,6 @@ def _stage_measurements(self):
 from aha3d.video_input.fixed_selection import overview, overview_views, select_views
 from . import structure_patches
 
-MODEL = 'gpt-6.1-sol'
 HERE = Path(__file__).resolve().parent
 
 
@@ -105,7 +103,7 @@ class Stage:
                 '. Correct only the reported input issue; continue using the same source evidence.') if errors else ''
             try:
                 return ask_payload(self.thread, call, prompt + correction, schema,
-                    images=() if errors else images, validate=validate, model=self.config.get('shell_model', MODEL),
+                    images=() if errors else images, validate=validate, model=self.config.get('shell_model'),
                     effort=effort(self.config, name))
             except DecisionError:
                 failed = next((c for c in self.thread.state.get('calls', []) if c['name'] == call), None)
@@ -274,7 +272,7 @@ def prepare(config, data, out, root, thread=None):
         from .structure_repair import run
         return run(config,data,out,root,seed=config['structure_layout_seed'],thread=thread)
     root, out = Path(root).resolve(), Path(out).resolve()
-    model = config.get('shell_model', MODEL)
+    model = config.get('shell_model', config.get('model'))
     config = dict(config, project_root=str(root), model=model, author_model=model,
                   evidence_limits='log_only')
     if not config.get('reference'):
@@ -289,7 +287,7 @@ def prepare(config, data, out, root, thread=None):
                    structure_recovery_findings=config.get('structure_recovery_findings', []),
                    model=model, effort=effort(config, 'structure_inventory'), review_effort=effort(config, 'structure_patch_review'),
                    save_raw_candidates=(config.get('shell_stage') or {}).get('save_raw_candidates', False),
-                   model_budget=config.get('model_budget'),
+                   harness=config.get('harness'), token_budget=config.get('token_budget'), model_budget=config.get('model_budget'),
                    geometry_review_mode=config.get('geometry_review_mode','advisory'), structure_views=config.get('structure_views', 8),
                    structure_corrections=config.get('structure_corrections',[]),
                    preserve_measured_plane_ids=config.get('preserve_measured_plane_ids',[]),
@@ -317,8 +315,9 @@ def prepare(config, data, out, root, thread=None):
             record = read(saved)
             accepted_layout(record)
             return record
-        reviewer = thread or CheckedThread(out / 'decisions', model=model, effort=config.get('reasoning_effort', 'high'), transport='app-server',
-            budget=config.get('model_budget'), deadline_unix=config.get('geometry_deadline_unix'))
+        reviewer = thread or Thread(out / 'decisions', model=model, config=config,
+                                    effort=config.get('reasoning_effort', 'high'),
+                                    deadline_unix=config.get('geometry_deadline_unix'))
         from aha3d.video_input.reconstruction_scripts import configure_thread
         configure_thread(reviewer, config, root, role='shell')
         stage = Stage(config, data, out, root, reviewer)

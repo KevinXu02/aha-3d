@@ -1,4 +1,4 @@
-"""Offline app-server replay of recorded AHA-3D decision attempts."""
+"""Offline replay of recorded native and ACP decision attempts."""
 from collections import deque
 from contextlib import ExitStack, suppress
 import hashlib
@@ -237,11 +237,7 @@ class ReplayAppServer:
             files[parts] = data
         _write_files_under(self._ws_fd, files)
 
-    def turn(self, thread, text, images, schema, effort, timeout, *, model=None,
-             max_answer_chars=None, max_json_whitespace_chars=2048,
-             max_json_trailing_whitespace_chars=512, progress=None, idle_timeout=None, usage_guard=None, service_tier=None):
-        t0 = self._clock()
-        deadline = t0 + timeout if timeout is not None else None
+    def _match(self, text, images, schema, model, effort):
         if not self._alive or self.closing:
             raise DecisionError('Replay server is closed')
         if self._cursor >= len(self._attempts):
@@ -268,6 +264,26 @@ class ReplayAppServer:
         if self._ws_fd is not None and record.get('side_effects'):
             self._restore_side_effects(record['side_effects'])
 
+        return record
+
+    def _pace(self, record, t0, deadline, timeout):
+        total_s = (record.get('timing') or {}).get('total_s')
+        target_deadline = t0 + self.latency_scale * (total_s if _valid_duration(total_s) else 0.0)
+        if deadline is not None and (self._clock() > deadline or target_deadline > deadline):
+            if self.latency_scale > 0:
+                self._sleeper(max(0.0, deadline - self._clock()))
+            raise DecisionError(f'Replay turn timed out after {timeout}s')
+        if self.latency_scale > 0:
+            self._sleeper(max(0.0, target_deadline - self._clock()))
+            if deadline is not None and self._clock() > deadline:
+                raise DecisionError(f'Replay turn timed out after {timeout}s')
+
+    def turn(self, thread, text, images, schema, effort, timeout, *, model=None,
+             max_answer_chars=None, max_json_whitespace_chars=2048,
+             max_json_trailing_whitespace_chars=512, progress=None, idle_timeout=None, usage_guard=None, service_tier=None):
+        t0 = self._clock()
+        deadline = t0 + timeout if timeout is not None else None
+        record = self._match(text, images, schema, model, effort)
         guard = AnswerGuard(max_answer_chars, max_json_whitespace_chars, max_json_trailing_whitespace_chars)
         found, pending, identity, completed = [], [], None, False
         suffix = '; interrupt requested once, incomplete output is not a decision'
@@ -336,17 +352,63 @@ class ReplayAppServer:
         if not completed:
             raise DecisionError(f'Missing replay turn/completed for {identity!r}')
 
-        total_s = (record.get('timing') or {}).get('total_s')
-        target_deadline = t0 + self.latency_scale * (total_s if _valid_duration(total_s) else 0.0)
-        if deadline is not None and (self._clock() > deadline or target_deadline > deadline):
-            if self.latency_scale > 0:
-                self._sleeper(max(0.0, deadline - self._clock()))
-            raise DecisionError(f'Replay turn timed out after {timeout}s')
-        if self.latency_scale > 0:
-            self._sleeper(max(0.0, target_deadline - self._clock()))
-            if deadline is not None and self._clock() > deadline:
-                raise DecisionError(f'Replay turn timed out after {timeout}s')
+        self._pace(record, t0, deadline, timeout)
         return found
+
+
+class ReplaySession(ReplayAppServer):
+    """Replay an ACP trace without starting a subprocess or contacting the agent."""
+
+    restored = True
+
+    @property
+    def session_id(self):
+        return f'replay-{self.conversation_key}'
+
+    def _copy_trace(self, source, log):
+        # Pin the parent so the destination cannot be redirected into the fixture.
+        parent = _open_dir_fd(log.parent)
+        try:
+            if _ident(self._fixture_fd) in _ancestors_of_dir_fd(parent):
+                raise ValueError('Replay log would be inside the fixture')
+            fd = os.open(log.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        finally:
+            os.close(parent)
+        terminal = None
+        with os.fdopen(fd, 'wb') as output, _open_regular_under(self._fixture_fd, source) as stream:
+            for row in stream:
+                output.write(row)
+                if row.strip():
+                    terminal = row
+        try:
+            return json.loads(terminal) if terminal else {}
+        except ValueError as error:
+            raise DecisionError('Malformed replay result') from error
+
+    def turn(self, text, images, *, schema, model, effort, timeout, log, attempt, guard, idle_timeout=None):
+        t0 = self._clock()
+        deadline = t0 + timeout if timeout is not None else None
+        record = self._match(text, images, schema, model, effort)
+        # A terminal result is authoritative. Partial deltas and tool output never
+        # count as a completed decision, even if they happen to contain valid JSON.
+        result = self._copy_trace(record['events_file'], Path(log))
+        if not isinstance(result, dict) or result.get('type') != 'result' or result.get('stop_reason') != 'end_turn':
+            raise DecisionError('Replay trace has no completed decision')
+        if not isinstance(result.get('text'), str):
+            raise DecisionError('Replay result has no answer text')
+        usage = result.get('usage') or dict(calls=1)
+        if not isinstance(usage, dict):
+            raise DecisionError('Malformed replay usage')
+        attempt.update(usage=usage, usage_incomplete=usage.get('total_tokens') is None, stop_reason='end_turn')
+        for key in ('context_tokens', 'context_compactions'):
+            if record.get(key) is not None:
+                attempt[key] = record[key]
+        if guard and (reason := guard.feed(result['text'])):
+            raise OutputGuardError(reason)
+
+        self._pace(record, t0, deadline, timeout)
+        attempt.update(completed=True, timing=dict(total_s=self._clock() - t0))
+        return result['text']
 
 
 def _thread_dir_fd(directory, fixture_fd):
@@ -408,14 +470,20 @@ class ReplayThread(Thread):
             self._dir_fd = _thread_dir_fd(self.directory, self._fixture_fd)
             _assert_disjoint_dir_fds(self._fixture_fd, self._dir_fd, 'replay thread directory')
             self.path = self.directory / 'thread.json'
+            with _open_regular_under(self._fixture_fd, 'manifest.json') as stream:
+                conversation = json.load(stream)['conversations'].get(conversation_key, {})
+            self._transport = conversation.get('transport', 'app-server')
+            if self._transport not in ('acp', 'app-server'):
+                raise ReplayMismatchError(conversation_key, 0, 'forbidden_live_transport')
+            self.agent_config = {'harness': 'replay'}
             try:
                 with _open_regular_under(self._dir_fd, 'thread.json') as stream:
                     self.state = json.load(stream)
             except FileNotFoundError:
                 self.state = dict(model=model, effort=effort, thread=None, calls=[], created_at=now(),
-                                  transport=transport,
+                                  transport=self._transport,
                                   policy='One thread per stage; one tool-free turn per decision; corrections in the same thread')
-            self._require_app_server()
+            self._require_replay_transport()
             if (self.state['model'], self.state['effort']) != (model, effort):
                 raise DecisionError('Decision thread model/effort changed; use a new directory')
 
@@ -447,7 +515,16 @@ class ReplayThread(Thread):
         self.state['replay_cursor'] = n
         self._save()
 
+    def _open(self):
+        if self._fixture_fd is None:
+            raise DecisionError('Replay thread is closed')
+        return ReplaySession(self.fixture_dir, self.conversation_key, **self._options,
+                             initial_cursor=self.state['replay_cursor'],
+                             on_cursor_advance=self._advance_replay_cursor, _fixture_fd=self._fixture_fd)
+
     def session(self):
+        if self._transport == 'acp':
+            return super().session()
         if self.server:
             if self.server.alive() and not self.server.closing:
                 return self.server
@@ -463,12 +540,12 @@ class ReplayThread(Thread):
         return ReplayMismatchError(self.conversation_key, self.state.get('replay_cursor', 0),
                                    'forbidden_live_transport')
 
-    def _require_app_server(self):
-        if self.state.get('transport') != 'app-server':
+    def _require_replay_transport(self):
+        if self.state.get('transport') != self._transport:
             raise self._forbidden()
 
     def _turn(self, call, record, text, images):
-        self._require_app_server()
+        self._require_replay_transport()
         return super()._turn(call, record, text, images)
 
     def _tool_turn(self, call, record, text, images):
@@ -493,6 +570,8 @@ class ReplayThread(Thread):
         pass
 
     def usage(self):
+        if self._transport == 'acp':
+            return super().usage()
         return self._reported_usage('Offline replay uses recorded transport usage')
 
     def close(self):

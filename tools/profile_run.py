@@ -16,11 +16,12 @@ import tempfile
 
 ALLOWLISTED_BASENAMES = {
     'thread.json', 'gpu_broker_events.jsonl', 'all_result.json',
-    'geometry_result.json', 'appearance_result.json', 'materials_result.json',
+    'geometry_result.json', 'appearance_result.json', 'materials_result.json', 'minimum_result.json',
 }
-TOKEN_KEYS = ('input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens', 'uncached_input_tokens')
+TOKEN_KEYS = ('total_tokens', 'input_tokens', 'cached_input_tokens', 'output_tokens',
+              'reasoning_output_tokens', 'uncached_input_tokens')
 LATENCIES = ('total_s', 'non_tool_wall_s', 'tool_wall_s', 'first_output_s', 'first_text_delta_s')
-_MODEL_RE = re.compile(r'^[A-Za-z0-9._:-]{1,64}$')
+_MODEL_RE = re.compile(r'^[A-Za-z0-9._:/-]{1,160}$')
 _SHORT_ENUM_RE = re.compile(r'^[A-Za-z0-9_.-]{1,48}$')
 _BOOT_ID_RE = re.compile(r'^[0-9a-fA-F-]{8,64}$')
 _WAVE_RE = re.compile(r'^\d{3}_dispatch_coverage$', re.ASCII)
@@ -108,8 +109,8 @@ def _matches(pattern):
 _short = _matches(_SHORT_ENUM_RE)
 _model = _matches(_MODEL_RE)
 _boot = _matches(_BOOT_ID_RE)
-_THREAD = dict(model=_model, effort=_enum('low', 'medium', 'high', 'xhigh', 'minimal', 'none'),
-               transport=_enum('app-server', 'tool', 'exec'))
+_THREAD = dict(harness=_short, model=_model, effort=_short,
+               transport=_enum('acp', 'app-server', 'tool', 'exec'))
 _ATTEMPT = dict(completed=_boolean, usage_incomplete=_boolean, usage_status=_short, images=_count, model=_model)
 _TIMING = {
     **dict.fromkeys((*LATENCIES, 'first_event_s', 'first_activity_s', 'command_duration_s',
@@ -157,6 +158,7 @@ def _thread(row):
         call['attempts'] = []
         for raw in _objects(raw_call.get('attempts')):
             attempt = _project(raw, _ATTEMPT)
+            attempt.update(_project(raw.get('settings'), {'model': _model}))
             attempt['usage'] = _usage(raw.get('usage'))
             if isinstance(raw.get('transport_health'), dict):
                 attempt['transport_health'] = _project(raw['transport_health'], _HEALTH)
@@ -183,6 +185,8 @@ def _role(parts):
             p.startswith('group_') and ('coverage' in parts[:i] or 'coverage_decisions' in parts[:i])
             for i, p in enumerate(parts)):
         return 'coverage_worker', wave
+    if 'coverage_decisions' in parts and any(p.startswith('merge_') for p in parts):
+        return 'merge', None
     for role in ('appearance', 'preparation', 'shell'):
         if role in parts:
             return role, None
@@ -221,7 +225,7 @@ def _result(row):
 
 def _read_inputs(root, inputs, diagnostics):
     threads, streams = [], []
-    results = {'geometry_result': {}, 'appearance_result': {}, 'materials_result': {}}
+    results = {'geometry_result': {}, 'appearance_result': {}, 'materials_result': {}, 'minimum_result': {}}
     for path, name in inputs:
         if name == 'all_result.json' and path.parent != root:
             continue
@@ -574,18 +578,23 @@ def _profile(root, out_json, out_md, args):
     threads, streams, results = _read_inputs(root, inputs, diagnostics)
     attempts = []
     roles, waves, groups = defaultdict(list), defaultdict(list), defaultdict(list)
+    # Keep private harness names and model IDs out of both shareable reports.
+    harness_ids = {name: i for i, name in enumerate(sorted({t['harness'] for t in threads if 'harness' in t}), 1)}
+    role_agents = defaultdict(set)
     for thread in threads:
         turns = [a for call in thread['calls'] for a in call['attempts']]
         attempts.extend(turns)
         role = thread['role']
         roles[role].extend(turns)
+        if 'harness' in thread:
+            role_agents[role].add(harness_ids[thread['harness']])
         if thread['wave_key']:
             waves[thread['wave_key']].append(_worker_wall(turns))
         for a in turns:
             latency = a.get('timing', {}).get('non_tool_wall_s')
             if latency is not None:
                 model = a.get('model', thread.get('model', ''))
-                groups[model, role].append(latency)
+                groups[(thread.get('harness', ''), model), role].append(latency)
 
     accounting = {scope: {**metadata, **_accounting([usage])} for scope, (metadata, usage) in results.items()}
     accounting['attempt_sum'] = _accounting(
@@ -594,7 +603,8 @@ def _profile(root, out_json, out_md, args):
     return dict(thread_count=len(threads), attempt_count=len(attempts),
                 **_timeline(attempts, streams, args, diagnostics), diagnostics=diagnostics,
                 accounting=accounting, transport_health=_transport(attempts),
-                per_role={role: _role_summary(rows) for role, rows in sorted(roles.items())},
+                per_role={role: dict(_role_summary(rows), harness_ids=sorted(role_agents[role]))
+                          for role, rows in sorted(roles.items())},
                 waves={f'wave_{i:02d}': _wave(waves[key]) for i, key in enumerate(sorted(waves), 1)},
                 mad_outliers=_outliers(groups))
 
@@ -643,12 +653,13 @@ def _markdown(s):
         f"| {_fmt(s['non_tool_union_s'])} | {_fmt(s['api_gpu_overlap_s'])} | "
         f"{_fmt(s['api_gpu_overlap_ratio'], '.2%')} | {_fmt(s['exposed_non_tool_s'])} |", '',
         '## Accounting Scopes', '',
-        '| Scope | Status | Accounting | Input | Cached | Uncached | Output | Reasoning | Cache hit | costU |',
-        '|---|---|---|' + '---:|' * 7,
+        'Totals use reported turn usage. costU is a weighted token measure, independent of provider pricing.', '',
+        '| Scope | Status | Accounting | Total | Input | Cached | Uncached | Output | Reasoning | Cache hit | costU |',
+        '|---|---|---|' + '---:|' * 8,
     ])
     for scope, row in s['accounting'].items():
         lines.append(f"| `{scope}` | {_fmt(row.get('status'))} | {_fmt(row.get('accounting_status'))} | "
-                     f"{_fmt(row['input_tokens'])} | {_fmt(row['cached_input_tokens'])} | "
+                     f"{_fmt(row['total_tokens'])} | {_fmt(row['input_tokens'])} | {_fmt(row['cached_input_tokens'])} | "
                      f"{_fmt(row['uncached_input_tokens'])} | {_fmt(row['output_tokens'])} | "
                      f"{_fmt(row['reasoning_output_tokens'])} | {_fmt(row['cache_hit_rate'], '.2%')} | "
                      f"{_fmt(row['costU'], '.7f')} |")
@@ -659,13 +670,14 @@ def _markdown(s):
         f"fallback, and {h['fallback_previously_observed']} reported a previous fallback. "
         f"Total fallback signatures — {h['fallback_signature_count']}.", '',
         '## Per-Role Latency', '', 'Each latency cell gives p50 / p90 / max in seconds.', '',
-        '| Role | Turns | Completed | Images | Total | Non-tool | Tool | First output | First text delta |',
-        '|---|---:|---:|---:|---:|---:|---:|---:|---:|',
+        '| Role | Harness IDs | Turns | Completed | Images | Total | Non-tool | Tool | First output | First text delta |',
+        '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|',
     ])
     for role, row in s['per_role'].items():
         cells = [' / '.join(_fmt(row[k][q]) for q in ('p50', 'p90', 'max')) if row[k]['max'] is not None else '—'
                  for k in LATENCIES]
-        lines.append(f"| {role} | {row['turn_count']} | {row['completed_count']} | {row['images']} | "
+        ids = ', '.join(map(str, row['harness_ids'])) or '—'
+        lines.append(f"| {role} | {ids} | {row['turn_count']} | {row['completed_count']} | {row['images']} | "
                      + ' | '.join(cells) + ' |')
     lines.extend(['', '## Wave Straggler Tail', ''])
     if s['waves']:

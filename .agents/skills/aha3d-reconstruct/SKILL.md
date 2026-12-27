@@ -14,8 +14,8 @@ Preserve source media, prepared bundles and saved `.blend` files. Use fresh outp
 ## Step 1: Check the environment and machine profile
 
 1. Verify Python 3.11+ and `aha3d --help`. If needed, offer to run `pip install -e ".[pipeline]"`. For optional CLIP and LPIPS, see [scoring setup](../../../docs/SETUP.md#optional-scoring).
-2. Check `configs/runtime.local.json` (git-ignored). If missing or incomplete, detect `blender`, `nvidia-smi`, `codex` and `node`. Ask only for missing paths and choices.
-   - Locate Blender 5.x, the CUDA GPU index (default 0) and authenticated Codex.
+2. Check `configs/runtime.local.json` (git-ignored). If missing or incomplete, detect `blender`, `nvidia-smi`, the selected agent and `node`. Ask only for missing paths and choices.
+   - Locate Blender 5.x, the CUDA GPU index (default 0) and the authenticated [agent harness](../../../docs/HARNESSES.md). Use `codex-acp` by default. Respect explicit `--harness` or `--native` choices throughout preparation, validation, preview and execution.
    - For raw video, photos or image directories, collect Pi3X `python`, `repo` and `checkpoint`.
    - Configure SAM3 `python` and `checkpoint` for shell patches, geometry measurements or optional Minimum Mode object and window masks. Appearance alone needs no SAM3.
    - For browser export, ensure the [Node dependencies and Playwright Chromium](../../../docs/BROWSER_EXPORT.md#prerequisites) are installed.
@@ -29,13 +29,13 @@ Confirm unresolved choices with the user and explain the defaults and costs.
 - **Stages.** Use `--stage geometry`, `--stage appearance`, `--stage all` or `--stage minimum`. `aha3d prep` and `aha3d export-browser` are separate commands.
 - **Optional shell.** `geometry.shell_stage.enabled` defaults to true. It fits and locks walls, floor and ceiling before furniture authoring and requires reference points such as Pi3X `reference_samples.npz`. Set it to false to skip the separate shell stage and author the room directly.
 - **Coverage and cost.** `geometry.object_coverage` defaults to `all`, including small items on tables, shelves, walls and floors in the target room. Offer `main` for structure and major furniture. Explain the high potential API cost of experimental parallel mode, even at the default of one refinement round (`coverage_mode: "parallel"`, `max_refinement_rounds: 1`). Offer `coverage_mode: "agent"` for one controller.
-- **Models and appearance.** Geometry, inventory, shell and appearance default to `gpt-6.3-astra`. Direct appearance uses one high-effort `agent_direct` Blender session for materials, textures and lighting, six review views and `joint_fit: "off"` to keep the authored scene. Selective fitting uses separate fitting and validation views.
+- **Models and appearance.** Codex defaults to `gpt-6.3-astra`. Other agents can use their own model defaults. Direct appearance uses one high-effort `agent_direct` Blender session for materials, textures and lighting, six review views and `joint_fit: "off"` to keep the authored scene. Selective fitting uses separate fitting and validation views.
 
 Confirm the output directory (default `runs/<scene_name>`). Start `runs/<scene_name>/run.json` from [configs/run.example.json](../../../configs/run.example.json) or, for `"joint_fit": "selective"`, [configs/run.gpt-6.3-astra.example.json](../../../configs/run.gpt-6.3-astra.example.json). Set the scene name, paths and runtime. Specify only user-requested overrides. Preserve existing scene settings when updating a profile.
 
 ## Step 3: Validate, preview and run
 
-> **Execution access.** Before running `aha3d prep` or `aha3d run`, inform the user that Geometry, Direct Appearance, Minimum Mode, automatic `prep` anomaly repair and multi-room partitioning run Codex with `--sandbox danger-full-access` (working directory does not confine filesystem access). Use only trusted inputs and repositories.
+> **Execution access.** Before running `aha3d prep` or `aha3d run`, explain that agents can run local commands, ACP permissions vary by agent and task, and native Codex uses `--sandbox danger-full-access`. The working directory does not confine access. Use only trusted agents, inputs and repositories.
 
 1. For raw media only, run prep first. The following example uses a fresh bundle path.
 

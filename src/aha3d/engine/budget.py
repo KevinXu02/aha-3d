@@ -1,4 +1,6 @@
 """Durable model-admission budget; estimates cannot guarantee provider billing caps."""
+from contextlib import contextmanager
+import fcntl
 import json
 from pathlib import Path
 from threading import Lock
@@ -9,6 +11,8 @@ from aha3d.io import lock, now, read, write
 
 class BudgetStop(RuntimeError):
     """Stop generation without another model correction or retry."""
+
+    resource_stop = "model_budget"
 
 
 class ModelBudget:
@@ -315,3 +319,79 @@ class ModelBudget:
             if max(spent, estimate) >= self.policy['limit_usd']:
                 raise BudgetStop('Observed cumulative model usage reached the G cost limit; interrupt requested')
         return check
+
+
+class TokenBudgetStop(BudgetStop):
+    resource_stop = "token_budget"
+
+
+def sum_usage(rows):
+    """Publish a total only when every contributing turn reported that counter."""
+    rows = list(rows)
+    totals, known = {}, {}
+    for key in (
+        "calls", "total_tokens", "input_tokens", "cached_input_tokens",
+        "uncached_input_tokens", "output_tokens", "reasoning_output_tokens",
+    ):
+        values = [row.get(key, row.get("known_usage", {}).get(key)) for row in rows]
+        counts = [value for value in values if type(value) is int]
+        if counts:
+            known[key] = sum(counts)
+        if all(type(row.get(key)) is int for row in rows):
+            totals[key] = known.get(key, 0)
+    complete = "total_tokens" in totals
+    status = "partial" if known.get("total_tokens") else "unavailable"
+    return dict(totals, known_usage=known, accounting_available=complete,
+                accounting_status="reported" if complete else status)
+
+
+def acp_usage(state):
+    return sum_usage(
+        attempt.get("usage", {}) for call in state["calls"] for attempt in call["attempts"]
+    )
+
+
+def check_usage(usage, remaining):
+    if remaining is None:
+        return
+    total = usage.get("total_tokens")
+    if total is None:
+        raise TokenBudgetStop("The agent did not report turn tokens. Remaining token budget is unknown.")
+    if total > remaining:
+        raise TokenBudgetStop(f"The last turn used {total} tokens with {remaining} remaining.")
+
+
+@contextmanager
+def admit(config, attempt):
+    """Only serialize paid turns when a shared budget is explicitly requested.
+
+    ACP can report tokens after a turn. Reserve the remaining allowance before
+    sending it, so a crash or concurrent worker cannot silently reuse it.
+    """
+    limit = config.get("token_budget")
+    if limit is None:
+        yield None
+        return
+
+    path = Path(config["_token_ledger"])
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ledger = read(path) if path.exists() else dict(limit=limit, spent=0)
+        if ledger["limit"] != limit:
+            raise TokenBudgetStop("The saved geometry token limit differs from this run")
+        if ledger.get("pending"):
+            raise TokenBudgetStop("A previous turn has unconfirmed token usage. See " + str(path))
+        remaining = limit - ledger["spent"]
+        if remaining <= 0:
+            raise TokenBudgetStop("Geometry token budget exhausted")
+        ledger["pending"] = dict(log=attempt["log"], started_at=now())
+        write(path, ledger)
+        try:
+            yield remaining
+        finally:
+            usage = attempt.get("usage", {})
+            if usage.get("total_tokens") is not None or not attempt.get("submitted"):
+                ledger["spent"] += usage.get("total_tokens", 0)
+                del ledger["pending"]
+                write(path, ledger)
+        check_usage(usage, remaining)

@@ -10,11 +10,11 @@ For raw media, `aha3d prep` runs Pi3X on a video, photo or image directory. See 
 
 Read `diagnostics.json` and the bundle’s `prep_result.json`. The latter records `initial_diagnostics`, final `diagnostics` and `repair.status`. Plot generation can fail with a `bev_plot_warning`, leaving `diagnostics_bev.png` unavailable.
 
-When `needs_review` is true, prep can invoke Codex once to inspect anomalies, correct floor alignment or remove outlier frames and repeat diagnostics. Prep saves the first attempt before repair and restores a previously valid original if the repair fails or fails basic bundle validation (`restored_original`). Basic bundle validation checks file presence, nonempty reference data and JSON object types; it does not establish calibration correctness or NPZ integrity. If Codex is absent from `PATH`, prep warns, keeps the initial bundle and records `skipped`. Check the final anomalies even when prep succeeds.
+When `needs_review` is true, prep can invoke the [selected agent](HARNESSES.md) once to inspect anomalies, correct floor alignment or remove outlier frames and repeat diagnostics. Prep saves the first attempt before repair and restores a previously valid original if the repair fails or fails basic bundle validation (`restored_original`). Basic bundle validation checks file presence, nonempty reference data and JSON object types; it does not establish calibration correctness or NPZ integrity. If the agent executable is absent from `PATH`, prep warns, keeps the initial bundle and records `skipped`. Check the final anomalies even when prep succeeds.
 
 ### Multi-room preparation
 
-> **Execution access.** Multi-room partitioning and automatic `prep` anomaly repair run Codex with `--sandbox danger-full-access`. The working directory does not confine filesystem access. Use only trusted inputs and repositories.
+> **Execution access.** Agents can run local commands during preparation and reconstruction. Native Codex uses `--sandbox danger-full-access`. ACP permissions depend on the agent and task. The working directory does not confine filesystem access. Use only trusted agents, inputs and repositories.
 
 Start from a video or image directory and a fresh house output path.
 
@@ -22,7 +22,7 @@ Start from a video or image directory and a fresh house output path.
 aha3d prep --source data/house.mp4 --out data/house --multi-room
 ```
 
-1. For video, partitioning samples up to **300 frames** across the capture. Codex reviews numbered contact sheets and groups revisits in `house_manifest.json`.
+1. For video, partitioning samples up to **300 frames** across the capture. The selected agent reviews numbered contact sheets and groups revisits in `house_manifest.json`.
 2. Prep takes per-room candidates only from `room_frames`. Each room needs at least two indices. `bridge_frames`, `detail_frames` and `rejected_frames` are separate annotations. Prep writes `rooms/<room_id>/selection_master.json` and prepares the room’s `pi3x/` bundle.
 3. A retry can reuse a validated manifest and existing room bundles that pass basic bundle validation, skipping Pi3X and repair for those bundles. This check does not compare changed inputs or settings or establish calibration correctness. Use a fresh house directory after any change.
 4. Inspect the **`failed_rooms` list in `multi_room_result.json`** and each room’s status. The command can succeed when only some rooms prepared successfully. If every room fails, it reports an error. For each successful room, use its own `rooms/<room_id>/run.json` for `check-config`, `run --dry-run` and `run`.
@@ -78,7 +78,7 @@ the first curation, discovery uses the latest version of each name.
 
 The pipeline checks the selected geometry and its input binding before starting `agent_direct`. For an appearance-only run, supply a calibrated `input.source_scene` with its matching observations or reuse saved geometry in the same bound run.
 
-1. **Author the scene.** `video_input/direct_appearance.py` starts one Codex session with the native photos and calibrated cameras. The author edits materials, UVs, lighting and color management, handles windows, and reviews paired renders. The author inspects shared helpers before use and keeps the library read-only. The packed file is saved to `appearance/author/authored.blend`. The host records the author receipt and usage in `appearance/author.json`. Read `appearance/report.md` for limitations.
+1. **Author the scene.** `video_input/direct_appearance.py` starts one agent session with the native photos and calibrated cameras. The author edits materials, UVs, lighting and color management, handles windows, and reviews paired renders. The author inspects shared helpers before use and keeps the library read-only. The packed file is saved to `appearance/author/authored.blend`. The host records the author receipt and usage in `appearance/author.json`. Read `appearance/report.md` for limitations.
 2. **Verify the saved file.** `video_input/direct_joint_blender.py` reopens both scenes and compares non-light objects, evaluated geometry, camera keys, resolution and timing. It checks for unpacked images and linked libraries.
 3. **Optionally fit and select.** The default keeps the authored file. With `joint_fit: "selective"`, the host fits lighting and material changes, reserving every third sampled view for validation. It keeps a change only if mean absolute RGB error falls on those views. With fewer than three views it keeps the authored scene.
 4. **Read the result.** `appearance/review_result.json` records the checks and selection. The `scene` field in `appearance/materials_result.json` points to the file used for browser export. Reopening a completed run verifies the saved file metadata.
