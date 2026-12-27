@@ -20,8 +20,11 @@ def arguments(bake=False):
     cfg = a.cfg
     samples = dict(base=1, day=512, ao=256, fixtures=256, spill=256, probe=64)
     cfg["samples"] = samples | cfg.get("samples", {})
-    if cfg.get("bakePreset") == "cavity":
-        cfg["size"] = max(2048, cfg["size"])
+    cavity = cfg.get("bakePreset") == "cavity"
+    for room in cfg["rooms"]:
+        size = room.get("size", cfg["size"])
+        room["size"] = max(2048, size) if cavity else size
+    if cavity:
         cfg["gutter"] = max(5, cfg["gutter"])
         for key in ("day", "ao", "fixtures", "spill"):
             cfg["samples"][key] = max(cfg["samples"][key], samples[key])

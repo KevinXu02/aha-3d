@@ -46,7 +46,7 @@ def export_glb(path, compression, lod):
 
 def atlas(objects, room, cfg, path, preserve, is_pack):
     select(objects)
-    size = cfg["size"]
+    size = room["size"]
     margin = cfg["gutter"] / size
     if cfg["gutter"] < 4:
         raise ValueError("Use at least four pixels of gutter")
