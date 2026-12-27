@@ -169,15 +169,15 @@ def _repair_prompt(
     extra_flags = f' --max-frames {max_frames}' if max_frames is not None else ''
     is_single_image = source.is_file() and source.suffix.lower() in _IMAGE_SUFFIXES
     q = shlex.quote
-    rebuilt_dir = repair_dir / 'rebuilt_pi3x'
+    replaced_dir = repair_dir / 'replaced_pi3x'
     outlier_branch = ''
     if not is_single_image:
         outlier_branch = (
             f"   - **Outlier / trajectory jump / fragmented cloud / low retention**:\n"
             f"     - Identify the bad, blurry, or jump frames from `{pi3x_dir / 'frames'}` and camera poses.\n"
             f"     - Write a cleaned ordered selection list to `{repair_dir / 'repaired_selection.json'}` (matching `{reconstruct_script}` `--frame-indices` format for `{source}`).\n"
-            f"     - Re-run Pi3X into a fresh directory `{rebuilt_dir}`, then replace `{pi3x_dir}` with `{rebuilt_dir}`:\n"
-            f"       `{q(python_bin)} {q(str(reconstruct_script))} --source {q(str(source))} --upstream {q(upstream_path)} --checkpoint {q(ckpt_path)} --output {q(str(rebuilt_dir))} --frame-indices {q(str(repair_dir / 'repaired_selection.json'))} --pixel-limit {pixel_limit} --confidence {confidence}`\n"
+            f"     - Move `{pi3x_dir}` aside to `{replaced_dir}` (the host already backed up attempt 1 at `{attempt1_dir}`), then rebuild directly into `{pi3x_dir}` so manifest paths stay canonical:\n"
+            f"       `mv {q(str(pi3x_dir))} {q(str(replaced_dir))} && {q(python_bin)} {q(str(reconstruct_script))} --source {q(str(source))} --upstream {q(upstream_path)} --checkpoint {q(ckpt_path)} --output {q(str(pi3x_dir))} --frame-indices {q(str(repair_dir / 'repaired_selection.json'))} --pixel-limit {pixel_limit} --confidence {confidence}`\n"
         )
     return f"""You are repairing an anomalous single-room Pi3X reconstruction bundle.
 
