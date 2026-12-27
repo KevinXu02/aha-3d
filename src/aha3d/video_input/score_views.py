@@ -28,6 +28,8 @@ def worker(config, gpus, command, log, extra_env=None):
 def learned(config, gpus, views, size, out):
     if not config['runtime'].get('appearance_metrics'):
         return dict(status='unavailable', reason='Configure runtime.appearance_metrics for CLIP and LPIPS')
+    if not views:
+        return dict(status='unavailable', reason='No views have valid non-exterior pixels')
     settings = metrics.metrics_runtime(config)
     write(out / 'metrics_runtime.json', settings)
     jobs = []
@@ -89,25 +91,33 @@ def score(context, scene, slots, out, *, samples=32, max_side=800, device="auto"
             source = photo.convert('RGB').resize(size, Image.Resampling.BOX)
         source.save(view['source'])
         with Image.open(view['render']) as image:
+            mask = np.asarray(image.getchannel('A')) >= 250 if 'A' in image.getbands() else None
             rendered = image.convert('RGB')
-        view.update(image_errors.metrics(source, rendered))
+        view.update(image_errors.metrics(source, rendered, mask=mask))
         diff = np.asarray(rendered, float) - np.asarray(source)
-        view['channel_bias_rgb'] = (diff.mean((0, 1))/255).tolist()
+        pixels = diff[mask] if mask is not None else diff.reshape(-1, 3)
+        view['channel_bias_rgb'] = (pixels.mean(axis=0)/255).tolist() if len(pixels) else None
         y = (i % rows) * (h+22)
         draw.text((5, y+4), f'Slot {slot}   Photo', fill='white')
-        draw.text((w+5, y+4), f"Cycles   MAE {view['mae']:.4f}", fill='white')
+        mae_text = f"{view['mae']:.4f}" if view['mae'] is not None else 'N/A'
+        draw.text((w+5, y+4), f"Cycles   MAE {mae_text}", fill='white')
         sheet.paste(source.resize((w, h)), (0, y+22))
         sheet.paste(rendered.resize((w, h)), (w, y+22))
         if (i+1) % rows == 0 or i+1 == len(views):
             path = out / (f'comparison_{len(pages)+1}.png' if page_size else 'comparison.png')
             sheet.save(path)
             pages.append(str(path))
-    scores = [view['psnr_db'] for view in views]
-    result = dict(device=device, views=views, pooled=image_errors.pooled(views),
-                  mean_view_psnr_db=mean(scores) if None not in scores else None, sheet=pages[0], pages=pages,
+    valid = [view for view in views if view['pixels']]
+    scores = [view['psnr_db'] for view in valid]
+    pooled = image_errors.pooled(valid) if valid else dict(
+        mse=None, rmse=None, mae=None, psnr_db=None, psnr_status='no_valid_pixels', pixels=0)
+    pooled['channel_bias_rgb'] = (
+        np.average([v['channel_bias_rgb'] for v in valid], axis=0, weights=[v['pixels'] for v in valid]).tolist()
+        if valid else None)
+    result = dict(device=device, views=views, pooled=pooled,
+                  mean_view_psnr_db=mean(scores) if scores and None not in scores else None, sheet=pages[0], pages=pages,
                   samples=samples, size=list(size), source_resize='Pillow BOX',
                   worker_seconds=done-start, sheet_seconds=monotonic()-done)
-    result['pooled']['channel_bias_rgb'] = np.mean([v['channel_bias_rgb'] for v in views], axis=0).tolist()
     if metrics:
-        result['learned_metrics'] = learned(config, gpus, views, size, out)
+        result['learned_metrics'] = learned(config, gpus, valid, size, out)
     return result

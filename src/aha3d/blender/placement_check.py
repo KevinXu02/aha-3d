@@ -349,12 +349,12 @@ def _bottom_contact(o, candidates, band):
     return best
 
 
-def _grounded(o, target, lookup, *, subjects=None):
+def _grounded(o, target, lookup, *, subjects=None, assume_unchecked=True):
     """Follow gravity and mount contacts to an anchor, rejecting floating loops."""
     seen = {o['id']}
     while target and target['id'] not in seen:
         seen.add(target['id'])
-        if subjects is not None and target['id'] not in subjects and 'support' not in target:
+        if assume_unchecked and subjects is not None and target['id'] not in subjects and 'support' not in target:
             return True
         support = target.get('support', {})
         status = support.get('status')
@@ -401,9 +401,14 @@ def _mount_contact(o, objects, config, strict, *, lookup=None, attachment_depth=
                 _, normal, _, dist = tree(part).find_nearest(Vector(point))
                 if dist is None or dist > tolerance:
                     continue
-                # A horizontal mount must meet the top from above, never the resting base.
+                # A drape can rest above the gravity band. Leave bottom-band contacts to gravity checks.
                 if not wall_or_ceiling and abs(normal.z) >= .5:
-                    if point[2] < o['hi'][2] - tolerance or normal.z > 0:
+                    if normal.z > 0:
+                        if (mount['role'] == 'floor'
+                                or point[2] <= o['lo'][2] + config['support_sample_band_m']
+                                or not _grounded(o, mount, lookup, subjects=subjects, assume_unchecked=False)):
+                            continue
+                    elif point[2] < o['hi'][2] - tolerance:
                         continue
                 elif not lateral:
                     continue

@@ -127,8 +127,10 @@ def at_cap(config,state):
 
 
 def prompt(config,state, *, material_return=False):
+    boundary = ("Stop at the target room's shell and doorway, archway and window planes, including openings, frames, "
+                "glazing and room-side fixtures but excluding objects and architecture beyond unless explicitly requested.")
     if state.get('coverage_assignment'):
-        return '\nFor existing objects, edit only assigned nonstructural roots. Record inventory corrections in disposition reasons.'
+        return f'\n{boundary} For existing objects, edit only assigned nonstructural roots. Record inventory corrections in disposition reasons.'
     scope = ('Model every visible object. Before closing, scan matched RGB by region for omissions under furniture, '
              'on tops, shelves, walls and floors. Register and repair missed items.' if object_coverage(config)=='all'
              else 'Focus on structure, major furniture, appliances and fixtures.')
@@ -136,4 +138,4 @@ def prompt(config,state, *, material_return=False):
             'Handle one directly or dispatch and check merged seams.' if config.get('coverage_mode')=='parallel'
             else 'Close assigned groups yourself with update_coverage.')
     rounds = 'Use remaining episodes for material feedback.' if material_return else 'Complete all configured episodes.'
-    return f"\nObject coverage is {object_coverage(config)}. {scope} {mode} {rounds} Round limit {config.get('max_refinement_rounds')}."
+    return f"\nObject coverage is {object_coverage(config)}. {boundary} {scope} {mode} {rounds} Round limit {config.get('max_refinement_rounds')}."

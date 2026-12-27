@@ -354,20 +354,29 @@ def dispatch(config, host, parent, batch, folder, root, instructions=()):
                 prefetch_thread.join()
 
 
+def _closed_rows(rows, shell):
+    # Assigned roots are disjoint, but workers can discover the same new ID.
+    claimed = set(shell)
+    for row in rows:
+        if row['status'] != 'closed':
+            continue
+        ids = [i for i in row['ids'] if i not in claimed]
+        if ids:
+            claimed.update(ids)
+            yield dict(row, ids=ids)
+
+
 def merge_request(parent, rows, data):
     from . import agent_tools, refinement_workflow as workflow
     record = agent_tools.candidate(parent, data)
     declarations = {obj['id']: obj for obj in record['objects']}
-    structural = set(workflow.shell_ids(record))
     replacements = []
     targets = []
     additions = []
-    for row in rows:
-        if row['status'] != 'closed':
-            continue
-        ids = [i for i in row['ids'] if i not in structural]
+    for row in _closed_rows(rows, workflow.shell_ids(record)):
+        ids = row['ids']
         targets.extend(i for i in ids if i in declarations)
-        if row['candidate'] != parent and ids:
+        if row['candidate'] != parent:
             child = agent_tools.candidate(row['candidate'], data)
             for obj in child['objects']:
                 if obj['id'] not in ids:
@@ -525,8 +534,7 @@ def apply(state, candidate, record, rows):
     revision = session.require_valid(state, candidate)
     basis = read(revision['dispatch_plan'])['queue']
     state.setdefault('coverage_queues', {}).setdefault(revision['parent'], basis)
-    shell = set(shell_ids(record))
-    closed = [dict(row, ids=[i for i in row['ids'] if i not in shell]) for row in rows if row['status'] == 'closed']
+    closed = list(_closed_rows(rows, shell_ids(record)))
     owner_baselines = {}
     for row in closed:
         terminal = read(Path(row['directory']) / 'agent_state.json')['coverage_queues'][row['candidate']]

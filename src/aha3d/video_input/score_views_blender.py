@@ -14,8 +14,11 @@ def render(request):
     scene = bpy.context.scene
     configure_render(scene, mode='preserve', engine='cycles', samples=request['samples'],
                      cycles_device=request['device'].upper())
+    scene.render.film_transparent = True
+    if hasattr(scene.cycles, 'film_transparent_glass'):
+        scene.cycles.film_transparent_glass = True
     scene.render.image_settings.file_format = 'PNG'
-    scene.render.image_settings.color_mode = 'RGB'
+    scene.render.image_settings.color_mode = 'RGBA'
     scene.render.image_settings.color_depth = '8'
     for view in request['views']:
         camera.set_frame(scene, view['timeline_frame'])

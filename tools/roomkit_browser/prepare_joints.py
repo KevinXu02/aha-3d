@@ -96,7 +96,8 @@ def main():
             used.add(part.name)
         ctrl = rk.rig_parts(parts, joint['pivot'], joint['id'], axis=joint.get('axis', 'Z'),
                             angle_degrees=joint.get('angle_degrees', 90), travel_m=joint.get('travel_m'))
-        rk.parent_keep_world(ctrl, root)
+        ctrl.parent = root
+        ctrl.matrix_parent_inverse = root.matrix_world.inverted()
         ctrl['joint_id'] = joint['id']
         ctrl['joint_type'] = 'slider' if 'travel_m' in joint else 'hinge'
         ctrl['roomkit_open_property'] = 'Open'

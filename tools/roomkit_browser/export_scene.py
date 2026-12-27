@@ -228,7 +228,7 @@ def main():
         source = inst.parent.original if inst.is_instance and inst.parent else original
         owner = ancestor(source, 'instance_id')
         joint = ancestor(original, 'joint_id')
-        if inst.is_instance and joint:
+        if inst.is_instance and joint and (inst.parent is None or inst.parent.original != original):
             raise ValueError('Instanced articulation requires independent import')
         local = inst.matrix_world.copy()
         world = local.copy()
@@ -422,6 +422,15 @@ def main():
                 for start in range(0, len(encoded), 4 * 1024 * 1024):
                     stream.write(base64.b64decode(encoded[start:start + 4 * 1024 * 1024], validate=True))
             actor['positions_file'] = name
+    for mesh_record in payload['meshes']:
+        if mesh_record.get('name') in animated_names or mesh_record.get('normals') is None:
+            continue
+        mesh_record['positions'] = [round(float(v), 4) + 0.0 for v in mesh_record['positions']]
+        mesh_record['normals'] = [round(float(v), 3) + 0.0 for v in mesh_record['normals']]
+        if 'material_uv' in mesh_record:
+            mesh_record['material_uv'] = [round(float(v), 4) + 0.0 for v in mesh_record['material_uv']]
+        if 'albedo_uv' in mesh_record:
+            mesh_record['albedo_uv'] = [round(float(v), 4) + 0.0 for v in mesh_record['albedo_uv']]
     args.out.write_text(json.dumps(payload, separators=(',', ':'), allow_nan=False))
     print(json.dumps({'objects': len(payload['objects']), 'joints': len(joints), 'meshes': len(payload['meshes']), 'validation': payload['validation']}))
 

@@ -32,24 +32,32 @@ def _validate_pixels(source, rendered):
         raise ValueError('RGB diagnostics require decoded uint8 display RGB')
 
 
-def metrics(source, rendered):
+def metrics(source, rendered, mask=None):
     source, rendered = np.asarray(source), np.asarray(rendered)
     _validate_pixels(source, rendered)
     difference = (rendered.astype(np.float64) - source.astype(np.float64)) / 255.0
+    pixels = source.shape[0] * source.shape[1]
+    if mask is not None:
+        pixels = int(mask.sum())
+        if not pixels:
+            return dict(mse=None, rmse=None, mae=None, psnr_db=None,
+                        psnr_status='no_valid_pixels', pixels=0)
+        difference = difference[mask]
     mse = float(np.mean(difference ** 2))
     return dict(mse=mse, rmse=math.sqrt(mse), mae=float(np.mean(np.abs(difference))),
                 psnr_db=-10.0 * math.log10(mse) if mse else None,
                 psnr_status='finite' if mse else 'positive_infinity_exact_match',
-                pixels=int(source.shape[0] * source.shape[1]))
+                pixels=pixels)
 
 
 def pooled(rows):
-    count = sum(row['pixels'] for row in rows)
+    valid = [row for row in rows if row['pixels']]
+    count = sum(row['pixels'] for row in valid)
     if not count:
         raise ValueError('Cannot summarize empty RGB diagnostics')
-    mse = sum(row['mse'] * row['pixels'] for row in rows) / count
+    mse = sum(row['mse'] * row['pixels'] for row in valid) / count
     return dict(mse=mse, rmse=math.sqrt(mse),
-                mae=sum(row['mae'] * row['pixels'] for row in rows) / count,
+                mae=sum(row['mae'] * row['pixels'] for row in valid) / count,
                 psnr_db=-10.0 * math.log10(mse) if mse else None,
                 psnr_status='finite' if mse else 'positive_infinity_exact_match', pixels=count)
 

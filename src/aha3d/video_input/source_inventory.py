@@ -22,6 +22,7 @@ SCHEMA = strict_object(dict(objects=array(OBJECT), uncertainties=array(STRING)))
 OBJECT_COVERAGE_LEVELS = ('all', 'main')
 
 _PROMPT_HEAD = '''Before building the room, inventory objects visible in the source overview/photos.
+Stop at the target room's shell and the planes of doorways, archways and windows, including openings, frames, glazing and room-side fixtures but excluding objects and architecture in adjoining rooms or outdoors unless explicitly requested.
 Use one stable ID per independently placeable physical object and structural component.
 '''
 
