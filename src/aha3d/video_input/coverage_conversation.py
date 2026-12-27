@@ -42,6 +42,7 @@ def switch(state, directory, reviewer=None):
     saved[previous] = {k: state.pop(k) for k in keys if k in state}
     state.update(saved.pop(directory, {}))
     state.setdefault('delivered_receipts', {})
+    state.pop('merge_review', None)
     state['coverage_conversation'] = directory
 
 
@@ -76,16 +77,32 @@ def rotate(state, reviewer, number, boundary, config=None):
     dedicated_merge = boundary == 'merge' and cfg.get('merge')
     if state.get('coverage_assignment') or state.get('planned_controller'):
         return
+    if 'merge_review' in state and not dedicated_merge:
+        return
     if not dedicated_merge and (state.get('display_queue') or not large_history(reviewer, limit)):
         return
     directory = f'coverage_decisions/{boundary}_{number:05d}'
-    if boundary != 'group':
+    if boundary != 'group' and not dedicated_merge:
         state['controller_conversation'] = directory
         state['planned_controller'] = directory
     pending = _pending_pages(state) if dedicated_merge else []
     switch(state, directory, reviewer)
+    if dedicated_merge:
+        state['merge_review'] = {}
     if pending:
         state.setdefault('display_queue', []).extend(pending)
+
+
+def return_from_merge(state, reviewer):
+    """Keep interrupted operations with their reviewer until the host advances the turn."""
+    reviewed = state.get('merge_review', {}).get('turn')
+    if reviewed is None or state['next_turn'] <= reviewed:
+        return False
+    pending = _pending_pages(state)
+    switch(state, state.get('controller_conversation', 'decisions'), reviewer)
+    if pending:
+        state.setdefault('display_queue', []).extend(pending)
+    return True
 
 
 def _placement_partners(placements):
@@ -336,7 +353,7 @@ def usage(main, workers):
     for k in keys:
         known = [u.get(k, u.get('known_usage', {}).get(k, u.get('known_calls') if k == 'calls' else None))
                  for u in all_usage]
-        if all(isinstance(v, int) for v in known) and result['accounting_available']:
+        if result['accounting_available'] and all(type(u.get(k)) is int for u in all_usage):
             result[k] = sum(known)
         if any(isinstance(v, int) for v in known):
             result['known_usage'][k] = sum(v for v in known if isinstance(v, int))

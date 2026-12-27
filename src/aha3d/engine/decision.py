@@ -93,6 +93,9 @@ class PermissionDenied(DecisionError):
     resource_stop = 'permission_denied'
 
 
+RESUMABLE_STOPS = (PermissionDenied.resource_stop, AuthenticationRequired.resource_stop, 'cancelled')
+
+
 class AppServerShutdownError(DecisionError):
     def __init__(self, server):
         super().__init__(f'Could not reap codex app-server PID {server.process.pid}; see {server.transcript}.stderr')
@@ -493,6 +496,8 @@ class Thread:
                  max_answer_chars=None, max_json_whitespace_chars=2048, max_json_trailing_whitespace_chars=512,
                  service_tier=None, config=None):
         self.agent_config = config or {}
+        if config is None and transport == 'acp':
+            self.agent_config = {'harness': 'codex'}
         harness = self.agent_config.get('harness', DEFAULT_HARNESS)
         if config is not None:
             transport = 'app-server' if harness == 'native' else 'acp'
@@ -1296,7 +1301,7 @@ class Thread:
         with self._lock_thread():
             self.state = read(self.path)
             record = next((c for c in self.state['calls'] if c['name'] == name), None)
-            if not record or record['status'] not in ('failed', 'running'):
+            if not record or record['status'] not in ('failed', 'running', *RESUMABLE_STOPS):
                 raise DecisionError('Only a stopped failed or interrupted decision can be resumed')
             record.update(status='retry_authorized', retry_authorized_at=now())
             self._save()
@@ -1347,7 +1352,7 @@ class Thread:
                 raise PendingDecision(name, self.directory)
             if record['status'] != 'retry_authorized':
                 error = DecisionError(f"Decision {name} ended as {record['status']}. Inspect it before retrying.")
-                if record['status'] in ('permission_denied', 'authentication_required', 'cancelled'):
+                if record['status'] in RESUMABLE_STOPS:
                     error.resource_stop = record['status']
                 raise error
             call = Path(record['directory'])

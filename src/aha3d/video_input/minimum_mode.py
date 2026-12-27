@@ -196,7 +196,7 @@ def run(config, out, root):
     final = rounds[-1]
     usage = final['usage']
     if count > 1:
-        if config.get('harness') == 'native':
+        if config.get('harness', harness.DEFAULT_HARNESS) == 'native':
             usage = harness.native_usage([Path(r['trace']) for r in rounds])
         else:
             usage = sum_usage(r['usage'] for r in rounds)

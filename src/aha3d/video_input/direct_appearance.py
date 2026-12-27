@@ -18,7 +18,7 @@ def _headless_env(gpu):
     return dict(os.environ, **runtime.gpu_env(gpu), SDL_AUDIODRIVER='dummy')
 
 
-def author(config, out):
+def author(config, out, data):
     receipt = out / 'author.json'
     if receipt.exists():
         saved = read(receipt)
@@ -96,8 +96,11 @@ Use your own scripts for remaining work. {assets}, prior reconstructions, other 
                                          gpu_lock=None, pi3x=config.get('pi3x'), reference=config.get('reference')))
         env = _headless_env(gpu)
         env.update(AHA3D_SCRIPT_LIBRARY=str(library), AHA3D_PYTHON=str(rt['python']), PYTHONPATH=str(scripts.ROOT / 'src'))
+        readable = [library, scripts.BUILTINS, scripts.ROOT / 'src', scripts.ROOT / 'docs/minimum_tools',
+                    *(config[k] for k in ('source_scene', 'frames', 'cameras', 'pi3x', 'reference') if config.get(k)),
+                    *(frame['path'] for frame in data.frames)]
         usage = harness.run_job(config, prompt, cwd=work, env=env, log=log, report=report,
-                                writable='workspace', timeout=None)
+                                writable='workspace', readable=readable)
     result = dict(scene=str(scene), scene_file=file_record(scene), usage=usage,
                   seconds=time.monotonic() - started, trace=str(log))
     write(receipt, result)
@@ -141,7 +144,7 @@ def run(config, out, data):
         if file_record(saved['scene']) != saved['scene_file']:
             raise ValueError('Direct appearance output changed')
         return saved
-    authored = author(config, out)
+    authored = author(config, out, data)
     started = time.monotonic()
     review = review_and_fit(config, data, out, authored['scene'], source_scene=config['source_scene'])
     result = dict(mode='agent_direct', harness=config.get('harness', harness.DEFAULT_HARNESS), model=config.get('model'),

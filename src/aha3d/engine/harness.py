@@ -66,9 +66,9 @@ def probe(name, runtime_config):
         )
 
 
-def run_job(config, prompt, *, cwd, env, log, report, writable, timeout=None):
+def run_job(config, prompt, *, cwd, env, log, report, writable, timeout=None, readable=()):
     """Run one independent job. The caller verifies the resulting scene or data."""
-    if config.get("harness") == "native":
+    if config.get("harness", DEFAULT_HARNESS) == "native":
         receipt = owned_process.run(
             command(config, report), log, cwd=cwd, env=env, timeout=timeout, prompt=prompt
         )
@@ -79,7 +79,7 @@ def run_job(config, prompt, *, cwd, env, log, report, writable, timeout=None):
     from .acp_session import Session
 
     started = time.monotonic()
-    session = Session(config, cwd, env, writable, log.parent)
+    session = Session(config, cwd, env, writable, log.parent, readable=readable)
     startup_timeout = min(120, timeout) if timeout is not None else 120
     with closing(session.start(timeout=startup_timeout)):
         attempt = {}

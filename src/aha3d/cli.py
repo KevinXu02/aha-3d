@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import CancelledError
 from contextlib import nullcontext
+from importlib import import_module
 import json
 import os
 import shlex
@@ -322,6 +323,8 @@ def _cmd_prep(args, root: Path) -> int:
     name = args.harness or cfg.DEFAULT_HARNESS
     if name != 'native' and name not in runtime_cfg['harnesses']:
         raise ValueError(f'Unknown harness {name!r}. Register it in runtime.harnesses')
+    if name != 'native' and not args.dry_run:
+        import_module('.engine.acp_session', __package__)
     if args.multi_room:
         from .video_input import partition
         result = partition.partition_and_prepare_house(
@@ -476,6 +479,10 @@ def _cmd_run(args, root: Path) -> int:
         print(json.dumps(preview, indent=2))
         return 0
 
+    # Resolve the optional SDK before spending model calls on an earlier native stage.
+    if any(settings['harness'] != 'native' for _, settings in cfg.agent_roles(pipeline_cfg, stage)):
+        import_module('.engine.acp_session', __package__)
+
     from .gpu_broker import GpuBroker
     from .video_input.fixed_pipeline import run as run_video
 
@@ -510,9 +517,9 @@ def _cmd_run(args, root: Path) -> int:
 
 def _agent_options(parser):
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument('--harness', help='Default ACP harness, keeping explicit role choices')
+    selection.add_argument('--harness', help='Run default (native Codex unless configured). Use codex for Codex via ACP.')
     selection.add_argument('--native', dest='harness', action='store_const', const='native',
-                           help='Use native Codex as the default instead of ACP')
+                           help='Override the run default with native Codex, keeping explicit role choices')
 
 
 def build_parser() -> argparse.ArgumentParser:

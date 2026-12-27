@@ -2,19 +2,19 @@
 
 A **harness** is the program AHA starts to run a model and its tools. A **model** is the model ID understood by that program. For example, `omp` can select `openai-codex/gpt-6.3-astra` while the Codex adapter calls the same model `gpt-6.3-astra`.
 
-AHA now uses the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP) by default. The default `codex` harness starts `codex-acp`. **To keep the existing Codex CLI and app-server behavior**, use `--native` on `prep`, `check-config` and `run`, or set `"harness": "native"` in `run.json`. Prep reads its own command-line options.
+**AHA defaults to native Codex** (`codex exec` and `codex app-server`). To opt into the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP), choose an ACP harness with `--harness NAME` or in `run.json`. For example, `--harness codex` selects `codex-acp`. Prep reads its own command-line options.
 
 ## Choose one harness
 
-Install the Python pipeline dependencies from [Setup](SETUP.md). Install the agent you want, sign in through that agent and make its command available in the environment that launches AHA.
+Use `pip install -e ".[pipeline]"` for native Codex or `pip install -e ".[pipeline,acp]"` if any role uses ACP. Install your agent separately, sign in and make its command available in the environment that launches AHA. See [Setup](SETUP.md) for the other dependencies.
 
 | Run setting | Local command | Installation or reference |
 | --- | --- | --- |
-| `codex` (default) | `codex-acp` | [Codex ACP adapter](https://github.com/agentclientprotocol/codex-acp) · `npm install -g @agentclientprotocol/codex-acp` |
+| `native` (default) | `codex` | [Codex CLI](https://github.com/openai/codex) with its own app-server and `exec` |
+| `codex` | `codex-acp` | [Codex ACP adapter](https://github.com/agentclientprotocol/codex-acp) · `npm install -g @agentclientprotocol/codex-acp` |
 | `omp` | `omp acp` | [Oh My Pi](https://github.com/can1357/oh-my-pi) |
 | `claude` | `claude-agent-acp` | [Claude Agent ACP adapter](https://github.com/agentclientprotocol/claude-agent-acp) · `npm install -g @agentclientprotocol/claude-agent-acp` |
 | `opencode` | `opencode acp` | [OpenCode ACP](https://opencode.ai/docs/acp/) |
-| `native` | `codex` | [Codex CLI](https://github.com/openai/codex) with its own app-server and `exec` |
 
 Start with `configs/run.example.json` or `configs/run.minimum.example.json`, supply your calibrated inputs and choose a new output directory. This example uses OpenCode for every role without an explicit harness.
 
@@ -54,7 +54,7 @@ Merge these fields into a Complete run file. Keep your existing input, runtime a
 
 1. OMP inventories the photographs and prepares the shell. In separate mode the initial inventory and shell fit can run concurrently. With the shell disabled its settings still select the inventory agent. Shared mode requires the same harness and model as geometry.
 2. Codex proposes geometry operations. AHA validates each answer, executes the operation and checks the resulting revision in Blender.
-3. If the controller dispatches zones, up to two Claude sessions edit independent copies of the same verified parent. Blender merges the eligible edits by object ID. The explicit `merge` setting starts a separate Codex conversation to review the result.
+3. If the controller dispatches zones, up to two Claude sessions edit independent copies of the same verified parent. Blender merges the eligible edits by object ID. An explicit `merge` setting starts a separate reviewer. After it receives the queued images and returns a decision, the original controller handles subsequent turns.
 4. OpenCode edits materials and lighting on a copy. AHA checks the retained geometry and cameras, then optionally compares fitted variants on reserved views.
 
 For Minimum Mode, set `minimum.harness` or inherit the run default. Each round gets a new session. A second round receives the verified first scene and its report.
@@ -86,7 +86,7 @@ Use trusted agents, inputs and scripts. Run under a restricted OS account or ins
 
 - Native Codex runs with `--sandbox danger-full-access`. A working directory does not confine access.
 - ACP geometry with local tools, Minimum Mode, anomaly repair and multi-room partitioning allow one-time tool requests, including local commands.
-- ACP direct appearance requests a writable workspace. AHA can approve reads, searches and edits whose reported paths stay inside that workspace. It declines prompts for unrestricted shell commands. Choose a harness that can already run the required commands within its own workspace policy.
+- ACP direct appearance approves edits only inside its workspace. Reads and searches can also access the configured scene, source photos, frame and camera files, Pi3X bundle, reference, script library, built-in helpers, project source and Minimum tools documentation. AHA declines requests without locations and unrestricted shell commands. Choose a harness that can already run the required commands within its own workspace policy.
 - A read-only decision grants no tool requests. AHA never selects a permanent approval. A denied operation interrupts the run.
 
 ## Token accounting
@@ -99,7 +99,7 @@ The provider may count tokens that the agent omits from ACP usage, including con
 
 ## Recovery and migration
 
-Reuse the same configuration and output directory after an ordinary partial stop. AHA checks saved bindings, reuses verified results and restores an ACP session when supported. When a session cannot be restored because the agent lacks support or the ID is gone, AHA sends saved scene context to a new session. A failed turn can have changed files even if no answer was received. Inspect its log and artifacts before authorizing a retry. In particular, `Thread.resume_failed(name)` is an explicit recovery operation for a failed or interrupted decision after its producer has stopped.
+Reuse the same configuration and output directory after an ordinary partial stop. AHA checks saved bindings, reuses verified results and restores an ACP session when supported. When a session cannot be restored because the agent lacks support or the ID is gone, AHA sends saved scene context to a new session. A failed turn can have changed files even if no answer was received. Once its producer has stopped, inspect the log and artifacts and resolve any authentication or permission issue. Use `Thread.resume_failed(name)` to explicitly authorize a retry of a failed, interrupted, cancelled or denied decision. This preserves the budget ledger.
 
 Inspect `thread.json` for the local harness name, the per-turn prompt, `*.jsonl`, `*.progress.json` and `agent.stderr.log` in the affected conversation directory. The shareable `tools/profile_run.py` report groups harnesses by numeric ID to keep user-selected names private. AHA archives unfinished Minimum and appearance work separately from new attempts. If usage is unconfirmed with a budget enabled, reconcile it before allocating a new run. External tool effects cannot be guaranteed to occur exactly once.
 

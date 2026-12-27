@@ -15,7 +15,9 @@ These instructions cover the current [`1.1` branch](https://github.com/KevinXu02
 
 > **Execution access.** Agents can run local commands during preparation and reconstruction. Native Codex uses `--sandbox danger-full-access`. ACP permissions depend on the agent and task. The working directory does not confine filesystem access. Use only trusted agents, inputs and repositories.
 
-AHA uses [ACP](docs/HARNESSES.md) by default. Install and sign in to one agent. The default Codex adapter is `codex-acp`. To use OpenCode, Claude Code or Oh My Pi, pass `--harness opencode`, `--harness claude` or `--harness omp` to `prep`, `check-config` and `run`. **Pass `--native` to keep using the original Codex CLI.**
+**Native Codex is the default.** Install the Codex CLI and sign in. The quickstart uses its built-in app-server and `exec`.
+
+For [optional ACP agents](docs/HARNESSES.md), install `pip install -e ".[pipeline,acp]"` and your chosen adapter. Pass `--harness codex`, `--harness opencode`, `--harness claude` or `--harness omp` to `prep`, `check-config` and `run`.
 
 ### Run with a coding agent
 

@@ -14,7 +14,7 @@ from threading import Event, Lock, Thread
 import uuid
 
 from aha3d.engine.budget import BudgetStop, TokenBudgetStop
-from aha3d.engine.decision import AuthenticationRequired, PendingDecision, PermissionDenied
+from aha3d.engine.decision import AuthenticationRequired, PendingDecision, PermissionDenied, RESUMABLE_STOPS
 from aha3d.io import read, write
 from aha3d.oss_config import DEFAULT_PARALLEL_WORKERS
 from aha3d.owned_process import _communicate, _stop, cancel_event, interruptible_signals
@@ -116,6 +116,13 @@ def saved_result(out):
         if (out/name).exists():
             result = read(out/name)
             if result.get('worker_terminal'):
+                if result.get('resource_stop') in RESUMABLE_STOPS:
+                    thread = out / 'decisions/thread.json'
+                    calls = read(thread)['calls'] if thread.is_file() else []
+                    if calls and calls[-1]['status'] == 'retry_authorized':
+                        # Retire the old stop under the dispatch lock before the retry can itself be interrupted.
+                        (out / name).rename(out / f'{name}.retry-{uuid.uuid4().hex}')
+                        return None
                 return result
     return None
 

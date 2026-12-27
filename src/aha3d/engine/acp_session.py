@@ -12,11 +12,8 @@ from contextlib import suppress
 from pathlib import Path
 from threading import get_ident
 
-import acp
-from acp import schema as protocol
-
 from aha3d import owned_process, runtime
-from aha3d.oss_config import DEFAULT_HARNESS, DEFAULT_HARNESSES
+from aha3d.oss_config import DEFAULT_HARNESSES
 
 from .acp_progress import Progress
 from .decision import (
@@ -27,6 +24,14 @@ from .decision import (
     PermissionDenied,
     StartupError,
 )
+
+try:
+    import acp
+    from acp import schema as protocol
+except ModuleNotFoundError as error:
+    if error.name != "acp":
+        raise
+    raise DecisionError('ACP requires the optional SDK. Run pip install -e ".[pipeline,acp]"') from error
 
 
 def _usage(report):
@@ -57,14 +62,15 @@ def _choices(option):
 class Session(acp.Client):
     """Drive the async SDK from AHA's synchronous, multi-turn reconstruction loop."""
 
-    def __init__(self, config, cwd, env, writable, directory):
-        self.name = config.get("harness", DEFAULT_HARNESS)
+    def __init__(self, config, cwd, env, writable, directory, *, readable=()):
+        self.name = config["harness"]
         commands = config.get("runtime", {}).get("harnesses", DEFAULT_HARNESSES)
         if self.name not in commands:
             raise DecisionError(f"No ACP command configured for {self.name!r}")
         self.command = commands[self.name]
         self.tier = config.get("service_tier") or config.get("runtime", {}).get("service_tier")
         self.cwd = Path(cwd).resolve()
+        self.readable = {Path(path).resolve() for path in readable}
         self.env = dict(os.environ, **env)
         self.writable = writable
         self.stderr = Path(directory) / "agent.stderr.log"
@@ -78,14 +84,17 @@ class Session(acp.Client):
     async def request_permission(self, session_id, tool_call, options, **kwargs):
         # A request is scoped to this operation. Never grant a permanent permission.
         active = self.progress is not None and session_id == self.session_id and not self.failure
-        locations = tool_call.locations or []
-        local = locations and all(
-            (self.cwd / item.path).resolve().is_relative_to(self.cwd) for item in locations
-        )
-        allowed = self.writable == "full" or (
-            self.writable == "workspace"
-            and (tool_call.kind in ("read", "search") or (tool_call.kind == "edit" and local))
-        )
+        allowed = self.writable == "full"
+        if self.writable == "workspace" and tool_call.locations and tool_call.kind in ("read", "search", "edit"):
+            def permitted(location):
+                if not location.path.strip():
+                    return False
+                path = (self.cwd / location.path).resolve()
+                if path.is_relative_to(self.cwd):
+                    return True
+                return tool_call.kind != "edit" and any(p in self.readable for p in (path, *path.parents))
+
+            allowed = all(permitted(item) for item in tool_call.locations)
         once = next((item for item in options if item.kind == "allow_once"), None)
         if active and allowed and once:
             outcome = protocol.AllowedOutcome(option_id=once.option_id)

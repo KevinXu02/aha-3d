@@ -22,7 +22,7 @@ For a new installation and one raw video, follow the [single-room Quickstart](ht
 
 From the repository root, use `pip install -e ".[pipeline]"` for geometry, Direct Appearance and Minimum Mode. Alternatively, `pip install -r requirements-core.txt` installs the same extra with the core constraints. Install `.[reference]` for additional Open3D processing.
 
-The Python package includes the ACP client. Install the agent separately. For default Codex, install `@agentclientprotocol/codex-acp` with `npm install -g @agentclientprotocol/codex-acp` and sign in to Codex. Use `--native` with an existing Codex CLI to skip the adapter.
+Install the [Codex CLI](https://github.com/openai/codex) and sign in for the default native workflow. For [optional ACP agents](HARNESSES.md), run `pip install -e ".[pipeline,acp]"` and install the selected agent separately. Codex over ACP uses `npm install -g @agentclientprotocol/codex-acp` and `--harness codex`.
 
 The CLI inherits the launch environment. To use the optional Bash environment helper, run `source tools/env.sh` in the launching shell. Verify the installation with `aha3d --help`.
 

@@ -17,7 +17,7 @@ from aha3d.oss_config import DEFAULT_COVERAGE_MODE, DEFAULT_PARALLEL_WORKERS, DE
 from aha3d.engine import evidence
 from aha3d.engine.budget import BudgetStop, acp_usage
 from aha3d.engine.decision import (
-    AuthenticationRequired, DecisionError, PendingDecision, PermissionDenied, STRING, Thread, array,
+    AuthenticationRequired, DecisionError, PendingDecision, PermissionDenied, RESUMABLE_STOPS, STRING, Thread, array,
     strict_object, _finite_json_float,
 )
 from aha3d.io import file_record, lock, read, write, write_frozen
@@ -880,6 +880,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
         schema = operation_schema(parallel)
         result = None
         failure = None
+        resumable = False
         @contextmanager
         def recovery_step(label):
             try:
@@ -962,6 +963,9 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     reviewer = main if target == 'decisions' else open_conversation(target)
                     directory = target
                     context_resync_required = True
+                if coverage_conversation.return_from_merge(state, reviewer):
+                    checkpoint()
+                    continue
                 if pending := state.get('pending_save'):
                     path = pending['receipt']
                     folder = Path(path).parent
@@ -1186,7 +1190,8 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                         queue = coverage_queue.refresh(state, current, selected_record)
                         if not previous or (parallel and queue['groups'] != previous['groups']):
                             checkpoint()
-                group_conversation = directory != state.get('controller_conversation', 'decisions')
+                group_conversation = ('merge_review' not in state
+                                      and directory != state.get('controller_conversation', 'decisions'))
                 inventory_delta, inventory_snapshot = ('', None) if group_conversation or state.get('coverage_assignment') else source_inventory.notification(
                     state, out, selected_record if current else None)
                 prompt += inventory_delta
@@ -1326,6 +1331,8 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                 state['operation_rules_version'] = OPERATION_RULES_VERSION
                 state['workflow_prompt_policy'] = workflow.prompt_policy(config)
                 state['findings'] = action['findings']
+                if 'merge_review' in state and not state.get('display_queue'):
+                    state['merge_review']['turn'] = number
                 operation, request = action['operation'], action['arguments']
                 folder = out / 'operations' / ('%03d_%s' % (number, operation))
                 mutation_attempt=None
@@ -1566,6 +1573,10 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                 state['next_turn'] += 1
                 checkpoint()
         except (BudgetStop, DecisionError) as error:
+            if error.resource_stop in RESUMABLE_STOPS:
+                # Keep the active episode and working revision for an explicit retry.
+                checkpoint()
+                resumable = True
             result = partial(str(error))
             if error.resource_stop:
                 result['resource_stop'] = error.resource_stop
@@ -1584,6 +1595,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                 if selected:
                     result.update(partial(reason, selected))
                 if isinstance(error, (CancelledError, KeyboardInterrupt)):
+                    resumable = True
                     result['resource_stop'] = 'cancelled'
         finally:
             with recovery_step('Restore deadline'):
@@ -1621,7 +1633,7 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
             # A worker result is the dispatcher's durable completion marker.
             # Publish it only after the worker's terminal queue is on disk.
             worker_result = state.get('coverage_assignment') and result is not None
-            if failure is None and not worker_result:
+            if failure is None and not worker_result and not resumable:
                 write(state_path, state, compact=True)
             if result is not None:
                 with recovery_step('Record result metadata'):
@@ -1646,12 +1658,12 @@ def run(config, out, root, thread=None, executor=None, *, material_feedback=None
                     result['worker_terminal'] = not isinstance(failure, KeyboardInterrupt)
                     result['worker_failed'] = failure is not None
                 with recovery_step('Write geometry result'):
-                    if worker_result and result['worker_terminal']:
+                    if worker_result and result['worker_terminal'] and not resumable:
                         write(state_path, state, compact=True)
                     write(out / filename, result)
                 if feedback_dir is not None:
                     with recovery_step('Write material return'):
-                        write(feedback_dir / ('exception_partial.json' if failure is not None else 'result.json'), result)
+                        write(feedback_dir / ('exception_partial.json' if failure is not None or resumable else 'result.json'), result)
             if thread is None:
                 with recovery_step('Close main conversation'):
                     main.close()

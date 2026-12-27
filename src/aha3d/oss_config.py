@@ -14,7 +14,7 @@ from . import plugins, runtime as runtime_helpers
 
 SCHEMA_VERSION = 1
 DEFAULT_RUNTIME_REL = 'configs/runtime.local.json'
-DEFAULT_HARNESS = 'codex'
+DEFAULT_HARNESS = 'native'
 CODEX_HARNESSES = ('codex', 'native')
 DEFAULT_HARNESSES = {
     'codex': ['codex-acp'],

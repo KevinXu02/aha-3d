@@ -20,7 +20,7 @@ Keep executable paths, checkpoints and GPU choices in one [machine profile](SETU
 
 ## Agent selection
 
-The run-level `harness` defaults to `"codex"` (ACP). Use `"native"` for the original Codex CLI. `--harness NAME` or `--native` overrides this default. Explicit `minimum.harness`, `geometry.harness`, `geometry.shell_stage.harness`, `geometry.workers.harness`, `geometry.merge.harness` and `appearance.harness` take precedence.
+The run-level `harness` defaults to `"native"` (Codex CLI). Set it to `"codex"` for Codex over ACP. `--harness NAME` or `--native` overrides the run default. Explicit `minimum.harness`, `geometry.harness`, `geometry.shell_stage.harness`, `geometry.workers.harness`, `geometry.merge.harness` and `appearance.harness` take precedence.
 
 The model and effort defaults below describe Codex. Other ACP agents use their own model IDs and supported effort levels. For configuration examples and the effect of `--model`, see [Agent harnesses](HARNESSES.md).
 

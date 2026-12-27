@@ -15,7 +15,7 @@ Preserve source media, prepared bundles and saved `.blend` files. Use fresh outp
 
 1. Verify Python 3.11+ and `aha3d --help`. If needed, offer to run `pip install -e ".[pipeline]"`. For optional CLIP and LPIPS, see [scoring setup](../../../docs/SETUP.md#optional-scoring).
 2. Check `configs/runtime.local.json` (git-ignored). If missing or incomplete, detect `blender`, `nvidia-smi`, the selected agent and `node`. Ask only for missing paths and choices.
-   - Locate Blender 5.x, the CUDA GPU index (default 0) and the authenticated [agent harness](../../../docs/HARNESSES.md). Use `codex-acp` by default. Respect explicit `--harness` or `--native` choices throughout preparation, validation, preview and execution.
+   - Locate Blender 5.x, the CUDA GPU index (default 0) and the authenticated [agent harness](../../../docs/HARNESSES.md). Use the native Codex CLI by default. If any role uses ACP, install `pip install -e ".[pipeline,acp]"` and its adapter. Respect explicit `--harness` or `--native` choices throughout preparation, validation, preview and execution.
    - For raw video, photos or image directories, collect Pi3X `python`, `repo` and `checkpoint`.
    - Configure SAM3 `python` and `checkpoint` for shell patches, geometry measurements or optional Minimum Mode object and window masks. Appearance alone needs no SAM3.
    - For browser export, ensure the [Node dependencies and Playwright Chromium](../../../docs/BROWSER_EXPORT.md#prerequisites) are installed.
