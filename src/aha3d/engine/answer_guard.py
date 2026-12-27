@@ -54,6 +54,18 @@ class AnswerGuard:
         self.trailing = limit(trailing, 'max_json_trailing_whitespace_chars')
         self.items, self.total, self.violation = {}, 0, None
 
+    def feed(self, text, identity=None):
+        """Consume a streamed text chunk from one agent message."""
+        if self.violation:
+            return self.violation
+        state = self.items.setdefault(identity, dict(chars=0, lexer=JsonWhitespace(self.outside, self.trailing)))
+        state['chars'] += len(text)
+        self.total += len(text)
+        self.violation = state['lexer'].feed(text)
+        if self.maximum is not None and self.total > self.maximum:
+            self.violation = 'Visible answer length limit exceeded (%s characters)' % self.maximum
+        return self.violation
+
     def observe(self, message):
         if self.violation: return self.violation
         params = message.get('params') or {}; method = message.get('method')
@@ -61,9 +73,7 @@ class AnswerGuard:
             identity = params.get('itemId', 'unidentified-agent-message')
             text = params.get('delta', '')
             if not isinstance(text, str): return None
-            state = self.items.setdefault(identity, dict(chars=0, lexer=JsonWhitespace(self.outside,self.trailing)))
-            state['chars'] += len(text); self.total += len(text)
-            self.violation = state['lexer'].feed(text)
+            return self.feed(text, identity)
         elif method == 'item/completed' and params.get('item', {}).get('type') == 'agentMessage':
             item = params['item']; text = item.get('text', '')
             if not isinstance(text, str): return None

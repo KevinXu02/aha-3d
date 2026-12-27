@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from aha3d.engine.improved import CheckedThread
+from aha3d.engine.decision import Thread
 from aha3d.io import file_record, file_snapshot, lock, read, write, write_frozen
 from aha3d.video_input import shell_corners, shell_fit, shell_validation, wall_geometry
 
@@ -81,7 +81,6 @@ def load_seed(config,data,seed):
     if not report_path.is_relative_to(seed) or not decision_path.is_relative_to(seed):
         raise ValueError('Prepared-layout validation links leave the declared seed')
     report=read(report_path);decision=read(decision_path)
-    fields=shell_fit.SCHEMA['properties']['parts']['items']['properties']
     proposal=dict(parts=[shell_fit.proposal_part(p) for p in report['layout']['parts']],
                   limitations=report['layout'].get('limitations',[]))
     files={str(seed/name):file_record(seed/name) for name in (
@@ -98,7 +97,7 @@ def load_seed(config,data,seed):
 def run(config,data,out,root,*,seed,thread=None):
     from . import structure,structure_patches
     root,out=Path(root).resolve(),Path(out).resolve()
-    model=config.get('shell_model',structure.MODEL)
+    model = config.get('shell_model', config.get('model'))
     config=dict(config,project_root=str(root),model=model,author_model=model,
                 evidence_limits='log_only')
     saved=load_seed(config,data,seed)
@@ -106,7 +105,7 @@ def run(config,data,out,root,*,seed,thread=None):
     out.mkdir(parents=True,exist_ok=True)
     binding=dict(shell_fit.shell_inputs(config, data), mode='prepared_shell_repair',
                  model=model,effort=structure.effort(config, 'd0_shell_review_00'),
-                 model_budget=config.get('model_budget'),seed=dict(path=saved['path'],files=saved['files']),
+                 harness=config.get('harness'), token_budget=config.get('token_budget'), model_budget=config.get('model_budget'),seed=dict(path=saved['path'],files=saved['files']),
                  structure_corrections=config.get('structure_corrections',[]),
                  preserve_measured_plane_ids=config.get('preserve_measured_plane_ids',[]),
                  producer={p.name:file_record(p) for p in (Path(__file__),Path(structure.__file__),Path(shell_fit.__file__),
@@ -128,8 +127,9 @@ def run(config,data,out,root,*,seed,thread=None):
         clouds, evidence = structure_patches.evidence_state(index)
         support = structure_patches.record_support(index, out, clouds, evidence)
         write(out/'recovery_proposal.json',saved['proposal'])
-        reviewer=thread or CheckedThread(out/'decisions',model=model, effort=config.get('reasoning_effort', 'high'),
-            transport='app-server', budget=config.get('model_budget'), deadline_unix=config.get('geometry_deadline_unix'))
+        reviewer = thread or Thread(out / 'decisions', model=model, config=config,
+                                    effort=config.get('reasoning_effort', 'high'),
+                                    deadline_unix=config.get('geometry_deadline_unix'))
         if any(p['enabled'] for p in config.get('plugins', [])):
             from aha3d.video_input.reconstruction_scripts import configure_thread
             configure_thread(reviewer, config, root, role='shell')

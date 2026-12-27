@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Copy offline app-server attempts into a new replay fixture. Treat fixtures as private run data."""
+"""Copy native and ACP attempts into a new replay fixture. Treat fixtures as private run data."""
 
 import argparse
 from contextlib import ExitStack
@@ -74,7 +74,7 @@ def _conversation(run_fd, root, out_fd, relative, state, include_scripts):
             prompt = _read(run_fd, directory / prompt_name)
             events = _read(run_fd, directory / events_name)
             header = json.loads(events.partition(b'\n')[0])
-            thread_id = header['thread_id'] if header.get('type') == 'thread.started' else state['thread']
+            thread_id = header.get('thread_id', state.get('thread'))
             _write_atomic_under(out_fd, target / prompt_name, prompt)
             _write_atomic_under(out_fd, target / events_name, events)
             effects = []
@@ -82,14 +82,16 @@ def _conversation(run_fd, root, out_fd, relative, state, include_scripts):
                 effects = _scripts(run_fd, root, out_fd, directory)
             records.append(dict(
                 call_name=call['name'], attempt=number,
-                model=attempt.get('model', call.get('model', state['model'])), effort=state['effort'],
+                model=attempt.get('model', call.get('model', state['model'])),
+                effort=call.get('effort', state['effort']),
+                context_tokens=attempt.get('context_tokens'), context_compactions=attempt.get('context_compactions'),
                 image_count=attempt.get('images', len(call.get('images', []))),
                 schema_sha256=schema_hash, prompt_sha256=prompt_sha256(prompt.decode('utf-8')),
                 schema_file=str(target / 'schema.json'), prompt_file=str(target / prompt_name),
                 events_file=str(target / events_name), recorded_thread_id=thread_id,
                 recorded_turn_id=attempt.get('turn_id'), timing=attempt.get('timing') or {},
                 side_effects=effects))
-    return dict(attempts=records)
+    return dict(transport=state['transport'], attempts=records)
 
 
 def record_fixture(run_dir, out, *, include_scripts=False):
@@ -120,7 +122,7 @@ def record_fixture(run_dir, out, *, include_scripts=False):
         conversations = {}
         for relative in _thread_directories(run_fd):
             state = json.loads(_read(run_fd, relative / 'thread.json'))
-            if state.get('transport') == 'app-server':
+            if state.get('transport') in ('app-server', 'acp'):
                 conversations[str(relative)] = _conversation(run_fd, root, out_fd, relative, state, include_scripts)
         manifest = dict(version=1, latency_mode='attempt_total', conversations=conversations)
         _write_atomic_under(out_fd, 'manifest.json', (json.dumps(manifest, indent=2) + '\n').encode('utf-8'))

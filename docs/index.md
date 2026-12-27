@@ -18,7 +18,7 @@ Turn a room video or photos into an editable Blender scene. The [README Quicksta
 
 ## What the default run does
 
-The inventory uses `medium` reasoning effort. Geometry, the optional room shell and Direct Appearance use `high`. All default to `gpt-6.3-astra`.
+The inventory uses `medium` reasoning effort. Geometry, the optional room shell and Direct Appearance use `high`. Codex defaults to `gpt-6.3-astra`. See [Agent harnesses](HARNESSES.md) for other agents, models and effort settings.
 
 The shell stage fits and locks walls, floor and ceiling from reference points before furniture authoring. [Parallel geometry](CONFIG.md#geometry) can incur substantial API costs. Choose `agent` for one controller. [Direct Appearance](CONFIG.md#appearance) authors materials and lighting in one Blender session. The default keeps the authored scene after review. The selective preset tests changes on held-out views.
 

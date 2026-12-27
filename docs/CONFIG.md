@@ -2,7 +2,7 @@
 
 This reference covers the current [`1.1` branch](https://github.com/KevinXu02/aha-3d/tree/1.1). Hybrid `prep --source`, `--num-frames auto`, `--multi-room` and the `gpt-6.3-astra` geometry and shell defaults postdate the [`v1.1` tag](https://github.com/KevinXu02/aha-3d/tree/v1.1).
 
-> **Execution access.** Geometry, Direct Appearance, Minimum Mode, automatic `prep` anomaly repair and multi-room partitioning run Codex with `--sandbox danger-full-access`. The working directory does not confine filesystem access. Prep can make model calls and run local commands before reconstruction validation. Use only trusted inputs and repositories.
+> **Execution access.** Agents can run local commands during preparation and reconstruction. Native Codex uses `--sandbox danger-full-access`. ACP permissions depend on the agent and task. The working directory does not confine filesystem access. Use only trusted agents, inputs and repositories.
 
 Follow the [single-room Quickstart](https://github.com/KevinXu02/aha-3d/blob/1.1/README.md#manual-quickstart-cli) for raw video. Prepare the bundle before validating the scene. For calibrated data, go directly to [Input](#input).
 
@@ -17,6 +17,14 @@ Keep executable paths, checkpoints and GPU choices in one [machine profile](SETU
   "input": { "pi3x": "data/example_room/pi3x" }
 }
 ```
+
+## Agent selection
+
+The run-level `harness` defaults to `"codex"` (ACP). Use `"native"` for the original Codex CLI. `--harness NAME` or `--native` overrides this default. Explicit `minimum.harness`, `geometry.harness`, `geometry.shell_stage.harness`, `geometry.workers.harness`, `geometry.merge.harness` and `appearance.harness` take precedence.
+
+The model and effort defaults below describe Codex. Other ACP agents use their own model IDs and supported effort levels. For configuration examples and the effect of `--model`, see [Agent harnesses](HARNESSES.md).
+
+For ACP, an optional positive integer `token_budget` on `geometry`, `minimum` or `appearance` limits reported tokens across that stage. A turn can exceed the remaining allowance. [Token accounting](HARNESSES.md#token-accounting) explains missing usage, parallel workers and budget limits.
 
 ## Run modes
 
@@ -52,7 +60,7 @@ matched views in `minimum/work/`. Retry an interrupted second round with the unc
 and output path to reuse verified round 0. Each `minimum/roundN/` holds the prompt, trace, report
 and verification. Failed attempts record `failure.json` and are archived on retry.
 
-Sessions run `codex exec --sandbox danger-full-access` with local tools, files and the shared
+Each session uses the selected harness with local tools, files and the shared
 library. Use trusted inputs and helpers. The host checks camera calibration and portable assets.
 The final scene is always `minimum/work/scene.blend`. After success, `minimum/minimum_result.json`
 records sessions, timings and aggregate usage. Repeating the completed run reuses its scene.
@@ -71,7 +79,8 @@ The default file is `configs/runtime.local.json` (git-ignored). The tables give 
 | `gpu` | `0` | Nonnegative integer CUDA GPU index for a single-device run. |
 | `gpus` | `null` → single `gpu` | Nonempty list of distinct nonnegative integer indices, or `null`. Spread CUDA jobs across the listed GPUs. |
 | `threads` | `null` → automatic | Positive integer or `null`. CPU thread count for jobs using the runtime thread setting. `INDOOR_THREADS` takes precedence. |
-| `service_tier` | `null` | Only `"fast"` explicitly sets the Codex tier. `"default"` and `null` leave Codex settings unchanged. A non-null `geometry.model_budget.service_tier` takes precedence for budgeted geometry calls. |
+| `harnesses` | [Presets](HARNESSES.md#choose-one-harness) | Map ACP harness names to executable and argument arrays. `native` is reserved. |
+| `service_tier` | `null` | `"fast"` selects the native Codex tier or requests fast mode when advertised over ACP. `"default"` and `null` leave settings unchanged. A non-null `geometry.model_budget.service_tier` takes precedence for budgeted geometry calls. |
 | `gpu_lock` | `null` → `<tempdir>/aha3d-locks/gpu{gpu}.lock` | Lock path or `null`. Include the literal `{gpu}` for a lock per device. A single path uses the first chosen GPU. |
 | `pi3x` | `null` | Object or `null`. Environment for preparing a bundle from raw media. |
 | `pi3x.python` | Required in `pi3x` | Pi3X Python executable. Without a Pi3X block, prep uses `runtime.python`. |
@@ -152,7 +161,7 @@ For both coverage levels, agents are instructed to stop at the target room shell
 | `workbench_device` | `"gpu"` on GPU runs, otherwise `"cpu"` | `"cpu"` for software previews or `"gpu"` for Vulkan. GPU previews require a GPU in the resolved runtime. |
 | `geometry_agent_mode` | `"separate"` | `separate` uses a preparation conversation. `shared` runs preparation in the modeling conversation. |
 | `task_instructions` | `null` | Scene-specific instruction string for the geometry agent. |
-| `model_budget` | `null` | Model admission budget object described below, or `null`. |
+| `model_budget` | `null` | USD admission budget for native Codex across all geometry roles, or `null`. |
 | `geometry_deadline_unix` | `null` | Positive Unix timestamp in seconds, or `null` for no configured deadline. |
 | `initial_candidate` | `null` | Saved candidate JSON path or `null`. Seeds geometry from a candidate with matching source and scene bindings. |
 
@@ -205,7 +214,7 @@ The wizard also accepts `--non-interactive`, `--python`, `--blender`, `--gpu`, `
 
 ### `aha3d check-config`
 
-Supply `--config` for a scene, `--runtime` for a machine profile or both. The check validates the schema, resolves environment placeholders and checks paths and executables. Use `--stage` as described under [Run modes](#run-modes).
+Supply `--config` for a scene, `--runtime` for a machine profile or both. The check validates the schema, resolves environment placeholders and checks paths and executables. Use `--stage` as described under [Run modes](#run-modes). Add `--probe-agents` to open disposable ACP sessions and check configured model IDs and image support. Probing sends no model prompts. Native Codex only gets an executable check.
 
 ### `aha3d prep`
 
@@ -221,10 +230,11 @@ Pass a video, single photo or image directory to `--source` and a new bundle dir
 | `--frame-indices` | JSON list of native video indices or image filenames. Incompatible with `--multi-room` and single photographs. |
 | `--runtime`, `--upstream`, `--checkpoint` | Select the runtime profile or override the Pi3X repository and weights. |
 | `--pixel-limit`, `--confidence` | Processed pixel budget (default `255000`) and point confidence threshold (default `0.5`). |
-| `--model` | Model for anomaly repair and multi-room partitioning (default `gpt-6.3-astra`). |
+| `--harness NAME` or `--native` | Select the preparation agent and record the harness in generated run files. |
+| `--model` | Model for anomaly repair and multi-room partitioning (Codex default `gpt-6.3-astra`). |
 | `--dry-run` | Print the prep plan without running it. |
 
-Inspect `prep_result.json` in each new bundle. A missing `diagnostics_bev.png` can leave a `diagnostics.bev_plot_warning`. When `needs_review` is true, prep attempts one automatic repair. If Codex is missing, it warns, keeps the initial bundle and records `repair.status` as `skipped`. Check the [diagnostics and repair result](PIPELINE.md#diagnostics-and-repair) before relying on the bundle.
+Inspect `prep_result.json` in each new bundle. A missing `diagnostics_bev.png` can leave a `diagnostics.bev_plot_warning`. When `needs_review` is true, prep attempts one automatic repair. If the selected executable is missing, it warns, keeps the initial bundle and records `repair.status` as `skipped`. Check the [diagnostics and repair result](PIPELINE.md#diagnostics-and-repair) before relying on the bundle.
 
 ### `aha3d run`
 

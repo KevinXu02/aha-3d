@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from aha3d.io import file_record, read, write
-from aha3d.oss_config import DEFAULT_PARALLEL_WORKERS
+from aha3d.oss_config import DEFAULT_HARNESS, DEFAULT_PARALLEL_WORKERS
 
 MUTATIONS = frozenset(('create_scene', 'edit_scene', 'apply_pose_fit', 'adopt_scene'))
 OBJECT_COVERAGE_LEVELS = ('all', 'main')
@@ -18,21 +18,24 @@ def object_coverage(config):
 
 def geometry_model(config):
     """Model owning construction, inspection and refinement."""
-    model = config.get('model', 'gpt-6-astra')
-    if not isinstance(model, str) or not model.strip():
+    model = config.get('model')
+    if model is not None and (not isinstance(model, str) or not model.strip()):
         raise ValueError('Geometry model must be a nonempty model ID')
     return model
 
 
-def preparation_model(config):
+def preparation_settings(config):
+    """Inventory and shell fitting use the same agent settings."""
     model = geometry_model(config)
-    shell = shell_options(config)
-    selected = (shell.get('model') or model) if shell else model
-    if not isinstance(selected, str) or not selected.strip():
+    harness = config.get('harness', DEFAULT_HARNESS)
+    shell = shell_options(config) or {}
+    selected_harness = shell.get('harness', harness)
+    selected = shell.get('model', model if selected_harness == harness else None)
+    if selected is not None and (not isinstance(selected, str) or not selected.strip()):
         raise ValueError('Preparation model must be a nonempty model ID')
-    if config.get('geometry_agent_mode', 'separate') == 'shared' and selected != model:
-        raise ValueError('shell_stage.model must match geometry model in the shared conversation')
-    return selected
+    if config.get('geometry_agent_mode') == 'shared' and (selected_harness, selected) != (harness, model):
+        raise ValueError('Shared preparation and geometry require the same harness and model')
+    return dict(config, harness=selected_harness, shell_model=selected)
 
 
 def supplied_images(state):
@@ -40,7 +43,7 @@ def supplied_images(state):
     if not state.get('thread'):
         return set()
     return {row['path'] for call in state['calls'] if call['status'] in ('validated', 'rejected')
-            for row in call['images']}
+            if call.get('session_id', state['thread']) == state['thread'] for row in call['images']}
 
 
 def shell_options(config):
@@ -64,6 +67,7 @@ def prepare_shell(config, data, out, root, thread=None):
         raise ValueError('shell_stage requires the saved predicted reference')
     from aha3d.video_input import shell_fit
     from aha3d.video_input.geometry_support import structure
+    base = preparation_settings(config)
     cached = options.get('record')
     if cached:
         path = Path(cached).resolve()
@@ -77,14 +81,13 @@ def prepare_shell(config, data, out, root, thread=None):
             preparation_binding=str(path.parent / 'binding.json'),
             binding_file=file_record(path.parent / 'binding.json'),
             source=data.binding, reference=binding['reference'], prepared_model=binding.get('model'),
-            prepared_effort=binding.get('effort'), requested_model=preparation_model(config),
+            prepared_effort=binding.get('effort'), requested_model=base['shell_model'],
             requested_effort=structure.effort(config, 'd0_shell_review_00' if binding.get('mode') == 'prepared_shell_repair'
                                               else 'd0_shell_layout'),
             prepared_review_effort=binding.get('review_effort', binding.get('effort')),
             requested_review_effort=structure.effort(config, 'd0_shell_review_00'),
             policy='Explicit reviewed cache reuse; no new shell model call'))
         return record
-    base = dict(config, shell_model=preparation_model(config))
     if options.get('repair_seed'):
         from aha3d.video_input.geometry_support import structure_repair
         base['_shell_decision_prefix'] = 'shell_agent_override_01_'

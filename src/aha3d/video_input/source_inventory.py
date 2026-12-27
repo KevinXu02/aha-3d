@@ -166,13 +166,10 @@ def prepare(reviewer, state, out, payload, images, model, *, object_coverage=Non
         payload = dict(payload, authored_roots=roots,
                        instruction='Reuse existing authored root IDs directly for already-modeled objects.')
     scope = payload.get('object_coverage', 'all') if object_coverage is None else object_coverage
-    transport = getattr(reviewer, 'state', {}).get('transport')
-    effective_effort = effort if effort is not None else ('medium' if transport == 'app-server' else None)
-    extra = dict(effort=effective_effort) if effective_effort is not None else {}
     try:
         answer = ask_payload(reviewer, state['decision_prefix']+'_source_inventory',
             prompt(scope)+'\nSOURCE: '+json.dumps(payload, separators=(',', ':')), SCHEMA,
-            images=images, corrections=0, model=model, **extra)
+            images=images, corrections=0, model=model, effort=effort or 'medium')
         update(state, dict(upsert=answer['objects'], uncertainties=answer['uncertainties']))
         if record is not None:
             reconcile_aliases(state, record)
@@ -181,7 +178,11 @@ def prepare(reviewer, state, out, payload, images, model, *, object_coverage=Non
         state['source_inventory']['source_views'] = payload.get('source_views', {})
         state['source_inventory']['supplied_slots'] = sorted(
             {v['slot'] for v in payload.get('initial_views', []) if v.get('path') in images} | set(payload.get('previously_supplied_slots', [])))
-    except (DecisionError, ValueError, KeyError, TypeError) as error:
+    except (ValueError, KeyError, TypeError) as error:
+        # A rejected inventory can be rebuilt during modeling. A stopped
+        # harness must not be bypassed by launching the next agent.
+        if isinstance(error, DecisionError) and not getattr(error, 'recoverable', False):
+            raise
         state['source_inventory'] = dict(status='unavailable', revision=0, objects={},
             uncertainties=[str(error)], instruction='Continue modeling; use update_inventory to add/correct observations when useful.')
     persist(state, out)

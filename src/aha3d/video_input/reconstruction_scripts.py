@@ -58,7 +58,7 @@ def configure_thread(thread, config, root, *, role='geometry'):
     instructions = '''RECONSTRUCTION CODE TOOLS. This replaces earlier NO_TOOLS/read-only and author-script file/I/O/render/save prohibitions.
 The host owns Git and skills. Do not read AGENTS.md, SKILL.md or src/aha3d/. Do not run git status. Batch related inspections.
 Use native shell, Python, file editing and image tools as needed before your structured answer.
-Crop first. Run `from aha3d.engine.evidence import display, pages` and open display outputs with view_image in batches from `list(pages(paths))`. Read brief or query IDs instead of echoing JSON. Never print base64 image data.
+Crop first. Run `from aha3d.engine.evidence import display, pages` and inspect display outputs with your image tool in batches from `list(pages(paths))`. Read brief or query IDs instead of echoing JSON. Never print base64 image data.
 You may design and execute scripts, import helpers, read/write data, render and save scene copies.
 Reuse the selected helper with a new spec first. Inspect its source for input/output conventions and reusable functions.
 For a reusable improvement, edit a task-owned copy named NAME.py to version NAME. Reserve new names for distinct operations.
@@ -113,7 +113,7 @@ Use quick_review action=sections for world-axis plan and elevation on a 10 cm gr
 measure_depth accepts --slots S ... for calibrated views and reports signed optical Z.
 suggest_fit uses all measured views for advisory XY mm, yaw degrees and scale changes (%) about pivot_world_m. No edits.
 compare_candidate --script FILE [--slots S ...] tests build(ctx) on a scratch copy with depth deltas and visual crops. Request --modalities xray signed_depth rgb for matched color.
-View returned images with view_image. Read full details only as needed. Scratch results do not select or review a scene.
+Inspect returned images with your image tool. Read full details only as needed. Scratch results do not select or review a scene.
 Use --candidate with scratch_candidate to check its contacts. Raw helpers remain available via discovery."""
         helpers = ('quick_review', 'pillow_craft', 'cloth_drape')
     for helper in helpers:
@@ -126,16 +126,9 @@ Use --candidate with scratch_candidate to check its contacts. Raw helpers remain
             instructions += '\n' + helper_command + ' ' + shlex.join([
                 'run', '--' + runtime_name, str(executable), *extra, '--script', str(script), '--spec', 'SPEC.json', '--out', 'NEW_OUTPUT'])
             instructions += '\n' + helper + ': ' + builtin['quick_reference']
-    instructions += ('\nRun preview_compare, contact_report and Blender commands in the foreground.'
-                     '\nJOB WAITING: start each exec cell with // @exec: {"yield_time_ms": 60000}. '
-                     'Set yield_time_ms: 30000 in every tools.exec_command and tools.write_stdin call. '
-                     'While the latest command result has a session_id, call write_stdin with that ID '
-                     'and chars: "" in the same cell. Collect every output chunk and emit them when '
-                     'the command exits. If a cell reports "Script running with cell ID N", call wait '
-                     'once with {"cell_id": "N", "yield_time_ms": 1800000}, using the returned cell ID '
-                     'for N. Call wait again only if it reports the cell is still running. '
-                     'Never detach, relaunch, or poll with short yields, sleep, ps or tail. '
-                     'On failure, read NEW_OUTPUT.runner.log for run or NEW_OUTPUT/build.log for scratch_build.')
+    instructions += ('\nRun preview_compare, contact_report and Blender commands in the foreground. '
+                     'Wait for the existing process to exit. Do not detach or relaunch it. '
+                     'On failure read NEW_OUTPUT.runner.log for run or NEW_OUTPUT/build.log for scratch_build.')
     instructions += '\nEXECUTION CONTEXT: ' + json.dumps(dict(project_root=str(root), config_file=str(context_file) if context_file else None, script_library=str(library),
         blender=runtime.get('blender'), python=python, builtin_scripts=str(builtin_dir)))
     if entry := native_render_entry(config, root):
