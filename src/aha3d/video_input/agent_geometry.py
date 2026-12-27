@@ -45,7 +45,7 @@ def operation_schema(parallel):
 
 RULES = '''Build one editable static room across calibrated views. Preserve camera keys and world alignment.
 Use the shell working frame, scale 1 and stable semantic IDs. One root per independently placeable object.
-Model real shapes and ordinary colors/lights. Keep artwork and screens flat. No photo billboards.
+Model real shapes and ordinary colors/lights. Model artwork and screens with one plain image face; leave imagery to appearance. Join trim with miters or non-overlapping butt joints. No photo billboards.
 Use source_views.json for native photos and cameras. Predicted depth and projections are uncertain.
 Return one operation with arguments_json, concise observations and unresolved findings. Stay below 24k characters.
 Use create_scene or edit_scene with a build(ctx) script_path, or adopt_scene for a saved copy.

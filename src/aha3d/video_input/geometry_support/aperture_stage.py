@@ -480,13 +480,18 @@ def worker(spec_path, out):
     for wall,holes in spec['openings'].items():
         for hole in holes:
             shell.opening(wall,*hole)
-    shell.finish()
+    old=canonical(state['openings']);new=canonical(shell.openings)
+    allowed={i for i in old.keys()|new.keys() if old.get(i)!=new.get(i)}
+    desired=shell.openings
+    try:
+        shell.openings=defaultdict(list,{i:desired.get(i,[]) for i in allowed})
+        shell.finish()
+    finally:
+        shell.openings=desired
     from aha3d.video_input.geometry_support.aperture_topology import apply as apply_topology
     topology=apply_topology(shell,spec.get('surface_ownership',[]))
     after=root_geometry(shell.scene)
     changed={i for i in before.keys()|after.keys() if before.get(i)!=after.get(i)}
-    old=canonical(state['openings']);new=canonical(shell.openings)
-    allowed={i for i in old.keys()|new.keys() if old.get(i)!=new.get(i)}
     allowed.update(i for rule in spec.get('surface_ownership',[]) for i in (rule['container'],rule['inset']))
     if changed-allowed:
         raise ValueError('Aperture migration changed protected final geometry: '+str(sorted(changed-allowed)))

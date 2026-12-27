@@ -33,12 +33,39 @@ def _grid(profile, cuts):
     return sorted(values)
 
 
-def wall_mesh(part, openings, face_data=None):
+def _corner_caps(part, parts, skins, u):
+    """Collect neighboring wall heights over each coplanar terminal cap."""
+    caps = defaultdict(list)
+    for i, adjacent in ((0, 1), (len(u) - 1, len(u) - 2)):
+        edge = np.array([skin[i] for skin in skins])
+        inward = (skins[0][adjacent] - edge[0]) / abs(u[adjacent] - u[i])
+        for other in parts:
+            if other['kind'] != 'wall' or other['id'] == part['id']:
+                continue
+            xy = np.asarray(other['xy'])
+            normals = wall_geometry.inward_normals(xy, other.get('normal'))
+            for a, b, normal in zip(xy, xy[1:], normals):
+                if abs(inward @ normal) <= .99:
+                    continue
+                length = np.linalg.norm(b - a)
+                tangent = (b - a) / length
+                if max(abs(wall_geometry.cross(edge - a, tangent))) >= 1e-3:
+                    continue
+                start, end = (edge - a) @ tangent
+                # Count short returns and T-junctions, but exclude point contact.
+                overlap = min(length, max(start, end)) - max(0, min(start, end))
+                if -1e-3 <= start <= length + 1e-3 and overlap > 1e-9:
+                    caps[i].append(other['z'])
+    return caps
+
+
+def wall_mesh(part, openings, face_data=None, parts=()):
     xy, thickness = part['xy'], part['thickness']
     profile = wall_geometry.arc_lengths(xy)
     u = _grid(profile, (x for hole in openings for x in hole[:2]))
     z = _grid(part['z'], (x for hole in openings for x in hole[2:]))
     skins = wall_geometry.interpolate(xy, thickness, u, normal=part.get('normal'))
+    caps = _corner_caps(part, parts, skins, u)
     flip = len(xy) == 2 and 'normal' in part and wall_geometry.inward_normals(xy)[0] @ part['normal'] < 0
     holes = []
     for left, right, lo, hi in openings:
@@ -71,6 +98,20 @@ def wall_mesh(part, openings, face_data=None):
                 vertices.append((*skins[side][i], z[j]))
             loop.append(indices[key])
             coords.append((u[i], z[j], thickness * side))
+        i, j = keys[0][0], cell[1]
+        if role == 'end_cap' and any(lo <= z[j] + 1e-4 and hi >= z[j+1] - 1e-4 for lo, hi in caps[i]):
+            # Keep the skin edges fixed and recess only the center into this cell.
+            adjacent = 1 if i == 0 else i - 1
+            span = abs(u[adjacent] - u[i])
+            center = np.mean([vertices[v] for v in loop], axis=0)
+            center[:2] += (skins[0][adjacent] - skins[0][i]) * min(.015 / span, .25)
+            index = len(vertices)
+            vertices.append(tuple(center))
+            for k in range(4):
+                faces.append([loop[k-1], loop[k], index])
+                if face_data is not None:
+                    face_data.append((role, [coords[k-1], coords[k], (u[i], center[2], thickness / 2)]))
+            return
         faces.append(loop)
         if face_data is not None:
             face_data.append((role, coords))
@@ -90,10 +131,10 @@ def wall_mesh(part, openings, face_data=None):
     return vertices, faces
 
 
-def shell_mesh(part, openings=(), face_data=None):
+def shell_mesh(part, openings=(), face_data=None, parts=()):
     surface = part['kind']
     if surface == 'wall':
-        return wall_mesh(part, openings, face_data)
+        return wall_mesh(part, openings, face_data, parts)
     z = part['z']
     bottom = z[0] - part['thickness'] if surface == 'floor' else z[0]
     top = z[0] + part['thickness'] if surface == 'ceiling' else z[-1]
@@ -108,11 +149,11 @@ def shell_mesh(part, openings=(), face_data=None):
     return vertices, faces
 
 
-def set_mesh(obj, part, openings=()):
+def set_mesh(obj, part, openings=(), parts=()):
     mesh = obj.data
     mesh.clear_geometry()
     face_data = []
-    vertices, faces = shell_mesh(part, openings, face_data)
+    vertices, faces = shell_mesh(part, openings, face_data, parts)
     mesh.from_pydata(vertices, [], faces)
     mesh.update()
     # Give initial materials and downstream UV restoration a native map.
@@ -169,7 +210,7 @@ class Shell:
             scene.collection.objects.link(obj)
             obj.parent = root
             self.meshes[identity] = obj
-            set_mesh(obj, part)
+            set_mesh(obj, part, parts=self.parts.values())
             tag_surface(obj, part['kind'])
             self.material(identity, make_material(identity + '_base', {'color': part['color']}))
         bpy.context.view_layer.update()
@@ -216,9 +257,9 @@ class Shell:
                     raise ValueError('Use a separate semantic root for fixtures on ' + root['instance_id'])
         for identity, holes in self.openings.items():
             mesh=self.meshes[identity].data
-            vertices,faces=shell_mesh(self.parts[identity],holes)
+            vertices,faces=shell_mesh(self.parts[identity], holes, parts=self.parts.values())
             # Preserve existing source UV/material-face assignments on no-op
             # edits, including tilted room frames and persisted openings.
             same=(tuple(tuple(v.co) for v in mesh.vertices)==tuple(tuple(Vector(v)) for v in vertices) and tuple(tuple(p.vertices) for p in mesh.polygons)==tuple(tuple(f) for f in faces))
-            if not same:set_mesh(self.meshes[identity],self.parts[identity],holes)
+            if not same:set_mesh(self.meshes[identity], self.parts[identity], holes, self.parts.values())
         return dict(locked_ids=sorted(self.parts), openings=dict(self.openings))
