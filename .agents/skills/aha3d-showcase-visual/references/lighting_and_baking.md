@@ -33,7 +33,7 @@ Room `enclosures[]` use `open` to map each prop ID to its normalized bake pose a
 
 ## Lightmaps
 
-- **UV2.** Set square `size` and `gutter` in pixels. Allow at least four pixels between charts. Aim for 150–180 px/m on prominent walls. Room `plaster` lists source materials for smoothing.
+- **UV2.** Set square `size` and `gutter` in pixels. Override `size` per room as needed. Allow at least four pixels between charts. Aim for 150–180 px/m on prominent walls. Room `plaster` lists source materials for smoothing.
 - **Cycles.** The [defaults](../scripts/bake/common.py) use 10 diffuse and 12 total bounces, indirect clamp 8, 512 day samples and 256 for AO, fixtures and spill. Set `aoDistance` in metres. Use a diffuse sky without a solar disk. For windowless passages set room `dayOpen` to door IDs and opening fractions for natural daylight falloff.
 - **Encoding.** Check [the encoder](../scripts/bake/denoise_and_encode.py) coverage against actual chart occupancy and inspect clipped fractions per map. Raise the shared linear `range` and re-encode if hot spots clip. Check dark interior charts for black patches and seams. The guides and AO are intermediate passes. Upload the lossless `day` WebP and the `base` WebP as uncompressed GPU textures to avoid BC7 4×4 chroma banding on smooth ceilings, white cabinets and doors. GI includes contact AO. Set `bakePreset: "cavity"` for a lossless base map and minimum sample counts.
 

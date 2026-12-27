@@ -82,7 +82,7 @@ def pose(cfg, scene, opening):
 
 def bake(a, s, receiver, key, kind, f, path):
     cfg = a.cfg
-    size = cfg["size"]
+    size = receiver["size"]
     src = cfg["day"] if kind == "day" else f or {}
     if kind != "day":
         s.world = None
