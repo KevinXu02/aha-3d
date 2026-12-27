@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "name": "table",
+  "out": "runs/isaacsim_table",
+  "input": {"spec": "tools/aha3d-isaacsim/examples/table.json"},
+  "isaacsim": {"enabled": true},
+  "plugins": [{"id": "isaacsim", "path": "tools/aha3d-isaacsim"}]
+}

@@ -1,0 +1,32 @@
+{
+  "evidence": "Synthetic open vessel on a plane. Dimensions and lighting are illustrative. The handle uses three collision boxes.",
+  "camera": {"eye": [0.12, -0.38, 0.24], "target": [0.012, 0, 0.05], "focal_mm": 70, "resolution": [800, 640]},
+  "key": 450,
+  "area": [[[-0.2, -0.1, 0.3], [0.15, 0.28], 2000]],
+  "materials": {
+    "ceramic": {"color": [0.05, 0.23, 0.29], "roughness": 0.23},
+    "ground": {"color": [0.23, 0.21, 0.19]}
+  },
+  "objects": [
+    {"id": "Ground", "class": "support", "parts": [
+      {"id": "Plane", "size": [2, 2, 0.02], "center": [0, 0, -0.01], "material": "ground"}
+    ]},
+    {"id": "Vessel", "class": "cup", "support": "Ground", "parts": [
+      {"id": "Shell", "shape": "lathe", "role": "visual", "center": [0, 0, 0], "material": "ceramic",
+       "profile": [[0.01, 0], [36, 0], [39, 1], [40, 4], [40, 98], [39.5, 99.5], [38, 100], [36.5, 99.5], [36, 98], [36, 10], [35, 7], [33, 6], [0.01, 6]]},
+      {"id": "Handle", "shape": "sweep", "role": "visual", "center": [0, 0, 0], "material": "ceramic",
+       "path": [[38, 80, 6, 5], [55, 80, 6, 5], [62, 77, 6, 5], [65, 70, 6, 5], [65, 35, 6, 5], [62, 28, 6, 5], [55, 25, 6, 5], [38, 25, 6, 5]]},
+      {"id": "Wall", "shape": "ring", "role": "collision", "inner": 0.036, "outer": 0.04, "height": 0.094, "center": [0, 0, 0.053], "material": "ceramic"},
+      {"id": "Base", "shape": "cylinder", "role": "collision", "size": [0.08, 0.08, 0.006], "center": [0, 0, 0.003], "material": "ceramic"},
+      {"id": "Grip", "role": "collision", "size": [0.01, 0.012, 0.045], "center": [0.065, 0, 0.0525], "material": "ceramic"},
+      {"id": "Join", "role": "collision", "size": [0.026, 0.012, 0.01], "center": [0.053, 0, 0.025], "offsets": [[0,0,0], [0,0,0.055]], "material": "ceramic"}
+    ]}
+  ],
+  "rays": [
+    {"from": [0, 0, 0.15], "to": [0, 0, -0.01], "hit": "Vessel", "height": 0.006},
+    {"from": [0, 0, 0.05], "to": [0, 0.08, 0.05], "hit": "Vessel"},
+    {"from": [0.05, -0.02, 0.05], "to": [0.05, 0.02, 0.05], "hit": null},
+    {"from": [0.065, -0.02, 0.05], "to": [0.065, 0.02, 0.05], "hit": "Vessel"}
+  ],
+  "drop": {"center": [0, 0, 0.12], "edge": 0.02, "surface_z": 0.006, "support": "Vessel"}
+}

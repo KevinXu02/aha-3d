@@ -77,6 +77,8 @@ To connect your own data or tools, see the [Plugins Guide](docs/PLUGINS.md) or a
 
 > Read `.agents/skills/aha3d-plugins/SKILL.md` and build an AHA-3D plugin for my Apple RoomPlan export. Use the walls and doorways to guide the room layout.
 
+For **native USD reconstruction in Isaac Sim**, use the [Isaac Sim plugin guide](tools/aha3d-isaacsim/SKILL.md) and [example run](configs/run.isaacsim.example.json). This independent stage requires a working local Isaac Sim installation and runs without Blender. The example renders a desk, checks the clearance beneath it, drops a probe onto its top and drives the drawer joint.
+
 To turn a reconstructed `.blend` into a walkable **WebGL2 showcase** with dynamic lighting, interactive doors and props, mobile controls and spatial audio, try this prompt.
 
 > Read `.agents/skills/aha3d-realtime-showcase/SKILL.md` and build an interactive WebGL2 showcase from my reconstructed scene.
