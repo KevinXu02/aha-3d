@@ -133,7 +133,7 @@ aha3d prep --source data/my_room.mp4 --out data/my_room/pi3x
 aha3d prep --source house/ --out data/house --multi-room
 ```
 
-`aha3d prep` uses built-in 32×32 patch-SSIM frame selection (`--num-frames auto|N`, no 32/64 cap), writes `diagnostics.json` and `diagnostics_bev.png`, and triggers a built-in `on_anomaly` 1-pass repair when anomalies are detected. Setting `input.pi3x` in `run.json` automatically resolves `observations.json` (when present), `cameras.json`, and `reference_samples.npz`.
+`aha3d prep` uses built-in 32×32 patch-SSIM frame selection (`--num-frames auto|N`; unrestricted explicit `N`, while `auto` caps by GPU VRAM), writes `diagnostics.json` and `diagnostics_bev.png`, and triggers a built-in `on_anomaly` 1-pass repair when anomalies are detected. Setting `input.pi3x` in `run.json` automatically resolves `observations.json` (when present), `cameras.json`, and `reference_samples.npz`.
 
 ### 4. Validate and run
 

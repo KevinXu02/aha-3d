@@ -97,18 +97,42 @@ def collect_source_frames(
             'expected_names': expected_names,
         }
         meta_path = extract_dir / 'source_meta.json'
+        prior_names: list[str] | None = None
         if extract_dir.is_dir() and meta_path.is_file():
             try:
-                if io.read(meta_path) == source_meta:
+                prior_meta = io.read(meta_path)
+                if prior_meta == source_meta:
                     existing = set(_list_images(extract_dir))
                     if all(name in existing for name in expected_names):
                         return extract_dir, expected_names, 'video'
+                if isinstance(prior_meta, dict) and isinstance(prior_meta.get('expected_names'), list):
+                    raw_names = prior_meta['expected_names']
+                    if all(isinstance(n, str) and re.fullmatch(r'[0-9]{6,}\.jpg', n) for n in raw_names):
+                        prior_names = list(raw_names)
             except (OSError, ValueError):
                 pass
         if extract_dir.is_dir():
-            for old in extract_dir.iterdir():
-                if old.is_file() and (old.suffix.lower() in IMAGE_SUFFIXES or old.name == 'source_meta.json'):
-                    old.unlink()
+            if not meta_path.is_file():
+                if any(extract_dir.iterdir()):
+                    raise FileExistsError(
+                        f'Refusing to overwrite unowned non-empty directory without source_meta.json: {extract_dir}'
+                    )
+            else:
+                if prior_names is None:
+                    raise FileExistsError(
+                        f'Refusing to overwrite {extract_dir}: unreadable or invalid source_meta.json'
+                    )
+                owned = set(prior_names)
+                unowned = [n for n in _list_images(extract_dir) if n not in owned]
+                if unowned:
+                    raise FileExistsError(
+                        f'Refusing to overwrite {extract_dir}: contains {len(unowned)} unowned image(s) (e.g. {unowned[0]})'
+                    )
+                for name in prior_names:
+                    old = extract_dir / name
+                    if old.is_file():
+                        old.unlink()
+                meta_path.unlink(missing_ok=True)
         extract_dir.mkdir(parents=True, exist_ok=True)
 
         wanted_set = set(wanted)
@@ -542,6 +566,9 @@ def partition_and_prepare_house(
                 'repair': {'attempted': False, 'status': 'reused_existing'},
             }
             continue
+        if pi3x_dir.exists():
+            failed_dst = room_dir / f'pi3x.failed.{time.time_ns()}'
+            pi3x_dir.rename(failed_dst)
         try:
             prep_res = prepare_room(
                 source=frames_dir,

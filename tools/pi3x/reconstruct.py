@@ -228,15 +228,16 @@ def main(argv=None):
                 )
                 selected_names = selection_payload["frames"]
                 sel_meta = selection_payload["diagnostics"]
-            elif args.max_frames is not None and len(selected_names) > args.max_frames:
-                selection_payload = select_from_image_dir(
-                    rgb_dir,
-                    num_frames=args.max_frames,
-                    max_frames=args.max_frames,
-                    candidate_files=selected_names,
-                )
-                selected_names = selection_payload["frames"]
-                sel_meta = selection_payload["diagnostics"]
+            elif args.max_frames is not None:
+                if len(selected_names) > args.max_frames:
+                    selection_payload = select_from_image_dir(
+                        rgb_dir,
+                        num_frames=args.max_frames,
+                        max_frames=args.max_frames,
+                        candidate_files=selected_names,
+                    )
+                    selected_names = selection_payload["frames"]
+                    sel_meta = selection_payload["diagnostics"]
             elif args.num_frames == "auto":
                 vram_cap, _ = resolve_max_frames(None)
                 if len(selected_names) > vram_cap:
@@ -356,6 +357,12 @@ def main(argv=None):
             total_probe = int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT))
             cap_probe.release()
             ids = load_video_frame_indices(args.frame_indices, total_probe if total_probe > 0 else None)
+            cap_limit = args.num_frames if isinstance(args.num_frames, int) else args.max_frames
+            if cap_limit is not None and len(ids) > cap_limit:
+                if cap_limit <= 1:
+                    ids = ids[:cap_limit]
+                else:
+                    ids = [ids[round(i * (len(ids) - 1) / (cap_limit - 1))] for i in range(cap_limit)]
         else:
             selection_payload = select_from_video(
                 video_path, num_frames=args.num_frames, max_frames=args.max_frames

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aha3d"
-version = "1.1.0"
+version = "1.1.1"
 description = "Editable indoor 3D scene reconstruction from video (geometry, materials, lighting, and browser export)"
 readme = "README.md"
 license = "Apache-2.0"

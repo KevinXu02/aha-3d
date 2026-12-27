@@ -16,7 +16,7 @@ flowchart LR
 ## Key Defaults
 
 - The preset in `configs/run.gpt-6.3-astra.example.json` uses Astra 6.3 throughout and enables selective fitting. The standard preset keeps the authored scene after review.
-- Geometry, inventory/optional shell, and appearance all default to `gpt-6.3-astra` with high reasoning effort.
+- Geometry, the optional room shell, and appearance default to `gpt-6.3-astra` with `high` reasoning effort; initial source inventory defaults to `medium`.
 - **Geometry mode (`geometry.coverage_mode`)**: `parallel` (default, one refinement round) or `agent` (single controller).
 - **Object coverage (`geometry.object_coverage`)**: `all` (**default**, all visible objects including small items) or `main` (major/obvious furniture and structure only).
 - **Room Shell stage (`shell_stage.enabled`)**: **optional** (`true` by default — fits and locks the architectural wall/floor/ceiling envelope from Pi3X reference geometry; set `false` to skip).

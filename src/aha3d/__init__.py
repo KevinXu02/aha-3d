@@ -2,7 +2,7 @@
 import os as _os
 import stat as _stat
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 
 def _private(path):
