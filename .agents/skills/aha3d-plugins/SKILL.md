@@ -8,7 +8,7 @@ description: Create, install, test or remove local AHA-3D directory plugins, inc
 Use this workflow in Codex, Claude Code or Antigravity. Read [the plugin contract](../../../docs/PLUGINS.md) for path rules, runtime profiles and exact array shapes. Keep core code unchanged.
 
 1. **Choose when data is needed.** Convert cameras and measurements before reconstruction. Use `after_prep` for derived files once observations exist. Expose optional tools through role guides.
-2. **Create** a self-contained folder with `plugin.json`, `scripts/`, `SKILL.md` for the installing agent (venv, dependencies, local config, removal), and `USAGE.md` for reconstruction agents (when to use it, command, outputs, alignment, limitations). Put no installation steps in the reconstruction prompt.
+2. **Package** in-run plugins and converters intended for installation or distribution in a self-contained folder with `plugin.json`, `scripts/`, `SKILL.md` for the installing agent (venv, dependencies, local config, removal), and `USAGE.md` for reconstruction agents (when to use it, command, outputs, alignment, limitations). Put no installation steps in the reconstruction prompt. A standalone converter can skip packaging and installation and write the prepared bundle directly. Still test it with a fresh fixture.
 3. **Install** only trusted code. Use `aha3d plugin install SOURCE` and `aha3d plugin list`, or use an external folder directly. Add one unique ID and path to the scene's `plugins` array for an in-run plugin. Put named input paths in `files`, options in `params`, and any separate interpreter and weights in `configs/runtime.local.json` under `plugins.<runtime_key>`. Keep tool names unique. Use `python -m aha3d.gpu_run --context CONTEXT --log NEW_LOG -- CMD ...` from the host environment for GPU tools. Never reacquire an inherited GPU.
 4. **Test** with a small known fixture and a new output directory. Preserve source media, prepared bundles and saved scenes. Run `aha3d check-config --config run.json` and `aha3d run --config run.json --dry-run`. Inspect the plan, roles and paths. A dry run executes no hooks. Test actual publication separately with the fixture below. Never launch a paid reconstruction just to test a plugin.
 5. **Uninstall** by removing the invocation from `run.json`. Delete an installed copy with `aha3d plugin remove NAME`. Remove a private runtime entry only if unused. Preserve run outputs. Use a new run for changes to inputs, scripts or guides.
@@ -22,7 +22,7 @@ Create `floorplan/plugin.json` as follows.
   "schema_version": 1, "name": "floorplan", "version": "1",
   "description": "Advisory wall and opening layout",
   "hook": "after_prep",
-  "command": ["${PYTHON}", "scripts/plan.py", "${CONTEXT}"],
+  "command": ["${PLUGIN_PYTHON}", "scripts/plan.py", "${CONTEXT}"],
   "provides": ["structural_priors"],
   "guides": {"shell": "USAGE.md", "geometry": "USAGE.md", "minimum": "USAGE.md"}
 }
@@ -93,9 +93,13 @@ print(plugins.run_after_prep(config, root / "runs/plan-fixture", data))
 
 ## Blueprint 2 — laser scan or LiDAR converter
 
-Run this standalone before `aha3d run`. Use `{"schema_version":1,"name":"scan","version":"1","description":"Convert a registered scan"}` in `plugin.json`. In the plugin's `SKILL.md`, require NumPy and Pillow, document the source adapter, and give the command `python scripts/convert.py capture.json scan.npy NEW_BUNDLE`. The output is selected through `input`. No hook is needed.
+With NumPy and Pillow installed, run `python scripts/convert.py capture.json scan.npy NEW_BUNDLE` before `aha3d run`. Select the bundle through `input`. A standalone converter needs no manifest, hook or plugin entry.
+
+Only for installation or distribution, use `{"schema_version":1,"name":"scan","version":"1","description":"Convert a registered scan"}` in `plugin.json` and document the dependencies, source adapter and command in the plugin's `SKILL.md`.
 
 Use a finite metric XYZ array `scan.npy` of shape `[M,3]` registered to the calibrated camera world. Supply `capture.json` with `frames` ordered by increasing `source_frame`, each containing `path`, `timestamp_seconds`, OpenCV `c2w` and native `intrinsics`. Use same-size undistorted photos. For this small converter the processed raster equals the native raster. For large captures use a reduced grid with correspondingly scaled intrinsics and stream the arrays.
+
+The example uses identity `world_transform` only for an already Z-up world. For other inputs, align both the camera poses and the scan points to the same Z-up world before using this example. If keeping dense predictions in the original world, follow the [transform contract](../../../docs/PLUGINS.md#files-and-coordinates) for both `c2w` and reference vertices.
 
 `scripts/convert.py`
 
@@ -148,7 +152,7 @@ np.savez(out/"predictions.npz", points=world, local_points=local, camera_poses=p
          intrinsics=K, conf=np.where(valid[...,None], 1., -1.).astype("f4"), non_edge=valid)
 ```
 
-In `USAGE.md`, record scan provenance, registration residuals and coverage. The example retains nearest positive Z per pixel and leaves holes. Its binary confidence and non-edge mask assume prefiltered samples. Reject unreliable boundaries in the adapter. For aligned RGB-D, unproject measured Z per pixel in its own frame instead of projecting the merged scan. Convert range to Z first.
+Record scan provenance, registration residuals and coverage alongside the bundle or in the packaged plugin's `USAGE.md`. The example retains nearest positive Z per pixel and leaves holes. Its binary confidence and non-edge mask assume prefiltered samples. Reject unreliable boundaries in the adapter. For aligned RGB-D, unproject measured Z per pixel in its own frame instead of projecting the merged scan. Convert range to Z first.
 
 Point `input.frames` at `NEW_BUNDLE/observations.json`, `input.pi3x` at `NEW_BUNDLE` and `input.reference` at its `reference_samples.npz`. Remove stale camera/video overrides. Test with two points on one ray, a hole and a second pose. Use `fixed_inputs.load_inputs`, `object_context.validate_reference` and `aha3d.reference_inputs.load_reference_bundle`. Check that the nearer point wins, missing depth stays invalid, and reprojected corners align with the photos before using the bundle.
 

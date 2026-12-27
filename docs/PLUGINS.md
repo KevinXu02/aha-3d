@@ -231,7 +231,9 @@ For indexed photos, replace the `input` block with the following example and ski
 
 ### Files and coordinates
 
-Let `N` be the number of views, `W × H` the processed image size and `M` the number of retained point observations. Use the same view order everywhere. Store numeric arrays in C order without pickle. The simplest converter uses the native image size and an identity world transform `T`.
+Let `N` be the number of views, `W × H` the processed image size and `M` the number of retained point observations. Use the same view order everywhere. Store numeric arrays in C order without pickle. If the photos keep their original resolution, the processed and native dimensions match.
+
+**Use identity `world_transform` only for an already Z-up world.** Otherwise choose one rigid transform `T` from the source world to the aligned Z-up world. Apply it to both camera poses (`c2w = T @ camera_pose`) and reference points (in homogeneous coordinates). Store the same `T` in both files. Keep dense world points and poses in the original world as described below. The [converter example](https://github.com/KevinXu02/aha-3d/blob/1.1/.agents/skills/aha3d-plugins/SKILL.md#blueprint-2--laser-scan-or-lidar-converter) assumes pre-aligned input.
 
 | File | What to write |
 | --- | --- |
@@ -250,13 +252,6 @@ Use OpenCV camera axes (right, down, forward), positive focal lengths and zero s
 | `predictions.npz` | Camera-space `local_points[N,H,W,3]`, `points[N,H,W,3]` before `T`, `camera_poses[N,4,4]` with `T @ camera_poses[i] = c2w[i]`, matching `intrinsics[N,3,3]`, confidence logits `conf[N,H,W,1]` and boolean `non_edge[N,H,W]`. |
 
 Valid depth needs finite points, positive camera Z and a finite positive confidence logit. Mark reliable interior pixels in `non_edge`. Leave missing measurements invalid.
-
-### Existing RGB-D manifests
-
-The public [run configuration](CONFIG.md) has no `provided_rgbd` switch. For the public pipeline, convert these captures to the bundle above. If you already use the internal readers, the two formats are distinct.
-
-- **Capture manifest.** Use `schema_version: 1`, `reference_source: "provided_rgbd"`, `registration: "same_camera"` and `camera_convention` of `opencv_z_up` or `arkit`. Set `depth_encoding.unit` to `m` or `mm` and `depth_encoding.type` to `z` or `range`. Each frame carries `rgb`, `depth`, `rgb_size_wh`, `depth_size_wh`, `K_rgb`, `K_depth`, `c2w`, `source_frame` and increasing `timestamp_seconds`.
-- **Dense bundle.** The internal reader also accepts `provided_reference.json` with artifact digests for `geometry.npz` (`valid` and `sensor_confidence` in place of logits), `inputs.npz`, `cameras.json`, `rgb_cameras.json` and `observations.json`.
 
 ## On-demand tools and libraries
 
