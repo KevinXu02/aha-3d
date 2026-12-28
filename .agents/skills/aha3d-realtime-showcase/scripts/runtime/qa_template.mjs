@@ -35,6 +35,114 @@ const server = createServer(async (req, res) => {
 })
 await new Promise((done) => server.listen(0, '127.0.0.1', done))
 const base = 'http://127.0.0.1:' + server.address().port + prefix
+
+const { clips, ir, musicIr, playlists = [], instruments = {} } = cfg.audio
+const tracks = playlists.flatMap(p => p.tracks.map(t => t.url))
+const recordings = [...new Set([...Object.values(clips).flat(), ir, musicIr, ...tracks,
+  ...Object.values(instruments).flat().map(s => s.url)].filter(Boolean))]
+const absolute = url => new URL(url, base).href
+const audioUrls = new Set(recordings.map(absolute)), musicUrls = tracks.map(absolute)
+
+async function checkLights(page, mobile, press) {
+  const rooms = cfg.rooms.filter(r => cfg.fixtures.some(f => f.room === r.id))
+  const row = id => page.locator(`#lightRows [data-room="${id}"]`)
+  const overrides = () => page.evaluate(() => demo.cfg.fixtures.map(f => demo.lights.fixtures[f.id].override))
+  const initial = cfg.fixtures.map(() => null)
+  for (const on of [true, false]) {
+    if (mobile) await press('#torch')
+    else await page.keyboard.press('l')
+    assert.equal(await page.evaluate(() => demo.flash.visible), on)
+    assert.deepEqual(await overrides(), initial)
+  }
+  await press('#menu')
+  assert.equal(await page.locator('#lightRows [role=group]').count(), rooms.length)
+  for (const room of rooms) {
+    const buttons = row(room.id)
+    for (const mode of ['On', 'Off', 'Auto']) {
+      await press(buttons.getByRole('button', { name: mode, exact: true }))
+      assert.deepEqual(await buttons.locator('[aria-pressed=true]').allTextContents(), [mode])
+      // Scrub while the override is in force, including groups with different gains.
+      await page.evaluate(({ room, mode, ratedPower }) => {
+        const { cfg, lights, slider, update } = demo
+        for (const [t, scale] of [[0, 0.24], [0.5, 0.62], [1, 1]]) {
+          slider.value = t
+          for (let i = 0; i < 36; i++) update(0.05)
+          for (const { id, room: owner, gain = 1 } of cfg.fixtures) {
+            const f = lights.fixtures[id]
+            const expected = room !== owner || mode === 'Auto' ? null : mode === 'On' ? ratedPower * gain : 0
+            const power = expected == null ? lights.state.fixturePower(gain) : expected * scale
+            if (f.override !== expected || Math.abs(f.power.value - power) > 1e-6)
+              throw Error(`Room ${room} ${mode} at ${t}, unexpected power on ${id}`)
+          }
+        }
+      }, { room: room.id, mode, ratedPower })
+    }
+  }
+  await press('#sheet form button')
+  const controls = cfg.props.filter(p => p.fixture)
+  const { width, height } = page.viewportSize()
+  for (const { id, fixture } of controls) {
+    const pose = cfg.qa.controls?.[id] ?? cfg.qa.views[fixture]
+    const group = cfg.fixtures.find(f => f.id === fixture)
+    for (const t of [0, 0.5, 1]) {
+      const picked = await page.evaluate(({ pose, fixture, t }) => {
+        const { player, actions, lights, slider, update } = demo
+        player.place(pose.position, pose.yaw, pose.pitch)
+        slider.value = t
+        lights.setMode(fixture, 'Off')
+        for (let i = 0; i < 36; i++) update(0.05)
+        return player.allowed(player.pos) && actions.pick()?.id
+      }, { pose, fixture, t })
+      assert.equal(picked, id, 'Check reachable qa.controls pose for ' + id)
+      if (mobile) await page.touchscreen.tap(width / 2, height / 2)
+      else await page.keyboard.press('f')
+      assert.deepEqual(await overrides(), cfg.fixtures.map(f => f.id === fixture ? ratedPower * (f.gain ?? 1) : null))
+      await page.waitForFunction(() => document.querySelector('#action').textContent.includes('Turn off'))
+      if (mobile) await press('#action')
+      else await page.mouse.click(width / 2, height / 2)
+      assert.deepEqual(await overrides(), cfg.fixtures.map(f => f.id === fixture ? 0 : null))
+    }
+    await press('#menu')
+    const owner = row(group.room)
+    if (cfg.fixtures.filter(f => f.room === group.room).length > 1) {
+      assert(await owner.getByText('Mixed').isVisible())
+      assert.equal(await owner.locator('[aria-pressed=true]').count(), 0)
+    } else assert.equal(await owner.locator('[aria-pressed=true]').textContent(), 'Off')
+    await press('#auto')
+    assert.deepEqual(await overrides(), initial)
+    await press('#sheet form button')
+  }
+  return { rooms: rooms.length, controls: controls.length }
+}
+
+async function checkRecordings(urls) {
+  const { audio, props } = demo.cfg
+  const { clips, ir, musicIr, hums = [] } = audio
+  const loops = new Set(['room_tone', 'exterior_day', 'exterior_night', audio.player?.motor,
+    ...props.map(p => p.loop), ...hums.map(h => h.clip)].flatMap(key => clips[key] ?? []))
+  const context = new OfflineAudioContext(2, 1, 48000)
+  const joins = {}
+  for (const url of urls) {
+    const buffer = await context.decodeAudioData(await (await fetch(url)).arrayBuffer())
+    if ((url === ir || url === musicIr) && buffer.numberOfChannels !== 2) throw Error('Expected stereo IR ' + url)
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+      const pcm = buffer.getChannelData(ch)
+      let energy = 0, maxStep = 0
+      for (let i = 0; i < pcm.length; i++) {
+        energy += pcm[i] * pcm[i]
+        if (i) maxStep = Math.max(maxStep, Math.abs(pcm[i] - pcm[i - 1]))
+      }
+      if (!Number.isFinite(energy) || !energy) throw Error('Invalid or silent recording ' + url)
+      if (loops.has(url)) {
+        const jump = Math.abs(pcm[0] - pcm.at(-1))
+        if (jump > maxStep) throw Error('Loop discontinuity ' + url)
+        joins[url] = Math.max(joins[url] ?? 0, jump)
+      }
+    }
+  }
+  return { decoded: urls.length, joins }
+}
+
 let browser
 try {
   browser = await chromium.launch({
@@ -43,8 +151,7 @@ try {
   })
   for (const mobile of [false, true]) {
     const errors = []
-    const tracks = (cfg.audio.playlists ?? []).flatMap(p => p.tracks).map(({ url }) => new URL(url, base).href)
-    const musicRequests = [], sharedAudio = new URL('../assets/audio/', base).href
+    const audioRequests = [], musicRequests = [], sharedAudio = new URL('../assets/audio/', base).href
     const page = await browser.newPage({
       isMobile: mobile,
       hasTouch: mobile,
@@ -64,7 +171,8 @@ try {
     })
     await page.route('**/*', (route) => {
       const url = route.request().url()
-      if (tracks.includes(url)) musicRequests.push(url)
+      if (audioUrls.has(url) || url.includes('/assets/audio/')) audioRequests.push(url)
+      if (musicUrls.includes(url)) musicRequests.push(url)
       if (!url.startsWith(base) && !url.startsWith(sharedAudio) && /^https?:/.test(url)) {
         fail(url)
         return route.abort()
@@ -95,24 +203,52 @@ try {
       )
       return initial
     })
-    if (mobile) {
-      await page.locator('#torch').tap()
-      assert(await page.locator('#stick').isVisible())
-    } else {
-      await page.mouse.click(0, 0)
-      await page.waitForFunction(() => !!document.pointerLockElement)
+    assert.deepEqual(audioRequests, [], 'Audio requested before gesture')
+    const press = target => {
+      const button = typeof target === 'string' ? page.locator(target) : target
+      return mobile ? button.tap() : button.click()
     }
-    await page.waitForTimeout(300)
-    assert.equal(await page.evaluate(() => demo.player.yaw), yaw)
-    if (!mobile) await page.evaluate(() => document.exitPointerLock())
-    else await page.locator('#torch').tap()
-    await page.waitForFunction(() => demo.sound.state().irLoaded)
+    if (mobile) assert(await page.locator('#stick').isVisible())
+    else {
+      await page.keyboard.down('w')
+      await page.mouse.click(0, 0)
+      await page.waitForFunction(() => document.pointerLockElement === demo.view.gl.domElement)
+      const moving = () => page.evaluate(() => {
+        const { player, update } = demo
+        const { x, z } = player.pos
+        update(0.05)
+        return player.pos.x !== x || player.pos.z !== z
+      })
+      assert(await moving(), 'W lost on lock acquisition')
+      assert.equal(await page.evaluate(() => demo.player.yaw), yaw)
+      await page.evaluate(() => document.exitPointerLock())
+      await page.waitForFunction(() => !document.pointerLockElement)
+      assert(!await moving(), 'Movement continued after unlock')
+      await page.keyboard.up('w')
+      await page.keyboard.down('w')
+      assert(await moving())
+      await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+      assert(!await moving(), 'Movement continued after blur')
+      await page.keyboard.up('w')
+    }
+    await press('#mute')
+    await page.waitForFunction(() => {
+      const s = demo.sound.state()
+      return s.errors.length || (s.irLoaded && s.muted && s.masterGain < 0.001)
+    })
+    assert.deepEqual(await page.evaluate(() => demo.sound.state().errors), [])
+    await press('#mute')
+    await page.waitForFunction(() => {
+      const s = demo.sound.state()
+      return !s.muted && Math.abs(s.masterGain - s.volume) < 0.001
+    })
     assert.deepEqual(musicRequests, [], 'Music requested before playback')
     if (tracks.length) {
-      const press = (id) => mobile ? page.locator(id).tap() : page.locator(id).click()
       await press('#playMusic')
       await page.waitForFunction(() => demo.sound.state().voices.some(v => v.key === 'music' && v.gain > 0))
-      assert.equal(musicRequests[0], tracks[0])
+      assert.equal(musicRequests[0], musicUrls[0])
+      const send = await page.evaluate(() => demo.sound.state().voices.find(v => v.key === 'music').send)
+      assert.equal(send > 0, !!musicIr)
       const pose = () => page.evaluate(() => [demo.player.yaw, demo.player.pitch, demo.input.x, demo.input.z])
       const before = await pose()
       const box = await page.locator('#pillVolume').boundingBox()
@@ -138,8 +274,10 @@ try {
       await press('#playMusic')
       await page.waitForFunction(() => !demo.sound.musicState().playing)
     }
+    const audio = await page.evaluate(checkRecordings, recordings)
+    const lighting = await checkLights(page, mobile, press)
     const [x, , z] = cfg.qa.audio.listener
-    const footstepSend = roomAt(cfg, { x, z }).irSends[0]
+    const footstepSend = cfg.audio.ir ? roomAt(cfg, { x, z }).irSends[0] : 0
     const results = await page.evaluate(async ({ footstepSend, ratedPower }) => {
       const { cfg, player, parts, lights, actions, sound, slider, update, luminance } = demo
       const check = (v, label) => {
@@ -161,42 +299,36 @@ try {
         player.place(v.position, v.yaw, v.pitch)
         slider.value = 1
         const f = lights.fixtures[id]
-        f.override = null
+        lights.setMode(id, 'Auto')
         settle()
         const rated = ratedPower * gain
         check(Math.abs(f.power.value - rated) < 1e-6, 'Evening power ' + id)
-        const controls = cfg.props.filter(p => p.fixture === id)
-        if (!controls.length) controls.push(null)
         check(emitters.length && emitters.every(name => f.bulbs.some(m => m.name === name)), 'Emitter binding ' + id)
         const lit = m => m.isMeshBasicMaterial ? m.color.getHex() > 0 : m.emissiveIntensity > 0
-        for (const control of controls) {
-          const toggle = () => control ? actions.activate(control) : lights.toggle(id)
-          const key = control?.id ?? id
-          deltas[key] = {}
-          f.override = 0
-          for (const [t, scale] of [[0, 0.24], [0.5, 0.62], [1, 1]]) {
-            const label = key + ' at ' + t
-            slider.value = t
-            settle()
-            const off = await measure()
-            toggle()
-            settle()
-            const expected = rated * scale
-            check(Math.abs(f.power.value - expected) < 1e-6 &&
-              Math.abs(f.point.intensity - expected * intensity) < 1e-6, 'Switch power ' + label)
-            check(f.bulbs.every(lit) && Math.abs(f.glow - rated * glow) < 1e-6, 'Emitter ON ' + label)
-            const on = await measure()
-            deltas[key][t] = on - off
-            check(on - off > (v.minimum ?? 0.05), 'No luminance increase ' + label)
-            toggle()
-            // Sample the emitter change before GI and point lights fade.
-            lights.update(t, 0)
-            check(!f.bulbs.some(lit) && on > luminance(), 'Emitter OFF or obscured ' + label)
-            settle()
-            check(f.power.value === 0 && f.point.intensity === 0, 'Switch OFF ' + label)
-          }
+        deltas[id] = {}
+        lights.setMode(id, 'Off')
+        for (const [t, scale] of [[0, 0.24], [0.5, 0.62], [1, 1]]) {
+          const label = id + ' at ' + t
+          slider.value = t
+          settle()
+          const off = await measure()
+          lights.toggle(id)
+          settle()
+          const expected = rated * scale
+          check(Math.abs(f.power.value - expected) < 1e-6 &&
+            Math.abs(f.point.intensity - expected * intensity) < 1e-6, 'Switch power ' + label)
+          check(f.bulbs.every(lit) && Math.abs(f.glow - rated * glow) < 1e-6, 'Emitter ON ' + label)
+          const on = await measure()
+          deltas[id][t] = on - off
+          check(on - off > (v.minimum ?? 0.05), 'No luminance increase ' + label)
+          lights.toggle(id)
+          // Sample the emitter change before GI and point lights fade.
+          lights.update(t, 0)
+          check(!f.bulbs.some(lit) && on > luminance(), 'Emitter OFF or obscured ' + label)
+          settle()
+          check(f.power.value === 0 && f.point.intensity === 0, 'Switch OFF ' + label)
         }
-        f.override = null
+        lights.setMode(id, 'Auto')
       }
       const motion = {}
       for (const [id, v] of Object.entries(cfg.qa.motion ?? {})) {
@@ -234,7 +366,7 @@ try {
       }
       const daytime = {}, sunset = {}, evening = {}
       const fixtures = Object.values(lights.fixtures)
-      for (const f of fixtures) f.override = null
+      for (const { id } of cfg.fixtures) lights.setMode(id, 'Auto')
       function capture(t, shadow) {
         slider.value = t
         settle()
@@ -349,7 +481,7 @@ try {
       check(gl.getError() === gl.NO_ERROR, 'WebGL error')
       return { deltas, motion, closed, open, daytime, sunset, evening, spread }
     }, { footstepSend, ratedPower })
-    console.dir({ mobile, graphics, initialMusicRequests: 0, ...results }, { depth: null })
+    console.dir({ mobile, graphics, initialAudioRequests: 0, audio, lighting, ...results }, { depth: null })
     if (process.argv[3])
       await page.screenshot({ path: resolve(process.argv[3], mobile ? 'mobile.png' : 'desktop.png') })
     assert.deepEqual(errors, [])

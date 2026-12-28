@@ -1,31 +1,11 @@
-"""Master a local recording or synthesize a stereo impulse response."""
+"""Master a local recording with FFmpeg."""
 
 import argparse
 import json
 import math
 from pathlib import Path
-import random
 import re
-import struct
 import subprocess
-import wave
-
-
-def impulse(output, rt60):
-    rate = 48000
-    count = round(rate * rt60)
-    if count <= 0:
-        raise ValueError("RT60 must be positive")
-    rng = random.Random(0)
-    pcm = bytearray(count * 4)
-    for index in range(count):
-        peak = 30000 * 10 ** (-3 * index / count)
-        struct.pack_into("<hh", pcm, index * 4, round(rng.uniform(-peak, peak)),
-                         round(rng.uniform(-peak, peak)))
-    with wave.open(str(output), "wb") as wav:
-        wav.setparams((2, 2, rate, count, "NONE", "PCM"))
-        wav.writeframes(pcm)
-    return {"rt60": rt60, "channels": 2, "sample_rate": rate}
 
 
 def master(args):
@@ -71,23 +51,18 @@ def master(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="operation")
+    commands = parser.add_subparsers(required=True)
     track = commands.add_parser("master", help="Two-pass normalization and transcoding")
     track.add_argument("input", type=Path)
     track.add_argument("output", type=Path, help="New .mp3, .opus or .wav file")
     track.add_argument("--mono", action="store_true", help="Downmix for point sources")
     track.add_argument("--loop", action="store_true", help="Crossfade a bed longer than 0.75 s")
     track.add_argument("--lufs", type=float, default=-17.5)
-    ir = commands.add_parser("ir", help="Generate a 48 kHz stereo WAV")
-    ir.add_argument("output", type=Path)
-    ir.add_argument("--rt60", type=float, default=0.3, help="Decay time in seconds")
     args = parser.parse_args()
-    if not args.operation:
-        parser.error("Choose master or ir")
     if args.output.exists():
         parser.error(f"Output already exists: {args.output}")
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    stats = impulse(args.output, args.rt60) if args.operation == "ir" else master(args)
+    stats = master(args)
     print(json.dumps({"output": str(args.output), **stats}))
 
 

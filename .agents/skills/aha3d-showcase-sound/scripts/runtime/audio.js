@@ -84,18 +84,15 @@ export function audio(cfg, parts, isTouchDevice) {
     return buffers.get(url)
   }
 
-  function impulse(convolver, url, seconds) {
-    if (url) {
-      load(url).then((b) => { if (b) convolver.buffer = b })
-      return
-    }
-    const ir = ctx.createBuffer(2, Math.ceil(ctx.sampleRate * seconds), ctx.sampleRate)
-    for (let ch = 0; ch < 2; ch++) {
-      const data = ir.getChannelData(ch)
-      for (let i = 0; i < data.length; i++)
-        data[i] = (Math.random() * 2 - 1) * Math.exp(-6.908 * i / data.length)
-    }
-    convolver.buffer = ir
+  function impulse(url, output) {
+    const convolver = ctx.createConvolver()
+    convolver.connect(output)
+    load(url).then((buffer) => {
+      if (!buffer) return
+      if (buffer.numberOfChannels !== 2) errors.push(url + ': expected a stereo impulse response')
+      else convolver.buffer = buffer
+    })
+    return convolver
   }
 
   function recover() {
@@ -135,23 +132,23 @@ export function audio(cfg, parts, isTouchDevice) {
       ambienceGain.connect(master)
       meter = ctx.createAnalyser()
       master.connect(meter).connect(ctx.destination)
-      reverb = ctx.createConvolver()
-      reverb.connect(master)
-      contactFilter = ctx.createBiquadFilter()
-      contactFilter.type = 'lowpass'
-      contactFilter.frequency.value = 4500
-      contactFilter.connect(reverb)
-      musicReverb = ctx.createConvolver()
-      musicReverb.connect(musicGain)
-      delay = ctx.createDelay(0.1)
-      delay.delayTime.value = 0.018
-      const warmth = ctx.createBiquadFilter()
-      warmth.type = 'highshelf'
-      warmth.frequency.value = 3800
-      warmth.gain.value = -3
-      delay.connect(warmth).connect(musicReverb)
-      impulse(musicReverb, musicIr, 1.05)
-      impulse(reverb, ir, 0.3)
+      if (ir) {
+        reverb = impulse(ir, master)
+        contactFilter = ctx.createBiquadFilter()
+        contactFilter.type = 'lowpass'
+        contactFilter.frequency.value = 4500
+        contactFilter.connect(reverb)
+      }
+      if (musicIr) {
+        musicReverb = impulse(musicIr, musicGain)
+        delay = ctx.createDelay(0.1)
+        delay.delayTime.value = 0.018
+        const warmth = ctx.createBiquadFilter()
+        warmth.type = 'highshelf'
+        warmth.frequency.value = 3800
+        warmth.gain.value = -3
+        delay.connect(warmth).connect(musicReverb)
+      }
       for (const [key, urls] of Object.entries(clips))
         urls.forEach((url, i) => load(url, i < 2 && ['hard', 'soft'].includes(key)))
       ambience()
@@ -194,7 +191,7 @@ export function audio(cfg, parts, isTouchDevice) {
         high = 22
       } else if (hops === 1) low = 1050 + 7150 * through
       const wet = 0.105 + 0.055 * far + 0.06 * (1 - gain)
-      send.gain.setTargetAtTime(wet, now, 0.08)
+      send?.gain.setTargetAtTime(wet, now, 0.08)
     }
     if (start && v.sample) {
       lp.frequency.value = low
@@ -223,7 +220,7 @@ export function audio(cfg, parts, isTouchDevice) {
     const buffer = await load(url, true, options.signal)
     if (!buffer || (options.id != null && options.id !== revision)) return
     const source = ctx.createBufferSource(), lp = ctx.createBiquadFilter(), hp = ctx.createBiquadFilter()
-    const pan = ctx.createPanner(), level = ctx.createGain(), send = ctx.createGain()
+    const pan = ctx.createPanner(), level = ctx.createGain()
     source.buffer = buffer
     source.loop = loop
     if (foot) source.playbackRate.value = 0.96 + 0.08 * Math.random()
@@ -237,7 +234,6 @@ export function audio(cfg, parts, isTouchDevice) {
     pan.refDistance = options.detail ? 0.35 : 1.1
     pan.rolloffFactor = options.music ? 0.62 : 1.3
     const contact = !options.window && !options.detail && !options.music && !sample
-    send.gain.value = contact ? irSends[foot ? 0 : 1] : options.detail ? 0.04 : sample ? 0.17 : 0.105
     level.gain.value = loop || options.music ? 0 : volume
     const trim = ctx.createGain()
     trim.gain.value = options.window ? 0 : 1
@@ -254,15 +250,20 @@ export function audio(cfg, parts, isTouchDevice) {
     } else source.connect(trim)
     trim.connect(hp).connect(lp).connect(level).connect(pan)
     pan.connect(options.window ? ambienceGain : options.music ? musicGain : master)
-    if (options.music) level.connect(send).connect(delay)
-    else if (!options.window) pan.connect(send).connect(contact ? contactFilter : reverb)
+    const wet = options.window ? null : options.music ? delay : contact ? contactFilter : reverb
+    let send
+    if (wet) {
+      send = (options.music ? level : pan).connect(ctx.createGain())
+      send.gain.value = contact ? irSends[foot ? 0 : 1] : options.detail ? 0.04 : sample ? 0.17 : 0.105
+      send.connect(wet)
+    }
     const v = { ...options, contact, trim, source, pan, lp, hp, level, group, anchor, foot, volume, key, send, started: ctx.currentTime }
     spatial(v, true)
     voices.add(v)
     source.onended = () => {
       voices.delete(v)
       pan.disconnect()
-      send.disconnect()
+      send?.disconnect()
       if (music === v) {
         music = null
         onMusicControl('next')
@@ -461,7 +462,7 @@ export function audio(cfg, parts, isTouchDevice) {
     if (currentRoom && current !== room) {
       irSends = currentRoom.irSends
       for (const v of voices)
-        if (v.contact) v.send.gain.setTargetAtTime(irSends[v.foot ? 0 : 1], ctx.currentTime, 0.08)
+        if (v.contact) v.send?.gain.setTargetAtTime(irSends[v.foot ? 0 : 1], ctx.currentTime, 0.08)
     }
     if (current !== room || parts.size !== partCount) {
       room = current
@@ -503,13 +504,14 @@ export function audio(cfg, parts, isTouchDevice) {
     meter?.getFloatTimeDomainData(data)
     return {
       ...musicState(), musicGain: musicGain?.gain.value ?? 0,
-      irLoaded: !!reverb?.buffer && !!musicReverb?.buffer, errors, context: ctx?.state ?? 'inactive',
+      irLoaded: ctx?.state === 'running' && (!ir || !!reverb?.buffer) && (!musicIr || !!musicReverb?.buffer),
+      errors, context: ctx?.state ?? 'inactive',
       masterGain: master?.gain.value ?? (muted ? 0 : masterLevel),
       rms: Math.sqrt(data.reduce((s, x) => s + x * x, 0) / data.length),
       voices: [...voices].map((v) => ({
         low: v.lp.frequency.value, high: v.hp.frequency.value,
         position: ['X', 'Y', 'Z'].map((k) => v.pan['position' + k].value),
-        gain: v.level.gain.value * (v.window ? v.trim.gain.value : 1), send: v.window ? 0 : v.send.gain.value,
+        gain: v.level.gain.value * (v.window ? v.trim.gain.value : 1), send: v.send?.gain.value ?? 0,
         foot: v.foot, key: v.key,
         ...(v.sample && { midi: v.midi, sample: v.sample.url, rate: v.source.playbackRate.value }),
       })),

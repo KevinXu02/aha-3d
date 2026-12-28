@@ -1,3 +1,46 @@
+export function roomLights(get, cfg, lights) {
+  const rows = get('lightRows')
+  const refresh = []
+  function apply(fixtures, mode) {
+    for (const f of fixtures) lights.setMode(f.id, mode)
+    sync()
+  }
+  function sync() {
+    for (const update of refresh) update()
+  }
+  for (const room of cfg.rooms) {
+    const fixtures = cfg.fixtures.filter(f => f.room === room.id)
+    if (!fixtures.length) continue
+    const row = document.createElement('div')
+    const label = document.createElement('span'), mixed = document.createElement('small')
+    label.textContent = room.label ?? room.id.replace(/[_-]/g, ' ').replace(/^./, c => c.toUpperCase())
+    row.setAttribute('role', 'group')
+    row.setAttribute('aria-label', label.textContent)
+    row.dataset.room = room.id
+    mixed.textContent = 'Mixed'
+    label.append(mixed)
+    row.append(label)
+    const buttons = ['On', 'Off', 'Auto'].map(mode => {
+      const button = document.createElement('button')
+      button.textContent = mode
+      button.onclick = () => apply(fixtures, mode)
+      row.append(button)
+      return button
+    })
+    rows.append(row)
+    refresh.push(() => {
+      const mode = lights.mode(fixtures[0].id)
+      mixed.hidden = fixtures.every(f => lights.mode(f.id) === mode)
+      for (const button of buttons)
+        button.setAttribute('aria-pressed', String(mixed.hidden && button.textContent === mode))
+    })
+  }
+  get('roomLights').hidden = !refresh.length
+  get('auto').onclick = () => apply(cfg.fixtures, 'Auto')
+  get('menu').addEventListener('click', sync)
+  sync()
+}
+
 export function hud(cfg, view, sound, flash) {
   const get = (id) => document.getElementById(id)
   const sheet = get('sheet'), quality = get('quality')
@@ -26,7 +69,10 @@ export function hud(cfg, view, sound, flash) {
   for (const key of ['gtao', 'bloom'])
     get(key).onchange = (e) => (view.settings[key] = e.target.checked)
   get('mute').onclick = () => sound.onMute()
-  get('torch').onclick = () => (flash.visible = !flash.visible)
+  get('torch').onclick = () => {
+    flash.visible = !flash.visible
+    get('torch').setAttribute('aria-pressed', String(flash.visible))
+  }
 
   const transport = get('nowPlaying'), drawer = get('playlist'), trigger = get('playlistToggle')
   const tape = get('tape'), picker = get('picker')

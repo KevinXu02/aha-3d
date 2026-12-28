@@ -84,8 +84,8 @@ export function walk(canvas, camera, cfg, parts, onStep, onInteract, resident) {
   }
   document.addEventListener('pointerlockchange', () => {
     skipMoves = 2
-    keys.clear()
     if (document.pointerLockElement === canvas) canvas.focus()
+    else keys.clear()
   })
   document.addEventListener('mousemove', (e) => {
     if (document.pointerLockElement !== canvas) return

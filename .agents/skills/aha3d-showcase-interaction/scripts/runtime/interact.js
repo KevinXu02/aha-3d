@@ -26,7 +26,8 @@ export function interactions(canvas, scene, camera, cfg, parts, lights, walk, ev
       for (const n of nodes) group.attach(n)
       group.userData.action = p
       group.updateMatrixWorld(true)
-      const animated = !['inspect', 'tape', 'key'].includes(p.kind) && (p.kind !== 'player' || !!p.speed)
+      const animated = p.kind === 'switch' ? p.angle != null || !!p.displacement :
+        !['inspect', 'tape', 'key'].includes(p.kind) && (p.kind !== 'player' || !!p.speed)
       picker.add(group, animated)
       if (!animated) {
         parts.set(p.id, { p, group })
@@ -72,8 +73,10 @@ export function interactions(canvas, scene, camera, cfg, parts, lights, walk, ev
     if (p.eye) return walk.sit(p)
     if (p.rooms?.some((id) => !resident.has(id))) return
     if (p.kind === 'player') return events.onMusicControl('toggle')
-    if (p.fixture) lights.toggle(p.fixture)
-    else q.target = 1 - q.target
+    if (p.fixture) {
+      lights.toggle(p.fixture)
+      q.target = Number(lights.isOn(p.fixture))
+    } else q.target = 1 - q.target
     events.onInteract(!q.target && p.closeClip ? p.closeClip : p.clip, q.group, p)
   }
   function update(dt) {
@@ -83,7 +86,7 @@ export function interactions(canvas, scene, camera, cfg, parts, lights, walk, ev
       if (!q.axis) continue
       if (p.kind === 'player') q.target = Number(events.musicState().playing)
       const prev = q.value
-      if (p.fixture) q.target = lights.fixtures[p.fixture].power.value
+      if (p.fixture) q.target = Number(lights.isOn(p.fixture))
       if (p.kind === 'motor' || p.kind === 'player') {
         q.velocity = T.MathUtils.damp(q.velocity, q.target * p.speed, q.target ? 3 : 1.5, dt)
         if (Math.abs(q.velocity) < 0.001 && !q.target) q.velocity = 0
