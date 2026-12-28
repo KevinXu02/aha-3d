@@ -74,6 +74,21 @@ class Mesh:
     def tree(self):
         return BVHTree.FromPolygons(self.v.tolist(), self.f.tolist(), all_triangles=True)
 
+    @cached_property
+    def slab(self):
+        # Measure between broad parallel faces, even when a pull is welded
+        # to the panel. Ignore bevels and small end caps.
+        t = self.v[self.f]
+        normals = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+        area = np.linalg.norm(normals, axis=1)
+        i = area.argmax()
+        n = normals[i] / max(area[i], 1e-15)
+        parallel = (area >= .1 * area[i]) & (abs(normals @ n) >= .9999 * area)
+        gaps = abs((t[parallel].mean(1) - t[i].mean(0)) @ n)
+        # A single sheet has no measurable face pair.
+        thickness = gaps[gaps > .0001].min(initial=math.inf)
+        return area[i], n, thickness
+
 
 class Obstacles:
     """Broad phase shared by sweep tests and cabinet rays."""
@@ -158,7 +173,7 @@ def motion(p, t):
 
 
 class Sweep:
-    def __init__(self, p, parts):
+    def __init__(self, p, parts, fixed):
         self.p = p
         vertices, faces, front, exterior = [], [], [], []
         offset = 0
@@ -172,22 +187,42 @@ class Sweep:
             offset += len(v)
         self.v = np.concatenate(vertices)
         self.f = np.concatenate(faces)
+        # Explicit front metadata takes precedence over inferred exterior faces.
         self.front = np.concatenate(front or exterior or faces)
         # Bound point travel by the translation or the outermost hinge arc.
-        # Resolve thin panels in their own axes, including yawed leaves.
+        rest = Mesh(self.v, self.f)
         axes = np.linalg.eigh(np.cov(self.v.T))[1]
         thickness = np.ptp(self.v @ axes, axis=0).min()
+        slabs = [part.slab for part in rest.components]
+        dominant = .1 * max(area for area, _, _ in slabs)
         if 'displacement' in p:
-            travel = np.linalg.norm(p['displacement'])
+            delta = np.array(xyz(p['displacement']))
+            travel = np.linalg.norm(delta)
+            direction = delta / max(travel, 1e-15)
+            lo = rest.lo + np.minimum(delta, 0)
+            hi = rest.hi + np.maximum(delta, 0)
+            for k in np.flatnonzero(intersects(lo, hi, fixed.lo, fixed.hi)):
+                slabs.append(fixed.parts[k][1].slab)
         else:
+            direction = None
             axis = xyz(p.get('axis', [0, 1, 0]))
             radius = np.linalg.norm(np.cross(self.v - xyz(p['pivot']), axis), axis=1).max()
             travel = radius * abs(p['angle'])
+        # Only normal motion crosses a slab. Use the full arc bound for
+        # hinges and ignore small fittings relative to the moving panels.
+        for area, n, width in slabs:
+            speed = 1 if direction is None else abs(n @ direction)
+            if area >= dominant and speed > 0:
+                thickness = min(thickness, width / speed)
+        self.travel = travel
         self.steps = max(MIN_STEPS, math.ceil(travel / max(.5 * thickness, .001)))
-        self.poses = {}
+        self.poses = {0: rest}
         count = self.steps + 1 if travel else 1
-        self.matrices = [np.array(motion(p, i / self.steps)) for i in range(count)]
-        self.bounds = np.array([(v.min(0), v.max(0)) for v in map(self.points, self.matrices)])
+        self.matrices = np.array([motion(p, i / self.steps) for i in range(count)])
+        if 'displacement' in p:
+            self.bounds = np.array([rest.lo, rest.hi]) + self.matrices[:, None, :3, 3]
+        else:
+            self.bounds = np.array([(v.min(0), v.max(0)) for v in map(self.points, self.matrices)])
         self.lo = self.bounds[:, 0].min(0)
         self.hi = self.bounds[:, 1].max(0)
 
@@ -195,6 +230,9 @@ class Sweep:
         return self.v @ m[:3, :3].T + m[:3, 3]
 
     def projections(self, axes):
+        if 'displacement' in self.p:
+            v = self.v @ axes
+            return np.array([v.min(0), v.max(0)]) + (self.matrices[:, :3, 3] @ axes)[:, None]
         points = (self.points(m) @ axes for m in self.matrices)
         return np.array([(v.min(0), v.max(0)) for v in points])
 
@@ -202,6 +240,12 @@ class Sweep:
         if i not in self.poses:
             self.poses[i] = Mesh(self.points(self.matrices[i]), self.f)
         return self.poses[i]
+
+    def separates(self, other):
+        # A shallow seat must clear within 3 mm, independent of step size.
+        t = min(1., 2 * SEATING / self.travel)
+        probe = Mesh(self.points(np.array(motion(self.p, t))), self.f)
+        return not probe.tree.overlap(other.tree)
 
 
 def crossing_depth(x, y):
@@ -242,6 +286,7 @@ def check_contacts(s, other, indices, warnings, name):
     support = {}
     contact = None
     deep_mount = False
+    separating = False
     hinge = 'angle' in s.p and isinstance(other, Mesh)
     if hinge:
         axis = np.array(xyz(s.p.get('axis', [0, 1, 0])))
@@ -267,17 +312,30 @@ def check_contacts(s, other, indices, warnings, name):
         through = (margin > 1e-5) & (depth > 1e-5)
         if not (i or j):
             deep = ((margin > SEATING) & (depth > SEATING)).any()
-            if deep or (not through.any() and aligned_overlap(a, b)):
+            # Shallow edge crossings can coexist with deep solid overlap.
+            if deep or any(aligned_overlap(u, v) for u in a.components for v in b.components):
                 if not hinge:
                     return 0, 0
                 # A hinge pin or supporting rail must stay mounted throughout.
                 deep_mount = True
+            elif through.any():
+                separating = ((not s.travel or s.separates(b))
+                              and (j is None or not other.travel or other.separates(a)))
+                if not separating and not hinge:
+                    return 0, 0
             seated.update(faces.ravel())
             for face, distance in zip(faces, margin):
                 if distance <= .01:
                     for v in face:
                         support[v] = max(distance, support.get(v, 0.))
             continue
+        if separating and through.any():
+            distance = i * s.travel / s.steps
+            if j:
+                distance += j * other.travel / other.steps
+            if (distance < 2 * SEATING and np.minimum(depth, margin).max() <= SEATING
+                    and all(v in seated for v in faces[through].ravel())):
+                continue
         # An isolated tangency is inconclusive. Repeated new contact on
         # adjacent samples means zero clearance, even for coplanar faces.
         if not through.any():
@@ -359,39 +417,43 @@ def front_planes(s):
         fitted = np.linalg.svd(group - center, full_matrices=False)[2][-1]
         for outward in (fitted, -fitted):
             offsets = (s.v - center) @ outward
-            if offsets.max() > .10 or offsets.max() > -offsets.min():
+            if offsets.max() > -offsets.min():
                 continue
-            pull = s.v[offsets > .005]
-            handle = (len(pull) and np.ptp(pull @ side) < .95 * width
-                      and np.ptp(pull[:, 2]) < .95 * height)
-            coverage = w * z / (width * height)
-            candidates.append((int(handle) + coverage, outward, center @ outward))
-    if not candidates:
-        return []
-    score, n, h = max(candidates, key=lambda c: c[0])
-    tied = [c for c in candidates if score - c[0] <= .05]
-    if any(abs(n @ other) < .999 for _, other, _ in tied):
-        return []  # No unique front axis.
-    # A packed, handleless tray can have indistinguishable front and rear
-    # panels. Test both signs against the cabinet shell.
-    opposite = [c for c in tied if n @ c[1] < 0]
-    if opposite:
-        _, rear, offset = max(opposite, key=lambda c: c[0])
-        return [(n, h), (rear, offset)]
-    return [(n, h)]
+            # Look at the tip of the projection beyond any raised trim.
+            # A full panel projecting past its inner face is not a pull.
+            pull = s.v[offsets > max(.005, .5 * offsets.max())]
+            handle = False
+            if len(pull):
+                spans = np.ptp(pull @ side) / width, np.ptp(pull[:, 2]) / height
+                handle = max(spans) < .95 and min(spans) < .5
+            candidates.append((handle, offsets.max(), w * z, outward, center @ outward))
+    # Both faces of a panel can see the same pull. Keep the outer face
+    # in each direction, including full-height sides for the enclosure test.
+    planes = []
+    for handle, _, span, n, h in sorted(candidates, key=lambda c: (not c[0], c[1])):
+        if not any(n @ other > .999 for _, _, other, _ in planes):
+            planes.append((handle, span, n, h))
+    return planes
 
 
-def tray_and_cavity(s, fixed, n, h):
+def tray_and_cavity(s, fixed, n, h, compare_fronts):
     x = np.cross(UP, n)
     depth = h - min(s.v @ n)
     width, height = np.ptp(s.v @ x), np.ptp(s.v[:, 2])
-    if depth < .06:
-        return False, False, depth
 
     def mid(v):
         return (v.min() + v.max()) / 2
 
     center = h * n + mid(s.v @ x) * x + mid(s.v[:, 2]) * UP
+
+    def clearance(direction):
+        return sorted(fixed.ray(center + a * width * x, direction) for a in (-.25, 0, .25))[1]
+
+    # The rear and sides face nearby walls, the front faces open space.
+    outside = clearance(n) if compare_fronts else 0.
+    if depth < .06:
+        return False, False, depth, outside
+
     # Sample the interior footprint, excluding the front and rim. Horizontal
     # strips under the side walls alone must not count as a floor.
     tray = s.pose(0).tree
@@ -404,18 +466,18 @@ def tray_and_cavity(s, fixed, n, h):
             if normal is not None and abs(normal.z) > .95:
                 covered += 1
     if covered < .6 * grid.size ** 2:
-        return False, False, depth
+        return False, False, depth, outside
 
     # Measure the actual back, then check side and floor coverage along
     # that depth. A distant room wall alone cannot establish a cavity.
-    back = sorted(fixed.ray(center + a * width * x, -n) for a in (-.25, 0, .25))[1]
+    back = clearance(-n)
     if not math.isfinite(back) or back < depth - .005:
-        return False, True, depth
+        return False, True, depth, outside
     for direction, span in ((-x, width), (x, width), (-UP, height)):
         hits = [fixed.ray(center - a * back * n, direction) for a in (.25, .5, .75)]
         if sum(d <= span / 2 + 1.5 * depth for d in hits) < 2:
-            return False, True, depth
-    return True, True, depth
+            return False, True, depth, outside
+    return True, True, depth, outside
 
 
 def slide(s, fixed, errors):
@@ -438,10 +500,13 @@ def slide(s, fixed, errors):
         errors.append(dict(id=key, code='MISSING_TRAY' if thickness < .06 else 'FRONT_UNRESOLVED'))
         return
     options = []
-    for n, h in planes:
-        cavity, tray, depth = tray_and_cavity(s, fixed, n, h)
-        options.append((cavity, tray, n @ delta, depth, n))
-    cavity, tray, _, depth, n = max(options, key=lambda item: item[:3])
+    for handle, face_span, n, h in planes:
+        cavity, tray, depth, outside = tray_and_cavity(s, fixed, n, h, len(planes) > 1)
+        # Orient independently of the displacement being audited. Use the
+        # actual span only as a tie-breaker (e.g. a bare panel vs its edge).
+        rank = (handle, cavity, outside, face_span)
+        options.append((rank, cavity, tray, depth, n))
+    _, cavity, tray, depth, n = max(options, key=lambda item: item[0])
     if .05 < travel < .2 * depth:
         errors.append(dict(id=key, code='TRIVIAL_SLIDE', travel_m=travel))
     if not tray:
@@ -504,7 +569,7 @@ def audit(cfg, mode='auto'):
                 valid = p['parentJoint'] == mate['id'] and 'parentJoint' not in mate
             diagnostics = warnings if valid else errors
             diagnostics.append(dict(id=key, code='UNSUPPORTED_DEPENDENCY', motion='independent'))
-        sweep = Sweep(p, moving[key])
+        sweep = Sweep(p, moving[key], fixed)
         sweeps.append(sweep)
         result['samples'] = max(result['samples'], sweep.steps + 1)
 
