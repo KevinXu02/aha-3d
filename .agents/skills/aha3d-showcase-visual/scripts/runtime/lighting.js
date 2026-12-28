@@ -44,14 +44,37 @@ function fixtureArray(layers, textures) {
   return map
 }
 
+// Use the same linear sources for metal, glass and detached diffuse receivers.
+const dualProbe = `
+vec4 probeLight(sampler2D dayMap,sampler2D lampMap,float power,vec3 ray,float roughness){
+ vec3 color=tint*textureCubeUV(dayMap,ray,roughness).rgb;
+ if(power>0.) color+=power*textureCubeUV(lampMap,ray,roughness).rgb;
+ return vec4(color,1.);
+}
+`
+function environment(dual, specular) {
+  let chunk = T.ShaderChunk.envmap_physical_pars_fragment
+  if (specular) chunk = chunk
+    .replace('vec4 envMapColor = textureCubeUV( envMap, envMapRotation * reflectVec, roughness );', specular)
+    .replace('return envMapColor.rgb * envMapIntensity;', 'return result*envMapIntensity;')
+  return dual ? chunk.replaceAll('textureCubeUV( envMap,', 'probeLight(envMap,envMapLamp,envMapPower,') : chunk
+}
+
 // Screen-space transmission triggers another opaque scene capture in r180.
-function thinGlass(source, probe) {
+function thinGlass(source, probe, uniforms) {
   const m = new T.MeshStandardMaterial({
     name: source.name, color: source.color, roughness: source.roughness ?? 0.12,
-    envMap: probe, side: T.DoubleSide, transparent: true, forceSinglePass: true,
+    envMap: probe?.map ?? null, side: T.DoubleSide, transparent: true, forceSinglePass: true,
     opacity: 0.075, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
   })
+  m.customProgramCacheKey = () => 'glass/' + !!probe?.fixture
   m.onBeforeCompile = shader => {
+    if (probe?.fixture) {
+      const { tint, envMapLamp, envMapPower } = uniforms
+      Object.assign(shader.uniforms, { tint, envMapLamp, envMapPower })
+      shader.fragmentShader = shader.fragmentShader.replace('#include <envmap_physical_pars_fragment>',
+        'uniform vec3 tint; uniform sampler2D envMapLamp; uniform float envMapPower;\n' + dualProbe + environment(true))
+    }
     shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', `
       float facing=clamp(abs(dot(normal,normalize(vViewPosition))),0.,1.);
       diffuseColor.a=mix(opacity,1.,pow(1.-facing,5.));
@@ -67,15 +90,21 @@ export async function lighting(scene, view, cfg, parts, visibility) {
   for (const r of cfg.rooms) {
     const path = 'assets/' + r.id
     const box = await (await fetch(path + '.json')).json()
-    const hdr = await new HDRLoader().loadAsync(path + '.hdr')
-    view.fitProbe(hdr)
+    async function capture(suffix) {
+      const hdr = await new HDRLoader().loadAsync(path + suffix + '.hdr')
+      view.fitProbe(hdr)
+      const map = pm.fromEquirectangular(hdr).texture
+      countProbe(map)
+      hdr.dispose()
+      return map
+    }
     probes[r.id] = {
-      map: pm.fromEquirectangular(hdr).texture,
+      map: await capture(''),
+      fixture: r.probeFixture && await capture('-fixture'),
+      source: r.probeFixture,
       bounds: new T.Box3(vec(box.min), vec(box.max)),
       args: [box.min, box.max, box.center].map(literal).join(','),
     }
-    countProbe(probes[r.id].map)
-    hdr.dispose()
   }
   pm.dispose()
   const sun = new T.DirectionalLight()
@@ -103,9 +132,24 @@ export async function lighting(scene, view, cfg, parts, visibility) {
     scene.add(point)
     fixtures[f.id] = { f, point, power: uniform(0), glow: 0, override: null, bulbs: [] }
   }
-  // Share one displacement across every primitive of a prop, including hinged parts.
+  const weights = [], materials = []
+  function travel(open) {
+    const u = uniform(0), owners = Object.entries(open)
+    weights.push(() => {
+      u.value = 0
+      for (const [id, amount] of owners)
+        u.value = Math.max(u.value, Math.min(1, (parts.get(id)?.value ?? 0) / amount))
+    })
+    return u
+  }
   const lifts = new Map()
-  for (const p of cfg.props.filter(p => p.dynamicLift)) {
+  for (const p of cfg.props) {
+    if ((p.angle != null || p.displacement) && !p.fixture && !['motor', 'player'].includes(p.kind)) {
+      lifts.set(p.id, { id: p.id, travel: travel({ [p.id]: 1 }) })
+      continue
+    }
+    if (!p.dynamicLift) continue
+    // Freely detached props have no normalized endpoint.
     const pivot = vec(p.pivot), uDynamicLift = uniform(0)
     let radius
     function updateLift() {
@@ -121,7 +165,6 @@ export async function lighting(scene, view, cfg, parts, visibility) {
     }
     lifts.set(p.id, { uDynamicLift, updateLift })
   }
-  const weights = [], materials = []
   const rich = () => view.quality.current.name === 'High' || view.quality.current.name === 'Ultra'
   let high = rich()
   const sky = uniform(new T.Color())
@@ -152,41 +195,33 @@ export async function lighting(scene, view, cfg, parts, visibility) {
       }`,
   })
   const panes = []
-  let alternate, useAlternate = false
-  async function setExterior(enabled) {
-    if (!cfg.exterior) return
-    useAlternate = enabled
-    if (enabled && !alternate) {
-      alternate = view.loader.loadAsync(cfg.exterior).then(({ scene: model }) => {
-        scene.add(model)
-        model.userData.exterior = true
-        model.traverse(node => {
-          node.layers.set(1)
-          if (node.material?.transmission > 0) node.material = thinGlass(node.material, null)
-        })
-        visibility.registerExterior(model)
-        return model
-      })
-    }
-    const model = await alternate
-    if (model) model.visible = useAlternate
-    for (const pane of panes) pane.visible = !useAlternate
+  const alternate = cfg.exterior && (await view.loader.loadAsync(cfg.exterior)).scene
+  if (alternate) {
+    scene.add(alternate)
+    alternate.userData.exterior = true
+    alternate.traverse(node => {
+      node.layers.set(1)
+      if (node.material?.transmission > 0) node.material = thinGlass(node.material)
+    })
+    visibility.registerExterior(alternate)
   }
-  if (cfg.exterior) addEventListener('keydown', e => {
+  function setExterior(enabled) {
+    if (!alternate) return
+    alternate.visible = enabled
+    for (const pane of panes) pane.visible = !enabled
+  }
+  if (alternate) addEventListener('keydown', e => {
     if (e.code !== 'KeyX' || e.repeat || e.ctrlKey || e.altKey || e.metaKey ||
         document.querySelector('dialog[open]') || e.target.matches?.('input,textarea,select,[contenteditable]')) return
-    setExterior(!useAlternate).catch(error => {
-      alternate = null
-      useAlternate = false
-      console.error(error)
-    })
+    setExterior(!alternate.visible)
   })
   async function patch(room, root) {
     const textures = new Map(), arrays = []
-    await bindAtlas(room, root, room.id, textures, arrays)
+    const liners = (room.enclosures ?? []).map(e => ({ travel: travel(e.open) }))
+    await bindAtlas(room, root, room.id, textures, arrays, liners)
     for (const pack of room.propPacks ?? []) {
       const model = await view.lod.load(room, pack.id)
-      await bindAtlas(room, model, pack.id, textures, arrays)
+      await bindAtlas(room, model, pack.id, textures, arrays, liners, pack.exterior)
       root.add(model)
     }
     fitRoom(textures)
@@ -194,6 +229,7 @@ export async function lighting(scene, view, cfg, parts, visibility) {
     for (const mirror of room.mirrors ?? []) addMirror(root, mirror, probes[room.id].bounds, view)
 
     for (const w of room.windows) {
+      if (w.exterior) continue
       const pane = new T.Mesh(new T.PlaneGeometry(...w.size), exterior)
       const normal = vec(w.normal)
       pane.position.fromArray(w.center).addScaledVector(normal, 0.015)
@@ -201,13 +237,30 @@ export async function lighting(scene, view, cfg, parts, visibility) {
       pane.userData.exterior = true
       pane.layers.set(1)
       pane.renderOrder = 1
-      panes.push(pane)
-      pane.visible = !useAlternate
+      if (w.exterior !== false) {
+        panes.push(pane)
+        pane.visible = !alternate?.visible
+      }
       root.attach(pane)
     }
     return textures.keys()
   }
-  async function bindAtlas(room, root, atlas, textures, arrays) {
+  async function bindAtlas(room, root, atlas, textures, arrays, liners, outside = false) {
+    const probe = probes[room.id]
+    const receivers = new Map()
+    root.traverse(obj => {
+      if (!obj.isMesh) return
+      let lift, liner
+      for (let n = obj; n; n = n.parent) {
+        lift ??= lifts.get(n.userData.part)
+        if (n.userData.enclosure != null) {
+          liner = liners[n.userData.enclosure]
+          obj.layers.set(1)
+        }
+      }
+      receivers.set(obj, liner && !lift?.travel ? { ...liner, ...lift } : lift)
+    })
+    const posed = [...receivers.values()].some(lift => lift?.travel)
     const maps = [], layers = []
     async function load(name) {
       const tex = await new T.TextureLoader().loadAsync('assets/' + atlas + '-' + name + '.webp')
@@ -220,103 +273,135 @@ export async function lighting(scene, view, cfg, parts, visibility) {
     base.colorSpace = T.SRGBColorSpace
     const uniforms = { solar, tint, reflection, dayGI: uniform(await load('day')) }
     let declarations = 'uniform vec3 solar,tint; uniform float reflection; uniform sampler2D dayGI; varying vec3 worldAt;\n'
-    let gi = 'tint*decodeGI(texture2D(dayGI,vLightMapUv).rgb)'
+    const layer = i => `decodeGI(texture(lampGI,vec3(vLightMapUv,${i}.0)).rgb)`
+    let gi = 'tint*decodeGI(texture2D(dayGI,vLightMapUv).rgb)', openGI = 'tint*' + layer(0)
+    if (posed) layers.push(await load('open.day'))
     // Unshadowed point lights keep scene insertion order in r180.
     const reach = new Float32Array(cfg.fixtures.length)
     uniforms.fixtureReach = uniform(reach)
+    const spill = []
     for (const [index, f] of cfg.fixtures.entries()) {
       const item = fixtures[f.id], door = room.spill?.[f.id]
       if (!door && f.room !== room.id) continue
       reach[index] = 1
-      const i = maps.length
+      const power = 'power' + maps.length
       maps.push(item)
+      uniforms[power] = door ? uniform(0) : item.power
+      if (door) {
+        spill.push({ door, index, power, item })
+        weights.push(() => {
+          reach[index] = parts.get(door)?.open ?? 0
+          uniforms[power].value = item.power.value * reach[index]
+        })
+      }
+      declarations += `uniform float ${power};\n`
+      const term = () => `+(${power}>0. ? ${power}*${layer(layers.length)} : vec3(0.))`
+      gi += term()
       layers.push(await load(f.id))
-      uniforms['power' + i] = door ? uniform(0) : item.power
-      if (door) weights.push(() => {
-        reach[index] = parts.get(door)?.open ?? 0
-        uniforms['power' + i].value = item.power.value * reach[index]
-      })
-      declarations += `uniform float power${i};\n`
-      gi += `+(power${i}>0. ? power${i}*decodeGI(texture(lampGI,vec3(vLightMapUv,${i}.0)).rgb) : vec3(0.))`
+      if (posed) {
+        openGI += term()
+        layers.push(await load('open.' + f.id))
+      }
     }
-    if (layers.length) {
+    const hasLayers = layers.length > 0
+    if (hasLayers) {
       declarations += 'uniform highp sampler2DArray lampGI;\n'
       arrays.push(() => { uniforms.lampGI = uniform(fixtureArray(layers, textures)) })
     }
-    const probeBody = `vec4 result=textureCubeUV(envMap,boxRay(reflectVec,${probes[room.id].args}),roughness);`
+    // A connecting leaf receives the adjacent source even with the aperture shut.
+    const leafUniforms = new Map()
+    for (const { door, power, item } of spill) {
+      if (!leafUniforms.has(door)) {
+        const local = reach.slice()
+        leafUniforms.set(door, { fixtureReach: uniform(local) })
+        weights.push(() => {
+          for (const src of spill) local[src.index] = src.door === door ? 1 : reach[src.index]
+        })
+      }
+      leafUniforms.get(door)[power] = item.power
+    }
+    function sampleProbe(p, name) {
+      const ray = `boxRay(reflectVec,${p.args})`
+      if (!p.fixture) return `textureCubeUV(${name},${ray},roughness).rgb*reflection`
+      uniforms[name + 'Lamp'] = uniform(p.fixture)
+      uniforms[name + 'Power'] = fixtures[p.source].power
+      declarations += `uniform sampler2D ${name}Lamp; uniform float ${name}Power;\n`
+      return `probeLight(${name},${name}Lamp,${name}Power,${ray},roughness).rgb`
+    }
+    const probeBody = `vec3 result=${sampleProbe(probe, 'envMap')};`
     const neighbors = []
+    let samplers = 0
     for (const [i, d] of cfg.props.filter((p) => p.rooms?.includes(room.id)).entries()) {
       const other = probes[d.rooms.find((id) => id !== room.id)]
       const center = vec(d.pivot).add(new T.Vector3(d.leaf[0], 0, d.leaf[1]).multiplyScalar(0.5))
       uniforms['neighbor' + i] = uniform(other.map)
       uniforms['opened' + i] = uniform(0)
       weights.push(() => (uniforms['opened' + i].value = parts.get(d.id)?.open ?? 0))
-      neighbors.push(`
+      samplers += other.fixture ? 2 : 1
+      neighbors.push({ samplers, code: `
         if(opened${i}>.005 && roughness<.72){
           float d=distance(worldAt.xz,${literal(center.toArray())}.xz);
-          if(d<1.25) result=mix(result,textureCubeUV(neighbor${i},boxRay(reflectVec,${other.args}),roughness),
+          if(d<1.25) result=mix(result,${sampleProbe(other, 'neighbor' + i)},
             .5*opened${i}*(1.-smoothstep(.0,1.25,d)));
-        }`)
+        }` })
     }
-    const mask =
+    const mask = outside ? '1.' :
       room.windows
         .map(
           (w) =>
             `aperture(${literal(w.center)},${literal(w.normal)},vec2(${w.size.map((x) => (x / 2).toFixed(6)).join(',')}))`,
         )
         .join('+') || '0.'
-    const direct = dynamic => T.ShaderChunk.lights_fragment_begin
+    const direct = fill => T.ShaderChunk.lights_fragment_begin
       .replace('IncidentLight directLight;', 'IncidentLight directLight; vec3 beforePoint;')
       .replace('RE_Direct( directLight', `directLight.color*=fixtureReach[ i ];
         beforePoint=reflectedLight.directDiffuse; RE_Direct( directLight`)
-      .replace('reflectedLight );', dynamic
-        ? 'reflectedLight ); reflectedLight.directDiffuse=mix(beforePoint,reflectedLight.directDiffuse,uDynamicLift);'
+      .replace('reflectedLight );', fill
+        ? `reflectedLight ); reflectedLight.directDiffuse=mix(beforePoint,reflectedLight.directDiffuse,${fill});`
         : 'reflectedLight ); reflectedLight.directDiffuse=beforePoint;')
       .replace(
         'getDirectionalLightInfo( directionalLight, directLight );',
         `getDirectionalLightInfo( directionalLight, directLight );directLight.color*=min(1.,${mask});`,
       )
     const variants = new Map()
-    function variant(count, dynamic) {
-      const key = count + '/' + dynamic
+    function variant(count, mode) {
+      const key = count + '/' + mode
       if (variants.has(key)) return variants.get(key)
       const extra = neighbors.slice(0, count)
       let header = extra.map((_, i) => `uniform sampler2D neighbor${i}; uniform float opened${i};\n`).join('')
-      if (dynamic) header += 'uniform float uDynamicLift;\n'
+      const detached = mode === 'free' || mode === 'stored'
+      const articulated = mode === 'leaf' || mode === 'liner' || mode === 'stored'
+      if (detached) header += 'uniform float uDynamicLift;\n'
+      if (articulated) header += 'uniform float travel;\n'
       header += `
         #if NUM_POINT_LIGHTS > 0
           uniform float fixtureReach[NUM_POINT_LIGHTS];
         #endif
       `
-      const env = T.ShaderChunk.envmap_physical_pars_fragment
-        .replace('vec4 envMapColor = textureCubeUV( envMap, envMapRotation * reflectVec, roughness );', '')
-        .replace('return envMapColor.rgb * envMapIntensity;',
-          probeBody + extra.join('') + 'return result.rgb*envMapIntensity*reflection;')
-      // Direct sun stays live at both endpoints. The PMREM sample replaces baked GI.
-      const diffuse = dynamic
-        ? `mix(${gi},tint*getIBLIrradiance(geometryNormal)*RECIPROCAL_PI,uDynamicLift)` : gi
-      const hook = lightmapHook(uniforms, declarations + header, env, direct(dynamic), diffuse, cfg.range ?? 4)
+      const env = dualProbe + environment(probe.fixture, probeBody + extra.map(n => n.code).join(''))
+      let diffuse = articulated ? `mix(${gi},${openGI},travel)` : gi
+      let fill = mode === 'leaf' ? '.12*4.*travel*(1.-travel)' : null
+      if (detached) {
+        fill = 'uDynamicLift'
+        const live = probe.fixture ? '' : 'tint*'
+        diffuse = `mix(${diffuse},${live}getIBLIrradiance(geometryNormal)*RECIPROCAL_PI,uDynamicLift)`
+      }
+      const hook = lightmapHook(uniforms, declarations + header, env, direct(fill), diffuse, cfg.range ?? 4)
       variants.set(key, hook)
       return hook
     }
-    root.traverse((obj) => {
-      if (!obj.isMesh) return
+    for (const [obj, lift] of receivers) {
       obj.castShadow = obj.receiveShadow = true
-      let lift
-      for (let n = obj; n; n = n.parent) {
-        lift ??= lifts.get(n.userData.part)
-        if (n.userData.enclosure != null) obj.layers.set(1)
-      }
       obj.material = Array.isArray(obj.material)
         ? obj.material.map(m => bindMaterial(obj, m.clone(), lift))
         : bindMaterial(obj, obj.material.clone(), lift)
-    })
+    }
     function bindMaterial(obj, m, lift) {
       const bulb = maps.find((x) => x.f.emitters.includes(m.name))
       if (cfg.transmissive?.includes(m.name) || m.transmission > 0) {
         obj.userData.glass = true
         obj.castShadow = false
-        m = thinGlass(m, probes[room.id].map)
+        m = thinGlass(m, probe, uniforms)
         if (bulb) {
           bulb.bulbs.push(m)
           m.emissive.set(bulb.f.color)
@@ -325,7 +410,7 @@ export async function lighting(scene, view, cfg, parts, visibility) {
       }
       // Reserve base, daylight, PMREM, sun shadow and the fixture array on Medium.
       const slots = Object.keys(m).filter(k => m[k]?.isTexture)
-      const fixed = 4 + Number(layers.length > 0)
+      const fixed = 4 + Number(hasLayers) + Number(!!probe.fixture)
       for (const key of slots.splice(13 - fixed)) m[key] = null
       for (const key of slots) textures.set(m[key], key === 'map' ? 'detail' : 'pbr')
       if (!m.isMeshStandardMaterial) {
@@ -340,16 +425,23 @@ export async function lighting(scene, view, cfg, parts, visibility) {
         bulb.bulbs.push(m)
         if (!m.emissive.getHex()) m.emissive.set(bulb.f.color)
       }
-      m.envMap = probes[room.id].map
+      m.envMap = probe.map
       m.envMapIntensity = room.reflection ?? 1
       m.lightMap = base
       const limit = Math.min(16, gl.capabilities.maxTextures) - fixed - slots.length
-      const count = () => high ? Math.min(neighbors.length, limit) : 0
-      if (lift) m.onBeforeRender = lift.updateLift
-      m.customProgramCacheKey = () => room.id + '/' + count() + '/' + !!lift
+      const permitted = neighbors.filter(n => n.samplers <= limit).length
+      const count = () => high ? permitted : 0
+      const mode = lift?.updateLift ? (lift.travel ? 'stored' : 'free')
+        : lift?.id ? 'leaf' : lift ? 'liner' : 'static'
+      if (lift?.updateLift) m.onBeforeRender = lift.updateLift
+      m.customProgramCacheKey = () => atlas + '/' + count() + '/' + mode
       m.onBeforeCompile = shader => {
-        variant(count(), !!lift)(shader)
-        if (lift) shader.uniforms.uDynamicLift = lift.uDynamicLift
+        variant(count(), mode)(shader)
+        if (lift?.travel) {
+          shader.uniforms.travel = lift.travel
+          Object.assign(shader.uniforms, leafUniforms.get(lift.id))
+        }
+        if (lift?.uDynamicLift) shader.uniforms.uDynamicLift = lift.uDynamicLift
       }
       if (neighbors.length) materials.push(m)
       return m

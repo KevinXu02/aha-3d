@@ -12,7 +12,7 @@ from PIL import Image
 from scipy import ndimage as ndi
 
 sys.path.insert(0, str(Path(__file__).parent))
-from common import arguments, atlases, passes
+from common import arguments, atlases, passes, pose_prefix
 
 
 def denoise(im, albedo, normal):
@@ -79,13 +79,14 @@ def smooth(image, mask):
         data[keep] = (mean + gain * (data - mean))[keep]
 
 
-def encode(a, room, key):
-    prefix = key + "-"
+def encode(a, room, key, opened):
+    prefix = pose_prefix(key, opened)
     meta = np.load(a.out / (key + ".npz"))
     size = int(meta["size"])
 
     def read(name):
-        im = np.load(a.out / (prefix + name + ".npy"), mmap_mode="r")
+        stem = key + "-" if name == "base" else prefix
+        im = np.load(a.out / (stem + name + ".npy"), mmap_mode="r")
         if im.shape != (size, size, 4) or not np.isfinite(im).all():
             raise ValueError(prefix + name)
         return im
@@ -93,7 +94,7 @@ def encode(a, room, key):
     valid = read("day")[:, :, 3] > 0.5
     if not valid.any() or valid.all():
         raise ValueError("Invalid atlas coverage: " + prefix)
-    print(json.dumps({"atlas": key, "coverage": float(valid.mean())}))
+    print(json.dumps({"atlas": key, "open": opened, "coverage": float(valid.mean())}))
     distance, nearest = ndi.distance_transform_edt(~valid, return_indices=True)
     padding = (distance <= 12) & ~valid
     source = tuple(nearest[:, padding])
@@ -110,7 +111,7 @@ def encode(a, room, key):
     for guide in (albedo, normal):
         guide[~valid] = 0
         guide[padding] = guide[source]
-    for kind, name, _ in passes(a.cfg, room):
+    for kind, name, _ in passes(a.cfg, room, opened):
         if kind in ("ao", "normal"):
             continue
         raw = np.maximum(read(name)[:, :, :3], 0)
@@ -140,4 +141,6 @@ if __name__ == "__main__":
     args = arguments()
     for room in args.cfg["rooms"]:
         for key in atlases(room):
-            encode(args, room, key)
+            encode(args, room, key, False)
+            if (args.out / (pose_prefix(key, True) + "day.npy")).exists():
+                encode(args, room, key, True)

@@ -12,7 +12,7 @@
     "ao": 256,
     "fixtures": 256,
     "spill": 256,
-    "probe": 64
+    "probe": 128
   },
   "day": {
     "lights": [],
@@ -41,15 +41,25 @@
           [-2, 2]
         ]
       ],
+      "probe": [0, 1.5, 0],
+      "probeFixture": "f1",
+      "mirrors": [
+        {"center": [-1.99, 1.5, 0], "normal": [1, 0, 0], "size": [0.72, 1.05], "blur": 0}
+      ],
+      "spill": {"f2": "d1"},
+      "propPacks": [
+        {"id": "court", "objects": ["Paving", "Bench"], "ratio": 1, "exterior": true}
+      ],
       "windows": [
         {
           "center": [0, 1.5, -2.2],
           "normal": [0, 0, -1],
-          "size": [2, 1.6]
+          "size": [2, 1.6],
+          "exterior": true
         }
       ],
       "enclosures": [
-        {"open": {"cabinet": 1}, "interior": ["CassetteA"], "threshold": 0.005}
+        {"open": {"cabinet": 1}, "interior": ["LinerA", "CassetteA"], "threshold": 0.005}
       ],
       "plaster": ["FinishA"],
       "irSends": [0.08, 0.11],
@@ -105,6 +115,16 @@
           "rim": [0, 2.25, 0]
         }
       ]
+    },
+    {
+      "id": "f2",
+      "room": "room_b",
+      "lights": ["LightB"],
+      "emitters": ["LensB"],
+      "position": [4, 2.4, 0],
+      "color": "#fff1ce",
+      "intensity": 0.3,
+      "bulbs": []
     }
   ],
   "_props": "Objects move together. A closed leaf vector points from its pivot to the free edge in XZ.",
@@ -232,7 +252,12 @@
       "room_a": {"position": [0, 1.62, 1], "yaw": 0, "pitch": 0, "shadow": [0.1, 0.45, 0.05, 0.05]},
       "room_b": {"position": [4, 1.62, 1], "yaw": 0, "pitch": 0, "shadow": [0.4, 0.4, 0.1, 0.1]}
     },
+    "motion": {
+      "d1": {"position": [0.8, 1.62, 0], "yaw": -1.57, "pitch": -0.3},
+      "cabinet": {"position": [0, 1.62, -0.5], "yaw": 0, "pitch": -0.6}
+    },
     "views": {
+      "f2": {"position": [4, 1.62, 1], "yaw": 0, "pitch": 0.66},
       "f1": {
         "position": [0, 1.62, 1],
         "yaw": 0,

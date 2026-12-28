@@ -71,8 +71,8 @@ function update(dt) {
     sound.onTimeChange(t)
     lastTime = t
   }
-  lights.update(t, dt)
   const moving = actions.update(dt)
+  lights.update(t, dt)
   if (moving || flash.visible || torch !== flash.visible) view.reflectionVersion++
   torch = flash.visible
   refresh(moving)

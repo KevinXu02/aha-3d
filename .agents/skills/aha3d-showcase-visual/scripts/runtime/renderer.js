@@ -168,7 +168,10 @@ export function renderer(canvas, camera, cfg) {
   }).observe(canvas)
 
   // Reserve the resident probes first. Share the remaining mip budget across streamed rooms.
-  const budgetPerRoom = (cfg.textureBudget ?? (isTouchDevice ? 136000000 : 640000000)) / cfg.rooms.length
+  const budget = cfg.textureBudget ?? (isTouchDevice ? 136000000 : 640000000)
+  const budgetPerRoom = budget / cfg.rooms.length
+  // All neighboring cube UV maps share the shader's mip layout.
+  const probeCount = cfg.rooms.reduce((n, room) => n + (room.probeFixture ? 2 : 1), 0)
   const high = quality.current.aniso >= 8
   const bptc = gl.extensions.has('EXT_texture_compression_bptc')
   // Both room atlases arrive as decoded WebP. Budget full RGBA mip chains even on BC7 devices.
@@ -179,7 +182,7 @@ export function renderer(canvas, camera, cfg) {
     // Reserve at most a quarter for the 3×4 half-float PMREM layout.
     const image = hdr.image
     while (image.width > 64 &&
-           3 * Math.max(image.width / 4, 112) * image.width * 8 > budgetPerRoom / 4) {
+           3 * Math.max(image.width / 4, 112) * image.width * 8 > budget / (4 * probeCount)) {
       const width = Math.floor(image.width / 2), height = Math.floor(image.height / 2)
       const data = new image.data.constructor(width * height * 4)
       for (let y = 0; y < height; y++) {

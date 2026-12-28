@@ -18,7 +18,7 @@ def arguments(bake=False):
     a.assets.mkdir(parents=True, exist_ok=True)
     a.cfg = json.loads(a.manifest.read_text())
     cfg = a.cfg
-    samples = dict(base=1, day=512, ao=256, fixtures=256, spill=256, probe=64)
+    samples = dict(base=1, day=512, ao=256, fixtures=256, spill=256, probe=128)
     cfg["samples"] = samples | cfg.get("samples", {})
     cavity = cfg.get("bakePreset") == "cavity"
     for room in cfg["rooms"]:
@@ -49,8 +49,14 @@ def transform(room):
     )
 
 
-def passes(cfg, room):
-    for name in ("base", "normal", "day", "ao"):
+def pose_prefix(key, opened):
+    return key + ("-open." if opened else "-")
+
+
+def passes(cfg, room, opened):
+    if not opened:
+        yield "base", "base", None
+    for name in ("normal", "day", "ao"):
         yield name, name, None
     for f in cfg["fixtures"]:
         if f["room"] == room["id"]:

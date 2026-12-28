@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
-from common import arguments, atlases, cycles, passes, xyz
+from common import arguments, atlases, cycles, passes, pose_prefix, xyz
 import bpy
 from mathutils import Matrix, Vector
 
@@ -80,7 +80,31 @@ def pose(cfg, scene, opening):
                 obj.matrix_world = motion
 
 
-def bake(a, s, receiver, key, kind, f, path):
+def receiver_groups(cfg, scene, room, key, opened):
+    leaves = {
+        p["id"] for p in cfg["props"]
+        if ("angle" in p or "displacement" in p) and not p.get("fixture")
+        and p["kind"] not in {"motor", "player"}
+    }
+    groups = {}
+    for obj in scene.objects:
+        if obj.get("atlas") != key:
+            continue
+        part = obj["part"]
+        if part in leaves:
+            # Moving drawer walls follow their own front even in a shared bay.
+            opening = {part: 1}
+        elif "enclosure" in obj:
+            opening = room["enclosures"][obj["enclosure"]]["open"]
+        elif opened:
+            continue
+        else:
+            opening = {}
+        groups.setdefault(tuple(opening.items()), []).append(obj)
+    return groups
+
+
+def bake(a, s, receiver, groups, opened, kind, f, path):
     cfg = a.cfg
     size = receiver["size"]
     src = cfg["day"] if kind == "day" else f or {}
@@ -91,8 +115,6 @@ def bake(a, s, receiver, key, kind, f, path):
             o.hide_render = o.data.type == "SUN" or o["source"] not in src.get(
                 "lights", []
             )
-        if o.type == "MESH":
-            o.hide_render = kind == "spill" and o["part"] == receiver["spill"][f["id"]]
     im = bpy.data.images.new(
         "Pass", width=size, height=size, float_buffer=True, alpha=True
     )
@@ -117,12 +139,15 @@ def bake(a, s, receiver, key, kind, f, path):
     s.cycles.samples = 1 if kind == "normal" else cfg["samples"][kind]
     options = {} if kind in ("base", "normal", "ao") else {"pass_filter": {"DIRECT", "INDIRECT"}}
     data = np.zeros((size, size, 4), "f")
-    groups = {}
-    for obj in s.objects:
-        if obj.get("atlas") == key and not obj.hide_render:
-            groups.setdefault(obj.get("enclosure", -1), []).append(obj)
-    for index, targets in groups.items():
-        opening = receiver["enclosures"][index]["open"] if index >= 0 else {}
+    door = receiver["spill"][f["id"]] if kind == "spill" else None
+    leaf = [o for o in s.objects if o.get("part") == door] if door else []
+    for owners, targets in groups.items():
+        # Remove the occluder for ordinary spill, but bake the leaf itself in situ.
+        opening = dict(owners)
+        for obj in leaf:
+            obj.hide_render = door not in opening
+        if not opened:
+            opening = dict.fromkeys(opening, 0)
         if kind == "day":
             opening = receiver.get("dayOpen", {}) | opening
         pose(cfg, s, opening)
@@ -139,10 +164,12 @@ def bake(a, s, receiver, key, kind, f, path):
         # Cycles EMIT clears alpha to one. Its unused RGB is zero and charts are disjoint.
         valid = layer[:, :, 3] > 0.5 if options else layer[:, :, :3].any(axis=2)
         data[valid] = layer[valid]
-        print(json.dumps({"checkpoint": path.name, "enclosure": index,
+        print(json.dumps({"checkpoint": path.name, "pose": opening,
                           "texels": int(valid.sum()),
                           "black": int(np.count_nonzero(valid & (layer[:, :, :3].max(2) <= 0)))}))
         pose(cfg, s, dict.fromkeys(opening, 0))
+    for obj in leaf:
+        obj.hide_render = False
     tmp = path.with_suffix(".tmp.npy")
     np.save(tmp, data[::-1])
     tmp.replace(path)
@@ -165,8 +192,12 @@ if __name__ == "__main__":
                 node.sun_disc = False
     for room in a.cfg["rooms"]:
         for key in atlases(room):
-            for kind, name, fixture in passes(a.cfg, room):
-                path = a.out / (key + "-" + name + ".npy")
-                if kind in a.passes.split(",") and not path.exists():
-                    scene.world = world
-                    bake(a, scene, room, key, kind, fixture, path)
+            for opened in (False, True):
+                groups = receiver_groups(a.cfg, scene, room, key, opened)
+                if not groups:
+                    continue
+                for kind, name, fixture in passes(a.cfg, room, opened):
+                    path = a.out / (pose_prefix(key, opened) + name + ".npy")
+                    if kind in a.passes.split(",") and not path.exists():
+                        scene.world = world
+                        bake(a, scene, room, groups, opened, kind, fixture, path)

@@ -148,6 +148,13 @@ try {
       const settle = () => {
         for (let i = 0; i < 36; i++) update(0.05)
       }
+      // Simulation steps settle the parts, but mirror refresh uses wall time.
+      const hz = demo.view.quality.current.hz
+      const mirrors = hz && cfg.rooms.some(room => room.mirrors?.length)
+      async function measure(...args) {
+        if (mirrors) await new Promise(resolve => setTimeout(resolve, Math.ceil(1000 / hz)))
+        return luminance(...args)
+      }
       const deltas = {}
       for (const { id, emitters, intensity, gain = 1, glow = 3 } of cfg.fixtures) {
         const v = cfg.qa.views[id]
@@ -171,14 +178,14 @@ try {
             const label = key + ' at ' + t
             slider.value = t
             settle()
-            const off = luminance()
+            const off = await measure()
             toggle()
             settle()
             const expected = rated * scale
             check(Math.abs(f.power.value - expected) < 1e-6 &&
               Math.abs(f.point.intensity - expected * intensity) < 1e-6, 'Switch power ' + label)
             check(f.bulbs.every(lit) && Math.abs(f.glow - rated * glow) < 1e-6, 'Emitter ON ' + label)
-            const on = luminance()
+            const on = await measure()
             deltas[key][t] = on - off
             check(on - off > (v.minimum ?? 0.05), 'No luminance increase ' + label)
             toggle()
@@ -190,6 +197,24 @@ try {
           }
         }
         f.override = null
+      }
+      const motion = {}
+      for (const [id, v] of Object.entries(cfg.qa.motion ?? {})) {
+        const part = parts.get(id)
+        player.place(v.position, v.yaw, v.pitch)
+        motion[id] = {}
+        for (const t of [0, 0.5, 1]) {
+          slider.value = t
+          const samples = motion[id][t] = []
+          for (const target of [0, 0.25, 0.5, 0.75, 1, 0.5, 0]) {
+            part.target = target
+            settle()
+            check(Math.abs(part.value - target) < 0.001, 'Travel ' + id + ' at ' + target)
+            samples.push(await measure())
+          }
+          check(Math.abs(samples[0] - samples[6]) < 1 && Math.abs(samples[2] - samples[5]) < 1,
+            'Lighting reversal ' + id + ' at ' + t + ' ' + samples)
+        }
       }
       for (const d of cfg.props.filter((p) => p.rooms)) {
         const { from, to } = cfg.qa.routes.find((r) => r.door === d.id)
@@ -213,13 +238,13 @@ try {
       function capture(t, shadow) {
         slider.value = t
         settle()
-        return luminance(true, shadow)
+        return measure(true, shadow)
       }
       for (const room of cfg.rooms) {
         const id = room.id, v = cfg.qa.rooms?.[id]
         check(v, 'Missing qa.rooms view for ' + id)
         player.place(v.position, v.yaw, v.pitch)
-        const day = daytime[id] = capture(0)
+        const day = daytime[id] = await capture(0)
         check(lights.state.auto === 0 && fixtures.every(f => f.power.value === 0), 'Daytime lamps ' + id)
         check(day.clipped <= 0.0015, 'Daytime clipping ' + id + ' ' + day.clipped)
         if (v.photoP50 != null) {
@@ -230,7 +255,7 @@ try {
         // Sunset anti-brown / contrast. Sample a known shaded neutral wall in display sRGB.
         const shadow = demo.view.isTouchDevice ? v.mobileShadow ?? v.shadow : v.shadow
         check(shadow, 'Missing sunset shadow rectangle for ' + id)
-        const dusk = sunset[id] = capture(0.5, shadow)
+        const dusk = sunset[id] = await capture(0.5, shadow)
         const { tint, direction, sun, auto } = lights.state
         const elevation = Math.asin(direction.y) * 180 / Math.PI
         check(tint.r >= 0.3 && tint.b >= 0.3 && tint.r / tint.b <= 1.5 && tint.b / tint.r <= 1.5, 'Sunset skylight ' + id)
@@ -240,7 +265,7 @@ try {
         check(dusk.maxRB <= 32, 'Sunset shadow |R-B| ' + id + ' ' + dusk.maxRB)
         check(dusk.clipped <= 0.0015, 'Sunset clipping ' + id + ' ' + dusk.clipped)
 
-        const night = evening[id] = capture(1)
+        const night = evening[id] = await capture(1)
         check(night.clipped === 0, 'Evening clipping ' + id + ' ' + night.clipped)
         const blocked = demo.blockedWindows(room)
         check(!blocked.length, 'Evening window obstruction ' + id + ' ' + blocked.join(', '))
@@ -320,7 +345,9 @@ try {
       }
       check(!sound.state().errors.length, sound.state().errors.join(', '))
       demo.draw()
-      return { deltas, closed, open, daytime, sunset, evening, spread }
+      const gl = demo.view.gl.getContext()
+      check(gl.getError() === gl.NO_ERROR, 'WebGL error')
+      return { deltas, motion, closed, open, daytime, sunset, evening, spread }
     }, { footstepSend, ratedPower })
     console.dir({ mobile, graphics, initialMusicRequests: 0, ...results }, { depth: null })
     if (process.argv[3])
