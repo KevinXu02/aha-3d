@@ -10,7 +10,7 @@ import { lighting } from '../../../aha3d-showcase-visual/scripts/runtime/lightin
 import { walk } from '../../../aha3d-showcase-interaction/scripts/runtime/walk.js'
 import { interactions } from '../../../aha3d-showcase-interaction/scripts/runtime/interact.js'
 import { audio } from '../../../aha3d-showcase-sound/scripts/runtime/audio.js'
-import { hud, roomLights } from '../../../aha3d-showcase-interaction/scripts/runtime/hud.js'
+import { hud } from '../../../aha3d-showcase-interaction/scripts/runtime/hud.js'
 import { touch } from '../../../aha3d-showcase-interaction/scripts/runtime/touch.js'
 
 const cfg = await (await fetch(new URL('./showcase_manifest.json', import.meta.url))).json()
@@ -32,7 +32,6 @@ const inspector = inspection(view.gl, scene, sound)
 const visibility = culling(cfg, parts)
 const refresh = shadowRefresh(view.gl)
 const lights = await lighting(scene, view, cfg, parts, visibility)
-roomLights(get, cfg, lights)
 const resident = new Set()
 const player = walk(canvas, camera, cfg, parts, sound.onStep, sound.onInteract, resident)
 const actions = interactions(canvas, scene, camera, cfg, parts, lights, player, sound, resident, inspector.open)
@@ -57,6 +56,7 @@ view.quality.reset()
 let lastTime, torch
 const slider = get('time'),
   action = get('action')
+get('auto').onclick = () => cfg.fixtures.forEach((f) => lights.setMode(f.id, 'Auto'))
 action.onclick = () => (player.seat ? player.sit(null) : actions.activate(actions.pick()))
 addEventListener('keydown', (e) => {
   if (e.code === 'KeyF' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey &&

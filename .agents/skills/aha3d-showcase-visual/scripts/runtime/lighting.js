@@ -450,10 +450,6 @@ export async function lighting(scene, view, cfg, parts, visibility) {
   const groups = Object.values(fixtures)
   const sample = atmosphere(cfg.day)
   const state = sample(cfg.time)
-  function mode(id) {
-    const { override } = fixtures[id]
-    return override == null ? 'Auto' : override > 0 ? 'On' : 'Off'
-  }
   function setMode(id, mode) {
     const x = fixtures[id]
     x.override = mode === 'Auto' ? null : mode === 'On' ? state.eveningPower(x.f.gain) : 0
@@ -498,7 +494,7 @@ export async function lighting(scene, view, cfg, parts, visibility) {
     }
     for (const fn of weights) fn()
   }
-  return { patch, setTime, update, mode, setMode, isOn, toggle, fixtures, state, setExterior }
+  return { patch, setTime, update, setMode, isOn, toggle, fixtures, state, setExterior }
 }
 
 // r180 shader chunk boundary. Keep PMREM specular and replace diffuse IBL with baked GI.

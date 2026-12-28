@@ -59,16 +59,6 @@ body {
   & input[type=range] { width: 48%; height: 32px }
   & output { margin-right: auto; opacity: .8; font-variant-numeric: tabular-nums }
 }
-#roomLights {
-  margin-top: 12px;
-  & > div:first-child, & [role=group] { display: flex; align-items: center; gap: 4px; margin-bottom: 4px }
-  & h2, & span { font-size: inherit; margin: 0 auto 0 0; overflow-wrap: anywhere }
-  & small { display: block; color: #f2d6a6 }
-  & button { min-height: 36px; min-width: 44px; font-size: 13px }
-  & button[aria-pressed=true] { background: #f2d6a6; color: #121214 }
-  & p { font-size: 12px; opacity: .8 }
-}
-.touch #roomLights button { min-height: 44px }
 #keys, #action, #load { left: 50%; transform: translateX(-50%); bottom: var(--bottom); padding: 10px 16px }
 #keys, #dot, #load, #stick { pointer-events: none }
 #keys { white-space: nowrap; font-size: 12px }

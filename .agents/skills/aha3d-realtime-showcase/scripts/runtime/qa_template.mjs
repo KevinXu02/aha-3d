@@ -44,8 +44,6 @@ const absolute = url => new URL(url, base).href
 const audioUrls = new Set(recordings.map(absolute)), musicUrls = tracks.map(absolute)
 
 async function checkLights(page, mobile, press) {
-  const rooms = cfg.rooms.filter(r => cfg.fixtures.some(f => f.room === r.id))
-  const row = id => page.locator(`#lightRows [data-room="${id}"]`)
   const overrides = () => page.evaluate(() => demo.cfg.fixtures.map(f => demo.lights.fixtures[f.id].override))
   const initial = cfg.fixtures.map(() => null)
   for (const on of [true, false]) {
@@ -54,36 +52,10 @@ async function checkLights(page, mobile, press) {
     assert.equal(await page.evaluate(() => demo.flash.visible), on)
     assert.deepEqual(await overrides(), initial)
   }
-  await press('#menu')
-  assert.equal(await page.locator('#lightRows [role=group]').count(), rooms.length)
-  for (const room of rooms) {
-    const buttons = row(room.id)
-    for (const mode of ['On', 'Off', 'Auto']) {
-      await press(buttons.getByRole('button', { name: mode, exact: true }))
-      assert.deepEqual(await buttons.locator('[aria-pressed=true]').allTextContents(), [mode])
-      // Scrub while the override is in force, including groups with different gains.
-      await page.evaluate(({ room, mode, ratedPower }) => {
-        const { cfg, lights, slider, update } = demo
-        for (const [t, scale] of [[0, 0.24], [0.5, 0.62], [1, 1]]) {
-          slider.value = t
-          for (let i = 0; i < 36; i++) update(0.05)
-          for (const { id, room: owner, gain = 1 } of cfg.fixtures) {
-            const f = lights.fixtures[id]
-            const expected = room !== owner || mode === 'Auto' ? null : mode === 'On' ? ratedPower * gain : 0
-            const power = expected == null ? lights.state.fixturePower(gain) : expected * scale
-            if (f.override !== expected || Math.abs(f.power.value - power) > 1e-6)
-              throw Error(`Room ${room} ${mode} at ${t}, unexpected power on ${id}`)
-          }
-        }
-      }, { room: room.id, mode, ratedPower })
-    }
-  }
-  await press('#sheet form button')
   const controls = cfg.props.filter(p => p.fixture)
   const { width, height } = page.viewportSize()
   for (const { id, fixture } of controls) {
     const pose = cfg.qa.controls?.[id] ?? cfg.qa.views[fixture]
-    const group = cfg.fixtures.find(f => f.id === fixture)
     for (const t of [0, 0.5, 1]) {
       const picked = await page.evaluate(({ pose, fixture, t }) => {
         const { player, actions, lights, slider, update } = demo
@@ -98,21 +70,27 @@ async function checkLights(page, mobile, press) {
       else await page.keyboard.press('f')
       assert.deepEqual(await overrides(), cfg.fixtures.map(f => f.id === fixture ? ratedPower * (f.gain ?? 1) : null))
       await page.waitForFunction(() => document.querySelector('#action').textContent.includes('Turn off'))
+      await page.evaluate(({ fixture, ratedPower }) => {
+        const { cfg, lights, slider, update } = demo
+        for (const [t, scale] of [[0, 0.24], [0.5, 0.62], [1, 1]]) {
+          slider.value = t
+          for (let i = 0; i < 36; i++) update(0.05)
+          const { gain = 1 } = cfg.fixtures.find(f => f.id === fixture)
+          const f = lights.fixtures[fixture]
+          if (Math.abs(f.power.value - ratedPower * gain * scale) > 1e-6)
+            throw Error(`Fixture ${fixture} at ${t}, unexpected manual power ${f.power.value}`)
+        }
+      }, { fixture, ratedPower })
       if (mobile) await press('#action')
       else await page.mouse.click(width / 2, height / 2)
       assert.deepEqual(await overrides(), cfg.fixtures.map(f => f.id === fixture ? 0 : null))
     }
     await press('#menu')
-    const owner = row(group.room)
-    if (cfg.fixtures.filter(f => f.room === group.room).length > 1) {
-      assert(await owner.getByText('Mixed').isVisible())
-      assert.equal(await owner.locator('[aria-pressed=true]').count(), 0)
-    } else assert.equal(await owner.locator('[aria-pressed=true]').textContent(), 'Off')
     await press('#auto')
     assert.deepEqual(await overrides(), initial)
     await press('#sheet form button')
   }
-  return { rooms: rooms.length, controls: controls.length }
+  return { controls: controls.length }
 }
 
 async function checkRecordings(urls) {

@@ -29,12 +29,6 @@
       <form method="dialog"><h1 id="settingsTitle">Settings</h1><button autofocus>Resume</button></form>
       <button hidden id="scenes">Scenes</button>
       <button hidden id="guide">Walkthrough</button>
-      <section id="roomLights" aria-labelledby="lightsTitle" hidden>
-        <div><h2 id="lightsTitle">Room lights</h2><button id="auto">Reset all to Auto</button></div>
-        <div id="lightRows"></div>
-        <p>Auto follows the time of day. Use a switch or lamp to change one group.</p>
-        <hr>
-      </section>
       <label for="quality">Quality <output id="tier" for="quality"></output>
         <select id="quality"><option>Auto</option><option>Low</option><option>Medium</option><option>High</option><option>Ultra</option></select>
       </label>
@@ -42,6 +36,7 @@
       <label>Bloom<input type="checkbox" id="bloom"></label>
       <label>Grain<input type="range" id="grain" min="0" max=".06" step=".001"></label>
       <label>Vignette<input type="range" id="vignette" min="0" max=".8" step=".01"></label>
+      <button id="auto">Automatic lights</button>
       <hr>
       <label>Tape<select id="tape"></select></label>
       <label>Track<select id="picker"></select></label>
