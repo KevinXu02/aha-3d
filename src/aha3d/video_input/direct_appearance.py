@@ -52,7 +52,15 @@ Use roughly {config['review_views']} representative views for review. Small prev
 Helper config: context.json. Specs: {scripts.ROOT / 'docs/minimum_tools/appearance_and_scoring.md'} (use context.json here).
 Host or Blender: from aha3d.video_input.survey import Survey, mirror_quadrant
 Host or Blender (repeating photo textures): from aha3d.appearance.tile_frame import even_light, erode, max_rectangle, seamless_tile
-For repeating fabric, wood, plaster or stone tiles, trim shaded borders with erode(even_light(rgb, region), 3) -> max_rectangle(mask) -> seamless_tile(crop) (choosing another crop if the clean region is too small), preserve grain direction and physical repeat scale, and inspect a 2x2 tiled proof plus a close-up render at target UV scale. Reserve mirror_quadrant for deliberately symmetric motifs such as rugs.
+For repeating fabric, wood, plaster or stone tiles, normalize the uint8 RGB crop from Survey.rectify() to floats in [0, 1] before masking and tiling. Use a matching boolean surface mask (region).
+import numpy as np
+rgb = crop.astype(np.float32) / 255
+mask = erode(even_light(rgb, region), 3)
+rect = max_rectangle(mask)
+# Choose another crop if rect is None or too small.
+r0, c0, r1, c1 = rect
+tile, info = seamless_tile(rgb[r0:r1, c0:c1])
+Preserve grain direction and physical repeat scale, and inspect a 2x2 tiled proof plus a close-up render at target UV scale. Reserve mirror_quadrant for deliberately symmetric motifs such as rugs.
 s = Survey.open("context.json")  # best_views, rectify
 Blender: `from aha3d.video_input import direct_joint_blender`. Reuse direct_joint_blender.preview_pairs(scene, [s.frames[i] for i in slots], out) and direct_joint_blender.verify(scene, s.frames, original) with original = direct_joint_blender.geometry(scene, s.frames) before edits.
 Use aha3d.procedural.floor_measure for grain, window_screens for panes and aha3d.video_input.score_views.score with device="auto" for RGB on the host so it uses the reserved GPU when available. Host handles final review and optional selective_fit.

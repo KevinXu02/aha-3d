@@ -447,7 +447,6 @@ export async function lighting(scene, view, cfg, parts, visibility) {
       return m
     }
   }
-  let last
   const groups = Object.values(fixtures)
   const sample = atmosphere(cfg.day)
   const state = sample(cfg.time)
@@ -466,26 +465,25 @@ export async function lighting(scene, view, cfg, parts, visibility) {
   function toggle(id) {
     setMode(id, isOn(id) ? 'Off' : 'On')
   }
-  function update(t, dt) {
+  function setTime(t) {
+    view.reflectionVersion++
+    const a = sample(t)
+    solar.value.copy(a.direction)
+    tint.value.copy(a.tint)
+    sun.position.copy(sun.target.position).addScaledVector(a.direction, 2 * radius)
+    sun.color.copy(a.sun)
+    sun.intensity = a.strength
+    scene.background = a.sky
+    sky.value.copy(a.sky)
+    reflection.value = a.reflection
+    gl.toneMappingExposure = a.exposure
+    gl.shadowMap.needsUpdate = true
+  }
+  function update(dt) {
     if (high !== rich()) {
       high = rich()
       for (const m of materials) m.needsUpdate = true
       view.reflectionVersion++
-    }
-    if (t !== last) {
-      view.reflectionVersion++
-      const a = sample(t)
-      last = t
-      solar.value.copy(a.direction)
-      tint.value.copy(a.tint)
-      sun.position.copy(sun.target.position).addScaledVector(a.direction, 2 * radius)
-      sun.color.copy(a.sun)
-      sun.intensity = a.strength
-      scene.background = a.sky
-      sky.value.copy(a.sky)
-      reflection.value = a.reflection
-      gl.toneMappingExposure = a.exposure
-      gl.shadowMap.needsUpdate = true
     }
     for (const x of groups) {
       const target = x.override == null ? state.fixturePower(x.f.gain) : x.override * state.manualScale
@@ -500,7 +498,7 @@ export async function lighting(scene, view, cfg, parts, visibility) {
     }
     for (const fn of weights) fn()
   }
-  return { patch, update, mode, setMode, isOn, toggle, fixtures, state, setExterior }
+  return { patch, setTime, update, mode, setMode, isOn, toggle, fixtures, state, setExterior }
 }
 
 // r180 shader chunk boundary. Keep PMREM specular and replace diffuse IBL with baked GI.

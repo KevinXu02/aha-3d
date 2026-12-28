@@ -86,9 +86,18 @@ function checkManifest() {
     vector(seat.exitPos, 3, seat.id)
   }
   for (const room of rooms.values()) {
+    const packByObject = new Map((room.propPacks ?? []).flatMap(pack => pack.objects.map(name => [name, pack.id])))
+    const posed = new Set()
+    for (const p of props.values()) {
+      if (p.room === room.id && (p.angle != null || p.displacement) &&
+          !p.fixture && !['motor', 'player'].includes(p.kind)) {
+        for (const name of p.objects) posed.add(packByObject.get(name) ?? room.id)
+      }
+    }
     for (const e of room.enclosures ?? []) {
       const leaves = Object.entries(e.open)
       assert(e.interior.length && leaves.length, 'Empty enclosure in ' + room.id)
+      for (const name of e.interior) posed.add(packByObject.get(name) ?? room.id)
       for (const [id, amount] of leaves) {
         const leaf = props.get(id)
         assert(leaf?.room === room.id && amount > 0 && amount <= 1 &&
@@ -107,7 +116,7 @@ function checkManifest() {
       vector(win.normal, 3, room.id)
       vector(win.size, 2, room.id)
     }
-    const passes = ['base', 'day', ...cfg.fixtures.filter(f => f.room === room.id).map(f => f.id)]
+    const passes = ['day', ...cfg.fixtures.filter(f => f.room === room.id).map(f => f.id)]
     for (const [fixture, door] of Object.entries(room.spill ?? {})) {
       const owner = fixtures.get(fixture)?.room
       const pair = props.get(door)?.rooms
@@ -115,6 +124,7 @@ function checkManifest() {
       passes.push(fixture)
     }
     for (const ext of ['json', 'hdr']) asset('assets/' + room.id + '.' + ext)
+    if (room.probeFixture) asset('assets/' + room.id + '-fixture.hdr')
     for (const { id } of [room, ...(room.propPacks ?? [])]) {
       if (id !== room.id) packs.add(id)
       if (room.lod) {
@@ -122,7 +132,11 @@ function checkManifest() {
         asset('assets/' + id + '-lod1.glb')
       }
       asset('assets/' + id + '.glb')
-      for (const pass of passes) asset('assets/' + id + '-' + pass + '.webp')
+      asset('assets/' + id + '-base.webp')
+      for (const pass of passes) {
+        asset('assets/' + id + '-' + pass + '.webp')
+        if (posed.has(id)) asset('assets/' + id + '-open.' + pass + '.webp')
+      }
     }
   }
   assert(cfg.rooms[0].walk.some(poly => contains(cfg.start[0], cfg.start[2], poly)),

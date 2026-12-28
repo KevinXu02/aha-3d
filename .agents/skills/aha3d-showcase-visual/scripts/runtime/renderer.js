@@ -91,7 +91,6 @@ export function renderer(canvas, camera, cfg) {
   const loader = new GLTFLoader().setKTX2Loader(ktx).setDRACOLoader(draco)
     .setMeshoptDecoder(MeshoptDecoder)
   function disposeLoaders() {
-    if (cfg.exterior) return
     draco.dispose()
     ktx.dispose()
   }

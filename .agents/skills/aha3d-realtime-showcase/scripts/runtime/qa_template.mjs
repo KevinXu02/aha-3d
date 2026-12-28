@@ -210,25 +210,21 @@ try {
     }
     if (mobile) assert(await page.locator('#stick').isVisible())
     else {
+      const holdingW = () => page.evaluate(() => demo.player.keys.has('KeyW'))
       await page.keyboard.down('w')
+      assert(await holdingW(), 'W ignored before lock acquisition')
       await page.mouse.click(0, 0)
       await page.waitForFunction(() => document.pointerLockElement === demo.view.gl.domElement)
-      const moving = () => page.evaluate(() => {
-        const { player, update } = demo
-        const { x, z } = player.pos
-        update(0.05)
-        return player.pos.x !== x || player.pos.z !== z
-      })
-      assert(await moving(), 'W lost on lock acquisition')
+      assert(await holdingW(), 'W lost on lock acquisition')
       assert.equal(await page.evaluate(() => demo.player.yaw), yaw)
       await page.evaluate(() => document.exitPointerLock())
       await page.waitForFunction(() => !document.pointerLockElement)
-      assert(!await moving(), 'Movement continued after unlock')
+      assert(!await holdingW(), 'W retained after unlock')
       await page.keyboard.up('w')
       await page.keyboard.down('w')
-      assert(await moving())
+      assert(await holdingW(), 'W ignored after unlock')
       await page.evaluate(() => window.dispatchEvent(new Event('blur')))
-      assert(!await moving(), 'Movement continued after blur')
+      assert(!await holdingW(), 'W retained after blur')
       await page.keyboard.up('w')
     }
     await press('#mute')
@@ -323,7 +319,7 @@ try {
           check(on - off > (v.minimum ?? 0.05), 'No luminance increase ' + label)
           lights.toggle(id)
           // Sample the emitter change before GI and point lights fade.
-          lights.update(t, 0)
+          lights.update(0)
           check(!f.bulbs.some(lit) && on > luminance(), 'Emitter OFF or obscured ' + label)
           settle()
           check(f.power.value === 0 && f.point.intensity === 0, 'Switch OFF ' + label)

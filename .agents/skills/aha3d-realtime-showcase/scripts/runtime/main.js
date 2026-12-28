@@ -68,11 +68,12 @@ function update(dt) {
   if (delta) slider.value = +slider.value + dt * 0.18 * delta
   const t = +slider.value
   if (lastTime !== t) {
+    lights.setTime(t)
     sound.onTimeChange(t)
     lastTime = t
   }
   const moving = actions.update(dt)
-  lights.update(t, dt)
+  lights.update(dt)
   if (moving || flash.visible || torch !== flash.visible) view.reflectionVersion++
   torch = flash.visible
   refresh(moving)
@@ -115,7 +116,7 @@ function frame(now) {
 get('load').remove()
 frame(previous)
 for (const room of neighbors) await loadRoom(room)
-if (!cfg.exterior) view.disposeLoaders()
+view.disposeLoaders()
 if (qa) {
   update(0)
   draw()

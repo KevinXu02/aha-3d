@@ -256,6 +256,9 @@
       "d1": {"position": [0.8, 1.62, 0], "yaw": -1.57, "pitch": -0.3},
       "cabinet": {"position": [0, 1.62, -0.5], "yaw": 0, "pitch": -0.6}
     },
+    "controls": {
+      "s1": {"position": [1, 1.62, 1], "yaw": 0, "pitch": -0.555}
+    },
     "views": {
       "f2": {"position": [4, 1.62, 1], "yaw": 0, "pitch": 0.66},
       "f1": {

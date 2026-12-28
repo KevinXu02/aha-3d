@@ -3,12 +3,34 @@
 import json
 import math
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
 from common import arguments, cycles, xyz
+
+
+def mute_emission(tree, copies, restore):
+    for node in tree.nodes:
+        if node.type == "GROUP" and node.node_tree:
+            # Only muted materials share the temporary, recursively muted copy.
+            group = node.node_tree
+            if group not in copies:
+                copies[group] = group.copy()
+                restore.callback(bpy.data.node_groups.remove, copies[group])
+                mute_emission(copies[group], copies, restore)
+            restore.callback(setattr, node, "node_tree", group)
+            node.node_tree = copies[group]
+        elif node.type in {"BSDF_PRINCIPLED", "EMISSION"}:
+            socket = node.inputs["Strength" if node.type == "EMISSION" else "Emission Strength"]
+            restore.callback(setattr, socket, "default_value", socket.default_value)
+            socket.default_value = 0
+            for link in socket.links:
+                if not link.is_muted:
+                    restore.callback(setattr, link, "is_muted", False)
+                    link.is_muted = True
 
 
 def capture(a):
@@ -37,15 +59,7 @@ def capture(a):
     fixtures = {f["id"]: f for f in a.cfg["fixtures"]}
     lights = [o for o in s.objects if o.type == "LIGHT"]
     emitters = {name for src in [day, *fixtures.values()] for name in src.get("emitters", [])}
-    strengths = []
-    for material in bpy.data.materials:
-        if material.name not in emitters or not material.node_tree:
-            continue
-        for node in material.node_tree.nodes:
-            if node.type in {"BSDF_PRINCIPLED", "EMISSION"}:
-                socket = node.inputs["Strength" if node.type == "EMISSION" else "Emission Strength"]
-                links = [link for link in socket.links if not link.is_muted]
-                strengths.append((material.name, socket, socket.default_value, links))
+    materials = [m for m in bpy.data.materials if m.name in emitters and m.node_tree]
     for room in a.cfg["rooms"]:
         rid = room["id"]
         outside = {pack["id"] for pack in room.get("propPacks", []) if pack.get("exterior")}
@@ -61,18 +75,22 @@ def capture(a):
         if "probeFixture" in room:
             sources = [("", day), ("-fixture", fixtures[room["probeFixture"]])]
         for suffix, source in sources:
-            s.world = world if source is None or source is day else None
-            for light in lights:
-                light.hide_render = light.data.type == "SUN" or (
-                    source is not None and light["source"] not in source.get("lights", [])
-                )
-            for name, socket, strength, links in strengths:
-                active = source is None or name in source.get("emitters", [])
-                socket.default_value = strength if active else 0
-                for link in links:
-                    link.is_muted = not active
-            r.filepath = str(a.assets / (rid + suffix + ".hdr"))
-            bpy.ops.render.render(write_still=True)
+            with ExitStack() as restore:
+                if source is not None and source is not day:
+                    restore.callback(setattr, s, "world", world)
+                    s.world = None
+                for light in lights:
+                    restore.callback(setattr, light, "hide_render", light.hide_render)
+                    light.hide_render = light.data.type == "SUN" or (
+                        source is not None and light["source"] not in source.get("lights", [])
+                    )
+                if source is not None:
+                    copies = {}
+                    for material in materials:
+                        if material.name not in source.get("emitters", []):
+                            mute_emission(material.node_tree, copies, restore)
+                r.filepath = str(a.assets / (rid + suffix + ".hdr"))
+                bpy.ops.render.render(write_still=True)
         (a.assets / (rid + ".json")).write_text(
             json.dumps({"center": center, "min": lo.tolist(), "max": hi.tolist()})
         )

@@ -141,15 +141,22 @@ def bake(a, s, receiver, groups, opened, kind, f, path):
     data = np.zeros((size, size, 4), "f")
     door = receiver["spill"][f["id"]] if kind == "spill" else None
     leaf = [o for o in s.objects if o.get("part") == door] if door else []
+    batches = {}
     for owners, targets in groups.items():
         # Remove the occluder for ordinary spill, but bake the leaf itself in situ.
         opening = dict(owners)
-        for obj in leaf:
-            obj.hide_render = door not in opening
+        hide_leaf = door is not None and door not in opening
         if not opened:
             opening = dict.fromkeys(opening, 0)
         if kind == "day":
             opening = receiver.get("dayOpen", {}) | opening
+        # Every pass starts closed. Drop zeroes only after overriding dayOpen.
+        motion = tuple(sorted((part, amount) for part, amount in opening.items() if amount))
+        batches.setdefault((motion, hide_leaf), []).extend(targets)
+    for (motion, hide_leaf), targets in batches.items():
+        opening = dict(motion)
+        for obj in leaf:
+            obj.hide_render = hide_leaf
         pose(cfg, s, opening)
         bpy.ops.object.select_all(action="DESELECT")
         for obj in targets:
