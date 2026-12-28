@@ -51,6 +51,8 @@ Wait for preview scripts to exit successfully and confirm the image files exist 
 Use roughly {config['review_views']} representative views for review. Small preview renders are fine. Reopen the packed file, check the result and report limitations.
 Helper config: context.json. Specs: {scripts.ROOT / 'docs/minimum_tools/appearance_and_scoring.md'} (use context.json here).
 Host or Blender: from aha3d.video_input.survey import Survey, mirror_quadrant
+Host or Blender (repeating photo textures): from aha3d.appearance.tile_frame import even_light, erode, max_rectangle, seamless_tile
+For repeating fabric, wood, plaster or stone tiles, trim shaded borders with erode(even_light(rgb, region), 3) -> max_rectangle(mask) -> seamless_tile(crop) (choosing another crop if the clean region is too small), preserve grain direction and physical repeat scale, and inspect a 2x2 tiled proof plus a close-up render at target UV scale. Reserve mirror_quadrant for deliberately symmetric motifs such as rugs.
 s = Survey.open("context.json")  # best_views, rectify
 Blender: `from aha3d.video_input import direct_joint_blender`. Reuse direct_joint_blender.preview_pairs(scene, [s.frames[i] for i in slots], out) and direct_joint_blender.verify(scene, s.frames, original) with original = direct_joint_blender.geometry(scene, s.frames) before edits.
 Use aha3d.procedural.floor_measure for grain, window_screens for panes and aha3d.video_input.score_views.score with device="auto" for RGB on the host so it uses the reserved GPU when available. Host handles final review and optional selective_fit.
