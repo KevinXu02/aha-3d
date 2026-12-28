@@ -9,7 +9,7 @@ For furniture layout editing use the [browser export guide](../../../docs/BROWSE
 
 1. **Isolate the run.** Follow [setup](scripts/README.md#run-setup). For connected rooms [fit thresholds](references/integration_and_qa.md#thresholds) in an assembly copy.
    **Done when:** all source collections and materials resolve and each output has a destination outside the inputs.
-2. **Lock measurements.** Replace the [example](scripts/manifest.example.json) using the [field guide](scripts/README.md#manifest). For a focused edit reuse the locked run and revise only affected records.
+2. **Lock measurements.** Replace the [example](scripts/manifest.example.json) using the [field guide](scripts/README.md#manifest). For a focused edit reuse the locked run and revise only affected records. Run `audit_joints.py` on the assembled scene, repair or disable every failed joint, and rerun until `joint_audit.json` passes before baking.
    **Done when:** every moving mesh has one owner, every connecting door spans two aligned openings and all receivers, controls and sound anchors use the same world frame.
 3. **Dispatch specialists** in parallel after measurement. Use only the relevant rows below for a focused edit. Return measurement corrections to the manifest owner before dependent work resumes.
    **Done when:** every writer has stopped and returned changed paths, evidence and unresolved dependencies.

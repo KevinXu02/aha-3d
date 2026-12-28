@@ -29,6 +29,7 @@ if (stage === 'bake') {
     blender(source, 'audit_bulbs')
     blender(source, 'extract_and_pack_uv2')
   }
+  blender(packed, 'audit_joints')
   blender(packed, 'bake_lightmaps')
   blender(packed, 'capture_hdr_probe')
   execFileSync(process.env.PYTHON ?? 'python3', [script('denoise_and_encode'), ...options], {

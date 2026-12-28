@@ -131,10 +131,12 @@ def main():
             ctrl.update_tag()
             bpy.context.view_layer.update()
             actual = ctrl.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world.copy()
-            distance = (actual.translation - closed.translation).length
+            delta = actual.translation - closed.translation
+            distance = delta.length
             angle = closed.to_quaternion().rotation_difference(actual.to_quaternion()).angle
             assert max(distance, angle) > 1e-5, name
-            samples.append({'value': value, 'distance': distance, 'angle': angle})
+            samples.append({'value': value, 'distance': distance, 'angle': angle,
+                            'displacement_world_m': list(delta)})
             assert all(scene.objects[other]['Open'] == 0 for other in controls if other != name)
         ctrl['Open'] = 0.
         ctrl.update_tag()
