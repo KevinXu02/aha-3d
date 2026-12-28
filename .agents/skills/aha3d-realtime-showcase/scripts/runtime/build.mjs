@@ -17,19 +17,19 @@ if (stage === 'bake') {
   const packed = resolve(out, 'packed.blend')
   const options = ['--manifest', manifest, '--out', out]
   const script = (name) => sibling('visual', 'bake/' + name + '.py')
-  function blender(file, name) {
+  function blender(file, name, ...extra) {
     execFileSync(process.env.BLENDER ?? 'blender',
-      ['-b', file, '--python-exit-code', '1', '-P', script(name), '--', ...options],
+      ['-b', file, '--python-exit-code', '1', '-P', script(name), '--', ...options, ...extra],
       { stdio: 'inherit' })
   }
   if (source === packed) throw Error('Choose a distinct output folder')
+  blender(source, 'audit_joints', '--mode', 'source')
   if (!existsSync(packed)) {
     if (cfg.artwork?.length) blender(source, 'audit_zfight')
     if (cfg.cavities?.length) blender(source, 'measure_cavity_clearance')
     blender(source, 'audit_bulbs')
     blender(source, 'extract_and_pack_uv2')
   }
-  blender(packed, 'audit_joints')
   blender(packed, 'bake_lightmaps')
   blender(packed, 'capture_hdr_probe')
   execFileSync(process.env.PYTHON ?? 'python3', [script('denoise_and_encode'), ...options], {

@@ -136,7 +136,7 @@ def main():
             angle = closed.to_quaternion().rotation_difference(actual.to_quaternion()).angle
             assert max(distance, angle) > 1e-5, name
             samples.append({'value': value, 'distance': distance, 'angle': angle,
-                            'displacement_world_m': list(delta)})
+                            'displacement_world_m': list(delta * scene.unit_settings.scale_length)})
             assert all(scene.objects[other]['Open'] == 0 for other in controls if other != name)
         ctrl['Open'] = 0.
         ctrl.update_tag()
