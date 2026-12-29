@@ -77,7 +77,7 @@ class Mesh:
     @cached_property
     def slab(self):
         # Sum area over coplanar face clusters (vectorized) so thin-panel
-        # thickness is invariant to mesh subdivision and stays fast on large rooms.
+        # thickness is invariant to mesh subdivision and rounding boundaries.
         t = self.v[self.f]
         normals = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
         area = np.linalg.norm(normals, axis=1)
@@ -85,35 +85,38 @@ class Mesh:
         if not valid.any():
             return 0.0, np.array([0., 0., 1.]), math.inf
         unit = normals[valid] / area[valid, None]
-        flip = (unit[:, 0] < -1e-6) | ((abs(unit[:, 0]) <= 1e-6) & (unit[:, 1] < -1e-6)) | (
-            (abs(unit[:, 0]) <= 1e-6) & (abs(unit[:, 1]) <= 1e-6) & (unit[:, 2] < 0)
-        )
-        canon = np.where(flip[:, None], -unit, unit)
-        offsets = (t[valid].mean(1) * canon).sum(1)
+        centers = t[valid].mean(1)
         a_val = area[valid]
-        # Quantize canonical normal (0.01), signed orientation (0/1), and offset (1 mm)
-        # into a single 1D int64 key so np.unique runs at C speed on large meshes.
-        n_keys = np.round(canon * 100).astype(np.int64) + 100
+
+        def cluster_offsets(offs, weights, eps=5e-4):
+            order = np.argsort(offs)
+            so, sw = offs[order], weights[order]
+            splits = np.flatnonzero(np.diff(so) > eps) + 1
+            starts = np.concatenate(([0], splits))
+            c_area = np.add.reduceat(sw, starts)
+            c_off = np.add.reduceat(so * sw, starts) / c_area
+            return c_area, c_off
+
+        # Coarse signed-normal bin only to seed candidate dominant face directions,
+        # then refine with exact angular dot-product tolerance (|dot| >= 0.9999).
+        n_keys = np.round(unit * 100).astype(np.int64) + 100
         dir_key = (n_keys[:, 0] << 16) | (n_keys[:, 1] << 8) | n_keys[:, 2]
-        sign_bit = flip.astype(np.int64)
-        o_keys = np.round(offsets * 1000).astype(np.int64)
-        keys = (o_keys << 25) | (sign_bit << 24) | dir_key
-        uniq, inv = np.unique(keys, return_inverse=True)
-        plane_area = np.bincount(inv, weights=a_val)
-        plane_off = np.bincount(inv, weights=a_val * offsets) / plane_area
-        # Pick the coplanar cluster with the largest total area; measure thickness
-        # only to opposite-facing parallel clusters so stepped trim/molding cannot
-        # masquerade as a sub-millimetre slab.
-        top = int(plane_area.argmax())
-        top_area = float(plane_area[top])
-        n_mask = inv == top
-        n_vec = (a_val[n_mask, None] * canon[n_mask]).sum(0)
+        _, inv = np.unique(dir_key, return_inverse=True)
+        seed = int(np.bincount(inv, weights=a_val).argmax())
+        seed_mask = inv == seed
+        n_vec = (a_val[seed_mask, None] * unit[seed_mask]).sum(0)
         n = n_vec / max(float(np.linalg.norm(n_vec)), 1e-15)
-        u_dir = uniq & 0xFFFFFF
-        u_sign = (uniq >> 24) & 1
-        opposite = (u_dir == u_dir[top]) & (u_sign != u_sign[top]) & (plane_area >= .1 * top_area)
-        gaps = abs(plane_off[opposite] - plane_off[top])
-        thickness = float(gaps[gaps > .0001].min(initial=math.inf))
+        dots = unit @ n
+        same = dots >= .9999
+        s_area, s_off = cluster_offsets(centers[same] @ n, a_val[same])
+        top = int(s_area.argmax())
+        top_area, top_off = float(s_area[top]), float(s_off[top])
+        opp = dots <= -.9999
+        thickness = math.inf
+        if opp.any():
+            o_area, o_off = cluster_offsets(centers[opp] @ n, a_val[opp])
+            gaps = abs(o_off[o_area >= .1 * top_area] - top_off)
+            thickness = float(gaps[gaps > .0001].min(initial=math.inf))
         return top_area, n, thickness
 
 
