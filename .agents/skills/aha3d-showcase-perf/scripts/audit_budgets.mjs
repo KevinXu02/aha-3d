@@ -193,10 +193,37 @@ function texture(name, b) {
 }
 
 function glb(file, b) {
-  assert(b.toString('ascii', 0, 4) === 'glTF' && b.readUInt32LE(4) === 2 &&
+  assert(b.length >= 20 && b.toString('ascii', 0, 4) === 'glTF' && b.readUInt32LE(4) === 2 &&
     b.readUInt32LE(8) === b.length && b.toString('ascii', 16, 20) === 'JSON', 'Invalid GLB 2 header')
-  const end = 20 + b.readUInt32LE(12)
+  const jsonLen = b.readUInt32LE(12)
+  const end = 20 + jsonLen
+  assert(end <= b.length, 'GLB JSON chunk exceeds file size')
   const g = JSON.parse(b.toString('utf8', 20, end))
+  let binLen = 0
+  if (end < b.length) {
+    assert(end + 8 <= b.length && b.toString('ascii', end + 4, end + 8) === 'BIN\0', 'Invalid GLB BIN chunk header')
+    binLen = b.readUInt32LE(end)
+    assert(end + 8 + binLen <= b.length, 'GLB BIN chunk exceeds file size')
+  }
+  const bufferLengths = (g.buffers ?? []).map((buf) => {
+    const need = buf.byteLength ?? 0
+    if (buf.uri?.startsWith('data:')) {
+      const len = Buffer.from(buf.uri.split(',')[1] ?? '', 'base64').length
+      assert(len >= need, 'GLB data URI buffer truncated')
+      return len
+    }
+    if (buf.uri) {
+      const len = statSync(resolve(dirname(file), decodeURIComponent(buf.uri))).size
+      assert(len >= need, 'External GLB buffer truncated: ' + buf.uri)
+      return len
+    }
+    assert(binLen > 0 && binLen >= need, 'GLB BIN chunk missing or truncated')
+    return binLen
+  })
+  for (const view of g.bufferViews ?? []) {
+    const blen = bufferLengths[view.buffer]
+    assert(blen != null && (view.byteOffset ?? 0) + (view.byteLength ?? 0) <= blen, 'GLB bufferView out of range')
+  }
   for (const [i, image] of (g.images ?? []).entries()) {
     const name = file + '#image' + i
     if (image.uri?.startsWith('data:')) texture(name, Buffer.from(image.uri.split(',')[1], 'base64'))
