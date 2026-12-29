@@ -23,7 +23,13 @@ if (stage === 'bake') {
       { stdio: 'inherit' })
   }
   if (source === packed) throw Error('Choose a distinct output folder')
-  blender(source, 'audit_joints', '--mode', 'source')
+  const hasJoints = cfg.props?.some(p =>
+    !['switch', 'player', 'motor'].includes(p.kind) &&
+    !p.fixture &&
+    ('angle' in p || 'displacement' in p) &&
+    (p.objects?.length || p.angle || p.displacement?.some(Boolean))
+  )
+  if (hasJoints) blender(source, 'audit_joints', '--mode', 'source')
   if (!existsSync(packed)) {
     if (cfg.artwork?.length) blender(source, 'audit_zfight')
     if (cfg.cavities?.length) blender(source, 'measure_cavity_clearance')
