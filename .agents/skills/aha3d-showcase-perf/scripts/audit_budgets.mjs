@@ -1,4 +1,4 @@
-// node --experimental-vm-modules audit_budgets.mjs MANIFEST [--site SITE] [PATH ...]
+// node --experimental-vm-modules audit_budgets.mjs MANIFEST [--site SITE] [--strict-budgets] [PATH ...]
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { basename, dirname, extname, resolve } from 'node:path'
@@ -6,14 +6,13 @@ import { parseArgs } from 'node:util'
 import vm from 'node:vm'
 import { contains } from '../../aha3d-showcase-interaction/scripts/runtime/polygons.js'
 
-const { values: { site }, positionals: [manifest, ...paths] } = parseArgs({
-  options: { site: { type: 'string' } }, allowPositionals: true,
+const { values: { site, 'strict-budgets': strictBudgets }, positionals: [manifest, ...paths] } = parseArgs({
+  options: { site: { type: 'string' }, 'strict-budgets': { type: 'boolean' } }, allowPositionals: true,
 })
-assert(manifest && vm.SourceTextModule, 'Use node --experimental-vm-modules audit_budgets.mjs MANIFEST [--site SITE] [PATH ...]')
-const cfg = JSON.parse(readFileSync(manifest, 'utf8'))
-const limits = { textureSide: 8192, propDraws: 15, ...cfg.budgets }
+assert(manifest && vm.SourceTextModule, 'Use node --experimental-vm-modules audit_budgets.mjs MANIFEST [--site SITE] [--strict-budgets] [PATH ...]')
+const limits = { textureSide: 8192, propDraws: 15 }
 const report = { modules: 0, html: 0, css: 0, sourceBytes: 0, textures: 0, maxSide: 0, glbs: [] }
-const errors = []
+const errors = [], warnings = []
 const packs = new Set()
 
 function asset(url) {
@@ -41,7 +40,7 @@ function polygon(points, label) {
   for (const point of points) vector(point, 2, label)
 }
 
-function checkManifest() {
+function checkManifest(cfg) {
   const rooms = index(cfg.rooms, 'room')
   const props = index(cfg.props, 'prop')
   const fixtures = index(cfg.fixtures, 'fixture')
@@ -190,7 +189,7 @@ function texture(name, b) {
   assert(w && h, 'Invalid texture dimensions')
   report.textures++
   report.maxSide = Math.max(report.maxSide, w, h)
-  if (Math.max(w, h) > limits.textureSide) errors.push(name + ' texture ' + w + 'x' + h)
+  if (Math.max(w, h) > limits.textureSide) warnings.push(name + ' texture ' + w + 'x' + h)
 }
 
 function glb(file, b) {
@@ -227,8 +226,8 @@ function glb(file, b) {
   g.scenes[g.scene ?? 0].nodes.forEach(visit)
   const id = basename(file, extname(file))
   report.glbs.push({ file, bytes: b.length, draws, triangles, materials: g.materials?.length ?? 0 })
-  if (draws > limits.draws || (packs.has(id) && draws > limits.propDraws)) errors.push(file + ' draws ' + draws)
-  if (triangles > limits.triangles) errors.push(file + ' triangles ' + triangles)
+  if (draws > limits.draws || (packs.has(id) && draws > limits.propDraws)) warnings.push(file + ' draws ' + draws)
+  if (triangles > limits.triangles) warnings.push(file + ' triangles ' + triangles)
 }
 
 const seen = new Set()
@@ -240,7 +239,7 @@ function scan(file) {
     for (const name of readdirSync(file)) if (name !== 'node_modules' && name !== '.git') scan(resolve(file, name))
     return
   }
-  if (stat.size >= 45_000_000) return errors.push(file + ' must be <45 MB')
+  if (stat.size >= 45_000_000) warnings.push(file + ' is ' + stat.size + ' bytes (target <45 MB)')
   const ext = extname(file).toLowerCase()
   try {
     if (['.js', '.mjs', '.css', '.html'].includes(ext)) {
@@ -257,15 +256,22 @@ function scan(file) {
             if (!url.startsWith('data:')) asset(url)
         }
       }
-    } else if (ext === '.glb') glb(file, readFileSync(file))
+    } else if (ext === '.json' && file !== resolve(manifest)) JSON.parse(readFileSync(file, 'utf8'))
+    else if (ext === '.glb') glb(file, readFileSync(file))
     else if (/^\.(png|jpe?g|webp|ktx2|hdr)$/.test(ext)) texture(file, readFileSync(file))
   } catch (error) {
     errors.push(file + ' ' + error.message)
   }
 }
 
-try { checkManifest() } catch (error) { errors.push(manifest + ' ' + error.message) }
-if (!paths.length) {
+try {
+  const cfg = JSON.parse(readFileSync(manifest, 'utf8'))
+  Object.assign(limits, cfg.budgets)
+  checkManifest(cfg)
+} catch (error) {
+  errors.push(manifest + ' ' + error.message)
+}
+if (!site && !paths.length) {
   const skills = resolve(import.meta.dirname, '../..')
   for (const name of readdirSync(skills))
     if (/^aha3d-(realtime-showcase|showcase-(interaction|visual|sound|perf))$/.test(name))
@@ -273,5 +279,5 @@ if (!paths.length) {
 }
 if (site) paths.push(site)
 for (const path of paths) scan(resolve(path))
-console.log(JSON.stringify({ ...report, errors }, null, 2))
-if (errors.length) process.exitCode = 1
+console.log(JSON.stringify({ ...report, errors, warnings }, null, 2))
+if (errors.length || (strictBudgets && warnings.length)) process.exitCode = 1

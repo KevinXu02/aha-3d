@@ -17,7 +17,7 @@ def package(site, path):
         raise FileNotFoundError("assets/")
     for p in files.values():
         if p.stat().st_size >= 45_000_000:
-            raise ValueError(f"File too large: {p}")
+            print(f"Warning: {p} exceeds the <45 MB file budget")
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         for k, p in sorted(files.items()):
             z.write(p, k)

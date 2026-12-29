@@ -2,7 +2,7 @@
 
 ## Budget audit
 
-From the [run directory](../../aha3d-realtime-showcase/scripts/README.md#run-setup) invoke [audit_budgets.mjs](../scripts/audit_budgets.mjs) independently for a baseline. Omit `--site run/site` before assembly. Append paths to narrow the source scan.
+From the [run directory](../../aha3d-realtime-showcase/scripts/README.md#run-setup) invoke [audit_budgets.mjs](../scripts/audit_budgets.mjs) independently for a baseline. With `--site run/site` the audit scans the site and any explicitly added paths. Omit it for a source scan. Budget overruns warn unless you pass `--strict-budgets`.
 
 ```sh
 node --experimental-vm-modules skills/aha3d-showcase-perf/scripts/audit_budgets.mjs showcase_manifest.json --site run/site

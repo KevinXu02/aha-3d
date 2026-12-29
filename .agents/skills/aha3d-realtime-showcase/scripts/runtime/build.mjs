@@ -33,7 +33,7 @@ if (stage === 'bake') {
   if (!existsSync(packed)) {
     if (cfg.artwork?.length) blender(source, 'audit_zfight')
     if (cfg.cavities?.length) blender(source, 'measure_cavity_clearance')
-    blender(source, 'audit_bulbs')
+    if (cfg.fixtures?.some(f => f.bulbs?.length)) blender(source, 'audit_bulbs')
     blender(source, 'extract_and_pack_uv2')
   }
   blender(packed, 'bake_lightmaps')

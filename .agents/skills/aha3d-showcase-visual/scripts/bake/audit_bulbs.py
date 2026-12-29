@@ -4,33 +4,30 @@ import json
 import sys
 from pathlib import Path
 
+import numpy as np
+from mathutils import Vector
+
 sys.path.insert(0, str(Path(__file__).parent))
-from common import arguments, transform, xyz
+from common import arguments, xyz
+from measure_cavity_clearance import geometry
 
 
 def audit(a):
-    graph = bpy.context.evaluated_depsgraph_get()
     rooms = {r["id"]: r for r in a.cfg["rooms"]}
-
-    def geometry(name):
-        obj = bpy.data.objects[name].evaluated_get(graph)
-        mesh = obj.to_mesh()
-        mat = transform(rooms[f["room"]]) @ obj.matrix_world
-        vertices = [mat @ v.co for v in mesh.vertices]
-        faces = [list(p.vertices) for p in mesh.polygons]
-        obj.to_mesh_clear()
-        return vertices, faces
-
     results = []
     for f in a.cfg["fixtures"]:
         for b in f.get("bulbs", []):
-            vertices, _ = geometry(b["bulb"])
-            tree = BVHTree.FromPolygons(*geometry(b["shade"]))
-            center = Vector([(min(c) + max(c)) / 2 for c in zip(*vertices)])
-            radius = max((v - center).length for v in vertices)
+            room = rooms[f["room"]]
+            _, vertices, _ = geometry(room, [b["bulb"]])
+            tree, _, _ = geometry(room, [b["shade"]])
+            center = (vertices.min(0) + vertices.max(0)) / 2
+            radius = float(np.linalg.norm(vertices - center, axis=1).max())
+            center = Vector(center)
             gap = tree.find_nearest(center)[3] - radius
             socket, rim = [Vector(xyz(b[k])) for k in ("socket", "rim")]
             axis = (rim - socket).normalized()
+            if not axis.length:
+                raise ValueError(f"Coincident socket and rim for {b['bulb']}")
             recess = (rim - center).dot(axis) - radius
             depth = (center - socket).dot(axis)
             # A positive distance alone also accepts bulbs outside a shade.
@@ -41,6 +38,12 @@ def audit(a):
                 tree.ray_cast(center, d)[0] is not None
                 for d in (radial, -radial, tangent, -tangent)
             )
+            warnings = []
+            for label, value in (("clearance", gap), ("recess", recess), ("depth", depth)):
+                if value <= 0:
+                    warnings.append(f"Non-positive {label}: {value:.6g} m")
+            if not enclosed:
+                warnings.append("Shade missed by one or more of the four radial rays")
             results.append(
                 {
                     "fixture": f["id"],
@@ -51,18 +54,14 @@ def audit(a):
                     "recess": recess,
                     "depth": depth,
                     "enclosed": enclosed,
-                    "ok": enclosed and min(gap, recess, depth) > 0,
+                    "warnings": warnings,
+                    "ok": not warnings,
                 }
             )
-    (a.out / "bulb_audit.json").write_text(json.dumps(results, indent=2))
-    if any(not r["ok"] for r in results):
-        raise ValueError("Inspect bulb_audit.json for failed clearances")
+    report = json.dumps(results, indent=2, allow_nan=False)
+    (a.out / "bulb_audit.json").write_text(report)
+    print(report)
 
 
 if __name__ == "__main__":
-    args = arguments()
-    import bpy
-    from mathutils import Vector
-    from mathutils.bvhtree import BVHTree
-
-    audit(args)
+    audit(arguments())

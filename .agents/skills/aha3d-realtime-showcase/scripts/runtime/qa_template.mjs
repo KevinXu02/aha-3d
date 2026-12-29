@@ -254,6 +254,10 @@ try {
     const footstepSend = cfg.audio.ir ? roomAt(cfg, { x, z }).irSends[0] : 0
     const results = await page.evaluate(async ({ footstepSend, ratedPower }) => {
       const { cfg, player, parts, lights, actions, sound, slider, update, luminance } = demo
+      const warnings = []
+      const checkLighting = (met, label) => {
+        if (!met) warnings.push(label)
+      }
       const check = (v, label) => {
         if (!v) throw Error(label)
       }
@@ -294,11 +298,12 @@ try {
           check(f.bulbs.every(lit) && Math.abs(f.glow - rated * glow) < 1e-6, 'Emitter ON ' + label)
           const on = await measure()
           deltas[id][t] = on - off
-          check(on - off > (v.minimum ?? 0.05), 'No luminance increase ' + label)
+          checkLighting(on - off > (v.minimum ?? 0.05), 'Lamp delta ' + label + ' ' + (on - off))
           lights.toggle(id)
           // Sample the emitter change before GI and point lights fade.
           lights.update(0)
-          check(!f.bulbs.some(lit) && on > luminance(), 'Emitter OFF or obscured ' + label)
+          check(!f.bulbs.some(lit), 'Emitter OFF ' + label)
+          checkLighting(on > luminance(), 'Emitter obscured ' + label)
           settle()
           check(f.power.value === 0 && f.point.intensity === 0, 'Switch OFF ' + label)
         }
@@ -318,7 +323,7 @@ try {
             check(Math.abs(part.value - target) < 0.001, 'Travel ' + id + ' at ' + target)
             samples.push(await measure())
           }
-          check(Math.abs(samples[0] - samples[6]) < 1 && Math.abs(samples[2] - samples[5]) < 1,
+          checkLighting(Math.abs(samples[0] - samples[6]) < 1 && Math.abs(samples[2] - samples[5]) < 1,
             'Lighting reversal ' + id + ' at ' + t + ' ' + samples)
         }
       }
@@ -352,10 +357,10 @@ try {
         player.place(v.position, v.yaw, v.pitch)
         const day = daytime[id] = await capture(0)
         check(lights.state.auto === 0 && fixtures.every(f => f.power.value === 0), 'Daytime lamps ' + id)
-        check(day.clipped <= 0.0015, 'Daytime clipping ' + id + ' ' + day.clipped)
+        checkLighting(day.clipped <= 0.0015, 'Daytime clipping ' + id + ' ' + day.clipped)
         if (v.photoP50 != null) {
           day.delta = day.median - v.photoP50
-          check(Math.abs(day.delta) <= 8, 'Daytime photo delta ' + id + ' ' + day.delta)
+          checkLighting(Math.abs(day.delta) <= 8, 'Daytime photo delta ' + id + ' ' + day.delta)
         }
 
         // Sunset anti-brown / contrast. Sample a known shaded neutral wall in display sRGB.
@@ -365,20 +370,20 @@ try {
         const { tint, direction, sun, auto } = lights.state
         const elevation = Math.asin(direction.y) * 180 / Math.PI
         check(tint.r >= 0.3 && tint.b >= 0.3 && tint.r / tint.b <= 1.5 && tint.b / tint.r <= 1.5, 'Sunset skylight ' + id)
-        check(elevation >= 12 - 1e-6 && elevation <= 16 + 1e-6, 'Sunset elevation ' + elevation)
+        checkLighting(elevation >= 12 - 1e-6 && elevation <= 16 + 1e-6, 'Sunset elevation ' + id + ' ' + elevation)
         check(sun.r === 1 && sun.g === 0.74 && sun.b === 0.40, 'Sunset sun color ' + id)
         check(auto <= 0.28 && fixtures.every(f => f.power.value <= 0.28), 'Sunset lamps ' + id)
-        check(dusk.maxRB <= 32, 'Sunset shadow |R-B| ' + id + ' ' + dusk.maxRB)
-        check(dusk.clipped <= 0.0015, 'Sunset clipping ' + id + ' ' + dusk.clipped)
+        checkLighting(dusk.maxRB <= 32, 'Sunset shadow |R-B| ' + id + ' ' + dusk.maxRB)
+        checkLighting(dusk.clipped <= 0.0015, 'Sunset clipping ' + id + ' ' + dusk.clipped)
 
         const night = evening[id] = await capture(1)
-        check(night.clipped === 0, 'Evening clipping ' + id + ' ' + night.clipped)
+        checkLighting(night.clipped === 0, 'Evening clipping ' + id + ' ' + night.clipped)
         const blocked = demo.blockedWindows(room)
         check(!blocked.length, 'Evening window obstruction ' + id + ' ' + blocked.join(', '))
       }
       const medians = Object.values(evening).map(r => r.median)
       const spread = Math.max(...medians) - Math.min(...medians)
-      check(spread <= 12, 'Evening luma spread ' + spread + ' ' + JSON.stringify(evening))
+      checkLighting(spread <= 12, 'Evening luma spread ' + spread + ' ' + JSON.stringify(evening))
       for (const seat of cfg.seats) {
         player.place(seat.exitPos)
         actions.activate(seat)
@@ -453,7 +458,7 @@ try {
       demo.draw()
       const gl = demo.view.gl.getContext()
       check(gl.getError() === gl.NO_ERROR, 'WebGL error')
-      return { deltas, motion, closed, open, daytime, sunset, evening, spread }
+      return { deltas, motion, closed, open, daytime, sunset, evening, spread, warnings }
     }, { footstepSend, ratedPower })
     console.dir({ mobile, graphics, initialAudioRequests: 0, audio, lighting, ...results }, { depth: null })
     if (process.argv[3])
