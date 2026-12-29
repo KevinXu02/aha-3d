@@ -76,18 +76,45 @@ class Mesh:
 
     @cached_property
     def slab(self):
-        # Measure between broad parallel faces, even when a pull is welded
-        # to the panel. Ignore bevels and small end caps.
+        # Sum area over coplanar face clusters (vectorized) so thin-panel
+        # thickness is invariant to mesh subdivision and stays fast on large rooms.
         t = self.v[self.f]
         normals = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
         area = np.linalg.norm(normals, axis=1)
-        i = area.argmax()
-        n = normals[i] / max(area[i], 1e-15)
-        parallel = (area >= .1 * area[i]) & (abs(normals @ n) >= .9999 * area)
-        gaps = abs((t[parallel].mean(1) - t[i].mean(0)) @ n)
-        # A single sheet has no measurable face pair.
-        thickness = gaps[gaps > .0001].min(initial=math.inf)
-        return area[i], n, thickness
+        valid = area > 1e-12
+        if not valid.any():
+            return 0.0, np.array([0., 0., 1.]), math.inf
+        unit = normals[valid] / area[valid, None]
+        flip = (unit[:, 0] < -1e-6) | ((abs(unit[:, 0]) <= 1e-6) & (unit[:, 1] < -1e-6)) | (
+            (abs(unit[:, 0]) <= 1e-6) & (abs(unit[:, 1]) <= 1e-6) & (unit[:, 2] < 0)
+        )
+        canon = np.where(flip[:, None], -unit, unit)
+        offsets = (t[valid].mean(1) * canon).sum(1)
+        a_val = area[valid]
+        # Quantize canonical normal (0.01), signed orientation (0/1), and offset (1 mm)
+        # into a single 1D int64 key so np.unique runs at C speed on large meshes.
+        n_keys = np.round(canon * 100).astype(np.int64) + 100
+        dir_key = (n_keys[:, 0] << 16) | (n_keys[:, 1] << 8) | n_keys[:, 2]
+        sign_bit = flip.astype(np.int64)
+        o_keys = np.round(offsets * 1000).astype(np.int64)
+        keys = (o_keys << 25) | (sign_bit << 24) | dir_key
+        uniq, inv = np.unique(keys, return_inverse=True)
+        plane_area = np.bincount(inv, weights=a_val)
+        plane_off = np.bincount(inv, weights=a_val * offsets) / plane_area
+        # Pick the coplanar cluster with the largest total area; measure thickness
+        # only to opposite-facing parallel clusters so stepped trim/molding cannot
+        # masquerade as a sub-millimetre slab.
+        top = int(plane_area.argmax())
+        top_area = float(plane_area[top])
+        n_mask = inv == top
+        n_vec = (a_val[n_mask, None] * canon[n_mask]).sum(0)
+        n = n_vec / max(float(np.linalg.norm(n_vec)), 1e-15)
+        u_dir = uniq & 0xFFFFFF
+        u_sign = (uniq >> 24) & 1
+        opposite = (u_dir == u_dir[top]) & (u_sign != u_sign[top]) & (plane_area >= .1 * top_area)
+        gaps = abs(plane_off[opposite] - plane_off[top])
+        thickness = float(gaps[gaps > .0001].min(initial=math.inf))
+        return top_area, n, thickness
 
 
 class Obstacles:
@@ -502,9 +529,10 @@ def slide(s, fixed, errors):
     options = []
     for handle, face_span, n, h in planes:
         cavity, tray, depth, outside = tray_and_cavity(s, fixed, n, h, len(planes) > 1)
-        # Orient independently of the displacement being audited. Use the
-        # actual span only as a tie-breaker (e.g. a bare panel vs its edge).
-        rank = (handle, cavity, outside, face_span)
+        # Orient independently of the displacement being audited: require
+        # valid cavity and open exterior clearance before handle tie-breakers
+        # so a small rear bumper inside the carcass cannot invert the front.
+        rank = (cavity, outside > .08, handle, outside, face_span)
         options.append((rank, cavity, tray, depth, n))
     _, cavity, tray, depth, n = max(options, key=lambda item: item[0])
     if .05 < travel < .2 * depth:
