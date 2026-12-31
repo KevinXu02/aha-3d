@@ -137,8 +137,9 @@ export function renderer(canvas, camera, cfg) {
     const next = quality.current
     if (next.name !== tier) {
       tier = next.name
-      const bakedAO = cfg.bakePreset === 'cavity' || (cfg.samples?.ao ?? 256) >= 256
-      settings.gtao = tier === 'Ultra' || (!!next.ao && !bakedAO)
+      // Every room loads baked GI. Keep an explicit Contact AO choice across tier changes.
+      const bakedAO = cfg.bakedAO ?? true
+      settings.gtao = settings.contactOverride ?? (!!next.ao && !bakedAO)
       settings.bloom = next.bloom
       ao?.dispose()
       ao = null
@@ -238,6 +239,15 @@ export function renderer(canvas, camera, cfg) {
     }
   }
 
+  function compileRoom(scene) {
+    const previous = gl.getRenderTarget()
+    gl.setRenderTarget(target)
+    try {
+      return gl.compileAsync(scene, camera)
+    } finally {
+      gl.setRenderTarget(previous)
+    }
+  }
   function render(scene) {
     gl.setRenderTarget(target)
     gl.render(scene, camera)
@@ -260,7 +270,7 @@ export function renderer(canvas, camera, cfg) {
     gl.setRenderTarget(null)
     quad.render(gl)
   }
-  const view = { gl, settings, render, reflectionVersion: 0, fitProbe, countProbe, fitRoom, isTouchDevice, isAppleTouch,
+  const view = { gl, settings, render, compileRoom, reflectionVersion: 0, fitProbe, countProbe, fitRoom, isTouchDevice, isAppleTouch,
     quality, resize, loader, disposeLoaders, get samples() { return target.samples },
     textureBytes: () => Math.ceil(probeBytes + surfaceBytes) }
   return view

@@ -43,11 +43,11 @@ export function touch(canvas, get, walk, actions, isTouchDevice) {
     nub.style.transform = `translate3d(${x - move.ox}px,${y - move.oy}px,0)`
   }
   canvas.addEventListener('pointerdown', e => {
-    if (e.pointerType !== 'touch') return
+    if (e.pointerType !== 'touch' || walk.mode === 'tour') return
     const rect = canvas.getBoundingClientRect()
     const short = Math.min(rect.width, rect.height)
     const x = e.clientX, y = e.clientY
-    const left = x - rect.left < rect.width / 2
+    const left = walk.mode === 'walk' && x - rect.left < rect.width / 2
     if (left ? move : look) return
     e.preventDefault()
     canvas.setPointerCapture(e.pointerId)

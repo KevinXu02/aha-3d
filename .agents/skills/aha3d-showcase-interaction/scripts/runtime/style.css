@@ -28,9 +28,18 @@ body {
   & button:hover, & button[aria-current] { background: #f2f0eb22 }
   & input { margin: 0; touch-action: none }
 }
-#quick, #nowPlaying { display: flex; align-items: center; top: var(--top); padding: 3px 8px; gap: 4px }
+#quick, #nowPlaying { display: flex; align-items: center; top: var(--top); padding: 3px 8px; gap: 4px; border-radius: 26px }
 #quick { right: var(--right); max-width: calc(100% - var(--left) - var(--right)) }
-#time { width: clamp(82px, 14vw, 180px); min-width: 50px }
+#quick button, #nowPlaying > button {
+  display: flex; gap: 6px; align-items: center; justify-content: center; border-radius: 24px; min-width: 38px;
+}
+#quick svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round }
+#presets { display: flex; position: relative; padding-bottom: 8px }
+#presets button { min-height: 34px }
+#time { position: absolute; width: 90%; bottom: -3px; left: 5%; height: 12px }
+#mute:not([aria-pressed=true]) .cross, #mute[aria-pressed=true] .waves { display: none }
+#guideBtn { font-weight: 600 }
+#prevMusic, #nextMusic { font-size: 23px }
 #nowPlaying { left: var(--left); z-index: 1 }
 #playlistToggle {
   display: flex; align-items: center; min-width: 0; gap: 8px;
@@ -46,24 +55,33 @@ body {
   & button { display: block; width: 100%; text-align: left; padding: 10px 16px; overflow-wrap: anywhere }
   & [aria-current] { font-weight: 600 }
 }
-#sheet {
-  background: #121214ee; padding: 18px; width: min(410px, 100vw - var(--left) - var(--right));
+#settings {
+  background: #121214ee; padding: 18px; width: min(820px, 100vw - var(--left) - var(--right));
   max-height: calc(100dvh - var(--top) - var(--bottom)); overflow: auto; overscroll-behavior: contain;
   &::backdrop { background: #12121470 }
   & form, & label { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 40px }
   & h1 { margin: 0; font-size: 20px; font-weight: 550 }
-  & hr, & form { border: 0; border-bottom: 1px solid #f2f0eb24; padding-bottom: 10px; margin-bottom: 10px }
+  & .columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px }
+  & h2 { font-size: 14px; font-weight: 550; margin: 16px 0 8px }
+  & #views, & #modes, & #moods { display: flex; gap: 5px; flex-wrap: wrap }
+  & #views button { text-align: left }
+  & #flash, & #auto { margin-top: 8px }
+  & #picker { width: 100%; max-width: 100% }
+  & form { border: 0; border-bottom: 1px solid #f2f0eb24; padding-bottom: 10px; margin-bottom: 10px }
   & select, & button { background: #f2f0eb12; border: 1px solid #f2f0eb24; border-radius: 5px }
-  & button:hover, & form button { background: #f2f0eb; color: #121214 }
+  & button:hover, & form button, & button[aria-pressed=true] { background: #f2f0eb; color: #121214 }
   & select { background: #29292b; max-width: 65%; padding: 7px }
   & input[type=range] { width: 48%; height: 32px }
   & output { margin-right: auto; opacity: .8; font-variant-numeric: tabular-nums }
 }
-#keys, #action, #load { left: 50%; transform: translateX(-50%); bottom: var(--bottom); padding: 10px 16px }
-#keys, #dot, #load, #stick { pointer-events: none }
+#keys, #action { left: 50%; transform: translateX(-50%); bottom: var(--bottom); padding: 10px 16px }
+#keys, #dot, #stick { pointer-events: none }
 #keys { white-space: nowrap; font-size: 12px }
 #action { bottom: calc(70px + var(--bottom)); min-height: 44px }
-#load { bottom: 50% }
+#loader { z-index: 2; position: fixed; inset: 0; background: #121214; display: grid; place-items: center }
+.nohud > :is(nav, #dot, #keys, #action, #stick, #torch) { visibility: hidden }
+body:not([data-camera-mode=walk]) :is(#stick, #dot, #keys, #action) { visibility: hidden }
+body[data-camera-mode=free] #room { cursor: grab }
 #stick, #torch { bottom: var(--bottom); display: none }
 #stick {
   position: fixed; left: var(--left); width: clamp(80px, 22vmin, 118px); aspect-ratio: 1;
@@ -83,4 +101,31 @@ body {
   #nowPlaying > button { padding-inline: 6px }
   #piece { max-width: 36vw }
   #keys { display: none }
+}
+@media (max-width: 720px) {
+  #settings .columns { grid-template-columns: minmax(0, 1fr); gap: 0 }
+  #quick :is(kbd, span) { display: none }
+  #quick button, #nowPlaying > button { padding-inline: 4px; min-width: min(11vw, 42px) }
+  #nowPlaying { right: var(--right) }
+  #playlistToggle { flex: 1 }
+  #piece { max-width: none }
+}
+@media (max-height: 500px) {
+  #playlist { max-height: calc(100dvh - var(--top) - 134px) }
+}
+
+/* In-world displays share a single system window, including playable content. */
+dialog.screen {
+  color-scheme: light dark; background: Canvas; color: CanvasText; padding: 0;
+  border: 1px solid #8886; border-radius: 12px; box-shadow: 0 16px 56px #0005;
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  &::backdrop { background: #0005 }
+  & :is(button,input,select) { font: inherit }
+  & :is(pre,code,kbd) { font-family: "SF Mono", Menlo, Monaco, Consolas, monospace }
+  & > header { display: grid; place-items: center; padding: 7px 78px; border-bottom: 1px solid #8884; font-weight: 500 }
+  & > header button {
+    position: absolute; left: 14px; width: 12px; height: 12px; border: none; border-radius: 50%;
+    background: #ff5f57; box-shadow: 19px 0 #febc2e, 38px 0 #28c840; cursor: pointer;
+  }
+  & > main { padding: clamp(20px, 4vw, 52px) }
 }

@@ -20,9 +20,14 @@
     "azimuth": 0.5,
     "sweep": 1.8
   },
-  "start": [0, 1.62, 1],
-  "eye": 1.62,
-  "time": 0.3,
+  "start": [0, 1.52, 1],
+  "eye": 1.52,
+  "time": 0,
+  "bakedAO": true,
+  "viewpoints": [
+    {"title": "Entry", "position": [0, 1.52, 1], "yaw": 0, "pitch": 0},
+    {"title": "Lamp", "position": [4, 1.52, 1], "yaw": 0, "pitch": 0.25}
+  ],
   "quality": "Auto",
   "scenes": [],
   "pixelBudget": 5000000,
@@ -134,6 +139,7 @@
       "room": "room_a",
       "kind": "door",
       "objects": ["LeafA"],
+      "frame": ["JambA", "SillA"],
       "pivot": [2, 0, -0.5],
       "angle": 1.57,
       "leaf": [0, 1],
@@ -199,10 +205,11 @@
       "objects": ["SeatA"],
       "eye": [-1, 1.1, 0],
       "yaw": 0,
-      "exitPos": [-1, 1.62, -0.8],
+      "exitPos": [-1, 1.52, -0.8],
       "clip": "move"
     }
   ],
+  "sceneId": "apartment",
   "_audio": "Supply real local recordings in media/. Surface names refer to clip keys.",
   "audio": {
     "playlists": [
@@ -244,25 +251,25 @@
     "routes": [
       {
         "door": "d1",
-        "from": [1.4, 1.62, 0],
-        "to": [2.6, 1.62, 0]
+        "from": [1.4, 1.52, 0],
+        "to": [2.6, 1.52, 0]
       }
     ],
     "rooms": {
-      "room_a": {"position": [0, 1.62, 1], "yaw": 0, "pitch": 0, "shadow": [0.1, 0.45, 0.05, 0.05]},
-      "room_b": {"position": [4, 1.62, 1], "yaw": 0, "pitch": 0, "shadow": [0.4, 0.4, 0.1, 0.1]}
+      "room_a": {"position": [0, 1.52, 1], "yaw": 0, "pitch": 0, "shadow": [0.1, 0.45, 0.05, 0.05]},
+      "room_b": {"position": [4, 1.52, 1], "yaw": 0, "pitch": 0, "shadow": [0.4, 0.4, 0.1, 0.1]}
     },
     "motion": {
-      "d1": {"position": [0.8, 1.62, 0], "yaw": -1.57, "pitch": -0.3},
-      "cabinet": {"position": [0, 1.62, -0.5], "yaw": 0, "pitch": -0.6}
+      "d1": {"position": [0.8, 1.52, 0], "yaw": -1.57, "pitch": -0.3},
+      "cabinet": {"position": [0, 1.52, -0.5], "yaw": 0, "pitch": -0.6}
     },
     "controls": {
-      "s1": {"position": [1, 1.62, 1], "yaw": 0, "pitch": -0.555}
+      "s1": {"position": [1, 1.52, 1], "yaw": 0, "pitch": -0.555}
     },
     "views": {
-      "f2": {"position": [4, 1.62, 1], "yaw": 0, "pitch": 0.66},
+      "f2": {"position": [4, 1.52, 1], "yaw": 0, "pitch": 0.66},
       "f1": {
-        "position": [0, 1.62, 1],
+        "position": [0, 1.52, 1],
         "yaw": 0,
         "pitch": 0.66
       }
@@ -271,7 +278,7 @@
       "clip": "hard",
       "position": [0, 0, 0],
       "door": "d1",
-      "listener": [3, 1.62, 0]
+      "listener": [3, 1.52, 0]
     }
   }
 }

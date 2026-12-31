@@ -2,14 +2,16 @@
 
 ## Mastering
 
-Keep masters outside `media/`. For every recording, including impulse responses, document the filename, source URL, recordist, license evidence and edits in `licenses.txt`. For music choose public-domain or licensed CC concert recordings, verify the recording and composition separately and credit the work, composer and performer.
+Use only CC0 or public-domain recordings for spatial foley, ambience and measured stereo impulse responses. Classical piano recordings and sampled instrument banks may also use CC BY or other Creative Commons licenses that permit the intended edits and distribution. Follow the license terms for each recording and bank. Verify the composition and recording separately and credit the work, composer and performer.
+
+Keep masters outside `media/`. For every recording, including impulse responses, document the filename, source URL, recordist, license evidence and edits in `licenses.txt`.
 
 Use FFmpeg on PATH. Trim leading silence on contacts and retain their transients. Match tracks at the default −17.5 LUFS. Choose mono for point sources and stereo for music and impulse responses.
 
 ```sh
 audio=skills/aha3d-showcase-sound/scripts/normalize_audio.py
 python3 "$audio" master track.wav media/track.mp3
-python3 "$audio" master motor.wav media/motor.opus --mono --loop
+python3 "$audio" master motor.wav media/motor.wav --mono --loop
 ```
 
 For reverb, use a measured stereo impulse response from a suitable room. Check both channels before export. Preserve their relative timing, level and decay. Trim any excess silence without cutting the onset or tail.
@@ -32,8 +34,10 @@ Map each `audio.instruments` ID to recordings `{midi, url, preload}`. Space root
 
 ## Playback
 
-Set `audio.playlists[]` with `id`, `title` and `tracks[]` of `{title,url}`. Position `audio.player` by `room`, `position` and `motor` clip. Use a `player` prop for transport and a `tape` prop with `playlist` ID for selection.
+Set top-level `sceneId` to a stable key in `media/scene_playlists.json`. Map each key to an ordered array of `{filename, title, label}` records. The optional short `label` appears in the HUD. Curate a different classical piano selection and first recording for every scene. Compare opening filenames across the release.
 
-For a combined site serve shared tracks once from `../assets/audio/*.mp3` and include their credits in each scene. Check the 18 kHz cutoff in the player room, motor gain below 0.03 and the change through an adjoining door.
+[audio.js](../scripts/runtime/audio.js) loads that list as `classical`, falling back to the flat array in `playlist.json` when the index is absent or the scene entry is missing or empty. Additional tapes use `audio.playlists[]` with `id`, `title` and `tracks[]` of `{title,url}`. Position `audio.player` by `room`, `position` and `motor` clip. Use a `player` prop for transport and a `tape` prop with `playlist` ID for selection.
 
-Expect zero audio requests before the first gesture and tracks only on demand after unlock. Pause, resume and switch rapidly between sets. Listen for only the last selection, with localized direct sound and, when `audio.musicIr` is supplied, a diffuse stereo tail when turning away. On mobile Safari check first touch, background return and the next gesture after interruption.
+For a combined site set `audio.library` to `../assets/audio/` to serve both indexes and shared tracks once and include their credits in each scene. Check the 18 kHz cutoff in the player room, motor gain below 0.03 and the change through an adjoining door.
+
+Only playlist metadata loads before the first gesture. Tracks load on demand after unlock. Pause, resume and switch rapidly between sets. Listen for only the last selection, with localized direct sound and, when `audio.musicIr` is supplied, a diffuse stereo tail when turning away. On mobile Safari check first touch, background return and the next gesture after interruption.

@@ -1,6 +1,6 @@
 ---
 name: aha3d-showcase-interaction
-description: First-person walkthrough controls for navigation, seating, articulated props, 3D inspection, touch input, HUD changes or scene selection.
+description: First-person walkthrough controls for navigation, seating, articulated props, 3D inspection, touch input, in-world screens, mini-games, the Berlin HUD or scene selection.
 ---
 
 # Walkthrough controls
@@ -11,5 +11,5 @@ description: First-person walkthrough controls for navigation, seating, articula
    **Done when:** each changed threshold passes both ways when open, blocks when shut and leaves a safe route out of each affected seat.
 3. **Bind** [motion and inspection](references/controls_and_hud.md#props) in [interact.js](scripts/runtime/interact.js) and [inspect.js](scripts/runtime/inspect.js).
    **Done when:** only the nearest visible target activates, each moving part reverses mid-travel and each inspected object leaves its original transform and lighting intact.
-4. **Connect** changed [HUD, touch or scene controls](references/controls_and_hud.md#interface). Report the routes, gestures and viewports exercised under [verification](../aha3d-realtime-showcase/references/integration_and_qa.md#verification).
+4. **Keep the Berlin HUD** and [control bindings](references/controls_and_hud.md#interface). Use the [minimal macOS window](references/controls_and_hud.md#screens) for computers and mini-games. Report the routes, gestures and viewports exercised under [verification](../aha3d-realtime-showcase/references/integration_and_qa.md#verification).
    **Done when:** each affected gesture fires once, overlays return focus on dismissal and slider drags leave camera and movement unchanged.

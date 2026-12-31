@@ -78,7 +78,8 @@ function checkManifest(cfg) {
     if (p.kind === 'key') assert(audio.instruments?.[p.instrument]?.some(
       sample => Number.isInteger(p.midi) && Math.abs(sample.midi - p.midi) <= 1), 'Missing sample for ' + p.id)
     if (p.aoMap) asset(p.aoMap)
-    if (p.kind === 'tape' || p.playlist) assert(playlists.has(p.playlist), 'Unknown playlist on ' + p.id)
+    if (p.kind === 'tape' || p.playlist)
+      assert(playlists.has(p.playlist) || (!site && cfg.sceneId && p.playlist === 'classical'), 'Unknown playlist on ' + p.id)
   }
   for (const seat of cfg.seats) {
     vector(seat.eye, 3, seat.id)
@@ -294,6 +295,10 @@ function scan(file) {
 try {
   const cfg = JSON.parse(readFileSync(manifest, 'utf8'))
   Object.assign(limits, cfg.budgets)
+  if (site && cfg.sceneId && cfg.audio.player) {
+    const { prepareAudio } = await import('../../aha3d-showcase-sound/scripts/runtime/audio.js')
+    await prepareAudio(cfg, url => JSON.parse(readFileSync(resolve(site, url), 'utf8')))
+  }
   checkManifest(cfg)
 } catch (error) {
   errors.push(manifest + ' ' + error.message)

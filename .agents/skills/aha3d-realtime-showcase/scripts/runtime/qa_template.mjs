@@ -3,6 +3,7 @@ import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { resolve, extname, sep } from 'node:path'
 import assert from 'node:assert/strict'
+import { prepareAudio } from '../../../aha3d-showcase-sound/scripts/runtime/audio.js'
 import { ratedPower } from '../../../aha3d-showcase-visual/scripts/runtime/time.js'
 import { roomAt } from '../../../aha3d-showcase-interaction/scripts/runtime/polygons.js'
 
@@ -36,11 +37,14 @@ const server = createServer(async (req, res) => {
 await new Promise((done) => server.listen(0, '127.0.0.1', done))
 const base = 'http://127.0.0.1:' + server.address().port + prefix
 
+const catalog = await prepareAudio(cfg, async url => JSON.parse(await readFile(resolve(root, url), 'utf8')))
 const { clips, ir, musicIr, playlists = [], instruments = {} } = cfg.audio
 const tracks = playlists.flatMap(p => p.tracks.map(t => t.url))
 const recordings = [...new Set([...Object.values(clips).flat(), ir, musicIr, ...tracks,
   ...Object.values(instruments).flat().map(s => s.url)].filter(Boolean))]
 const absolute = url => new URL(url, base).href
+const optionalIndex = catalog && absolute(catalog).endsWith('/playlist.json')
+  ? new URL('scene_playlists.json', absolute(catalog)).href : null
 const audioUrls = new Set(recordings.map(absolute)), musicUrls = tracks.map(absolute)
 
 async function checkLights(page, mobile, press) {
@@ -48,7 +52,7 @@ async function checkLights(page, mobile, press) {
   const initial = cfg.fixtures.map(() => null)
   for (const on of [true, false]) {
     if (mobile) await press('#torch')
-    else await page.keyboard.press('l')
+    else await page.keyboard.press('r')
     assert.equal(await page.evaluate(() => demo.flash.visible), on)
     assert.deepEqual(await overrides(), initial)
   }
@@ -88,7 +92,7 @@ async function checkLights(page, mobile, press) {
     await press('#menu')
     await press('#auto')
     assert.deepEqual(await overrides(), initial)
-    await press('#sheet form button')
+    await press('#resume')
   }
   return { controls: controls.length }
 }
@@ -139,17 +143,22 @@ try {
       errors.push(String(e))
       console.error(e)
     }
+    // Chromium reports the optional catalog miss as both a response and a console error.
+    let indexMiss = false
     page.on('console', (m) => {
+      if (indexMiss && m.location().url === optionalIndex &&
+          /^Failed to load resource: the server responded with a status of 404\b/.test(m.text())) return
       if (m.type() === 'error') fail(m.text())
     })
     page.on('pageerror', fail)
     page.on('requestfailed', (r) => fail(r.url()))
     page.on('response', (r) => {
-      if (r.status() >= 400) fail(r.url())
+      if (!indexMiss && r.status() === 404 && r.url() === optionalIndex) indexMiss = true
+      else if (r.status() >= 400) fail(r.url())
     })
     await page.route('**/*', (route) => {
       const url = route.request().url()
-      if (audioUrls.has(url) || url.includes('/assets/audio/')) audioRequests.push(url)
+      if (audioUrls.has(url) || (url.includes('/assets/audio/') && !url.endsWith('.json'))) audioRequests.push(url)
       if (musicUrls.includes(url)) musicRequests.push(url)
       if (!url.startsWith(base) && !url.startsWith(sharedAudio) && /^https?:/.test(url)) {
         fail(url)
@@ -159,6 +168,7 @@ try {
     })
     await page.goto(base + '?qa')
     await page.waitForFunction(() => window.demo, {}, { timeout: 90000 })
+    if (indexMiss) assert.deepEqual(await page.evaluate(() => demo.cfg.audio.playlists[0]), playlists[0])
     assert(await page.evaluate(() => !!document.querySelector('canvas').getContext('webgl2')))
     const graphics = await page.evaluate(() => {
       const { view, resident } = demo

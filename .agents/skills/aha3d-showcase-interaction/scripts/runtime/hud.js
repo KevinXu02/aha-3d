@@ -1,15 +1,70 @@
-export function hud(cfg, view, sound, flash) {
+export function hud(cfg, view, sound, flash, player) {
   const get = (id) => document.getElementById(id)
-  const sheet = get('sheet'), quality = get('quality')
+  const sheet = get('settings'), quality = get('quality'), canvas = get('room')
   document.body.classList.toggle('touch', view.isTouchDevice)
-  get('time').value = cfg.time
+  const slider = get('time'), icons = [...get('presets').querySelectorAll('button')]
+  let tween
+  slider.value = cfg.time
+  slider.oninput = () => { tween = null }
+  const moods = icons.map((icon, i) => {
+    const button = document.createElement('button')
+    button.textContent = icon.title
+    icon.onclick = button.onclick = () => { tween = { from: +slider.value, to: i / 2, elapsed: 0 } }
+    get('moods').append(button)
+    return button
+  })
+  function step(direction) {
+    const x = (tween?.to ?? +slider.value) * 2
+    const i = (direction > 0 ? Math.floor(x) : Math.ceil(x)) + direction
+    moods[(i + 3) % 3].click()
+  }
+  let displayed
+  get.updateMood = dt => {
+    if (tween) {
+      const u = Math.min(1, (tween.elapsed += dt) / 0.65)
+      slider.value = tween.from + (tween.to - tween.from) * u * u * (3 - 2 * u)
+      if (u === 1) tween = null
+    }
+    const t = +slider.value
+    if (displayed !== t) {
+      displayed = t
+      icons.forEach((icon, i) => {
+        for (const button of [icon, moods[i]]) button.setAttribute('aria-pressed', t === i / 2)
+      })
+    }
+    return t
+  }
+  const modes = [...get('modes').children]
+  for (const button of modes) button.onclick = () => {
+    player.setMode(button.id)
+    sheet.close()
+  }
+  player.viewpoints.forEach(({ title }, i) => {
+    const button = document.createElement('button')
+    button.textContent = (i + 1) + ' · ' + title
+    button.onclick = () => {
+      if (player.visit(i)) {
+        player.setMode('walk')
+        sheet.close()
+      }
+    }
+    get('views').append(button)
+  })
+  function focusRoom() {
+    if (!document.querySelector('dialog[open], body.screenFocus')) canvas.focus({ preventScroll: true })
+  }
+  sheet.onclose = () => {
+    get('menu').setAttribute('aria-expanded', false)
+    focusRoom()
+  }
   get('menu').onclick = () => {
     show(false)
+    get('menu').setAttribute('aria-expanded', true)
+    for (const button of modes) button.setAttribute('aria-pressed', button.id === player.mode)
     sheet.showModal()
   }
   function syncQuality() {
     quality.value = view.quality.mode
-    const canvas = view.gl.domElement
     const prefix = quality.value === 'Auto' ? view.quality.current.name + ' · ' : ''
     get('tier').value = prefix + canvas.width + '×' + canvas.height
     for (const key of ['gtao', 'bloom']) get(key).checked = view.settings[key]
@@ -23,18 +78,18 @@ export function hud(cfg, view, sound, flash) {
     get(key).value = uniform.value
     get(key).oninput = (e) => (uniform.value = +e.target.value)
   }
-  for (const key of ['gtao', 'bloom'])
-    get(key).onchange = (e) => (view.settings[key] = e.target.checked)
+  get('gtao').onchange = e => { view.settings.gtao = view.settings.contactOverride = e.target.checked }
+  get('bloom').onchange = e => { view.settings.bloom = e.target.checked }
   get('mute').onclick = () => sound.onMute()
-  get('torch').onclick = () => {
+  get('flash').onclick = get('torch').onclick = () => {
     flash.visible = !flash.visible
-    get('torch').setAttribute('aria-pressed', String(flash.visible))
+    for (const id of ['flash', 'torch']) get(id).setAttribute('aria-pressed', flash.visible)
   }
 
   const transport = get('nowPlaying'), drawer = get('playlist'), trigger = get('playlistToggle')
   const tape = get('tape'), picker = get('picker')
   const playlists = cfg.audio.playlists ?? []
-  transport.hidden = get('trackKeys').hidden = picker.parentElement.hidden =
+  transport.hidden = get('musicSettings').hidden =
     get('musicVolume').parentElement.hidden = !playlists.length
   tape.parentElement.hidden = playlists.length < 2
   for (const list of playlists) tape.add(new Option(list.title, list.id))
@@ -66,7 +121,7 @@ export function hud(cfg, view, sound, flash) {
       row.onclick = () => {
         sound.onMusicControl(index)
         show(false)
-        trigger.focus({ preventScroll: true })
+        focusRoom()
       }
       drawer.append(row)
     })
@@ -103,7 +158,6 @@ export function hud(cfg, view, sound, flash) {
 
   let previous = {}, tier, width, height
   get.sync = (state) => {
-    const canvas = view.gl.domElement
     if (tier !== view.quality.current || width !== canvas.width || height !== canvas.height) {
       width = canvas.width
       height = canvas.height
@@ -124,18 +178,34 @@ export function hud(cfg, view, sound, flash) {
       get('playMusic').textContent = playing ? '❚❚' : '▶'
       get('playMusic').setAttribute('aria-label', playing ? 'Pause music' : 'Play music')
     }
-    if (muted !== previous.muted) get('mute').textContent = muted ? 'Unmute' : 'Mute'
+    if (muted !== previous.muted) {
+      get('mute').setAttribute('aria-pressed', muted)
+      get('mute').title = muted ? 'Unmute (M)' : 'Mute (M)'
+    }
     previous = state
   }
 
-  const shortcuts = { KeyM: 'mute', KeyL: 'torch' }
+  // Pointer controls must release Space to the room. Preserve keyboard navigation.
+  document.addEventListener('click', e => {
+    if (e.detail && e.target.closest?.('#quick, #nowPlaying, #action, #torch')) focusRoom()
+  })
+  const shortcuts = { KeyM: 'mute', KeyR: 'flash', KeyF: 'action' }
   if (playlists.length) Object.assign(shortcuts, { KeyJ: 'prevMusic', KeyK: 'nextMusic', KeyN: 'nextMusic' })
   addEventListener('keydown', (e) => {
-    if (e.defaultPrevented || e.repeat || e.altKey || e.ctrlKey || e.metaKey ||
-        document.querySelector('dialog[open]') || e.target.isContentEditable) return
+    if (e.defaultPrevented || e.isComposing || e.repeat || e.altKey || e.ctrlKey || e.metaKey ||
+        document.querySelector('dialog[open], body.screenFocus, #loader') ||
+        e.target.isContentEditable || e.target.matches?.('input,select,textarea')) return
+    if (e.code === 'KeyQ' || e.code === 'KeyE') step(e.code === 'KeyE' ? 1 : -1)
+    if (e.code === 'KeyH') {
+      show(false)
+      document.body.classList.toggle('nohud')
+    }
+    if (e.code === 'KeyT') get(player.mode === 'tour' ? 'walk' : 'tour').click()
+    if (/^Digit[1-7]$/.test(e.code)) get('views').children[+e.code.at(-1) - 1]?.click()
+    if (e.code === 'Escape' && drawer.hidden && player.mode !== 'walk') player.setMode('walk')
     if (e.code === 'Escape' && !drawer.hidden) {
       show(false)
-      trigger.focus({ preventScroll: true })
+      focusRoom()
     }
     if (shortcuts[e.code]) get(shortcuts[e.code]).click()
   })

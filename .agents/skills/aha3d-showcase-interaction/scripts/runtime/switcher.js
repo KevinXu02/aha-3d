@@ -3,6 +3,7 @@ function modal(name, label, markup) {
   dialog.className = name
   dialog.setAttribute('aria-label', label)
   dialog.innerHTML = markup
+  dialog.addEventListener('close', () => document.getElementById('room').focus({ preventScroll: true }))
   document.body.append(dialog)
   return dialog
 }
@@ -14,13 +15,14 @@ function walkthrough(cfg, get, touch) {
       : 'Click the view to look around. Walk with WASD. Escape releases the cursor.',
       'M12 8h136v64H12Z M80 8v64 M45 22v36m-18-18h36 M35 32l10-10 10 10 M96 51q8-28 38-22l-8-9m8 9-10 7'],
     ['Light', 'time', touch ? 'Drag the time slider from day to night.'
-      : 'Drag the time slider or hold Q or E. Press L for the flashlight.',
+      : 'Q and E step through Afternoon, Golden Hour and Evening. R toggles the flashlight.',
       'M30 12v6m0 22v6M13 29h6m22 0h6 M22 29a8 8 0 1 0 16 0 8 8 0 1 0-16 0 M126 14a15 15 0 1 0 17 21 15 15 0 0 1-17-21Z M15 61h59m12 0h59 M74 61a6 6 0 1 0 12 0 6 6 0 1 0-12 0'],
     ['Interact', touch ? 'menu' : 'keys', touch ? 'Tap a nearby object to use it. Drag to rotate an inspected object.'
-      : 'Click an object or aim and press F. Drag to rotate an inspected object.',
+      : 'Click or aim and press F. Space stands up. T starts a tour, 1–7 select views and H hides the HUD.',
       'M55 23l25-14 25 14v29L80 66 55 52Z M55 23l25 14 25-14M80 37v29 M46 37c-66 42 135 42 68 0l3 10m-3-10 11 1'],
     ['Sound', music ? 'nowPlaying' : 'menu', music
-      ? 'Open the track title for the playlist. Choose a tape and adjust levels in Menu.'
+      ? (touch ? 'Tap the track title for the playlist. Adjust levels in Settings.'
+        : 'Open the track title for the playlist. J goes back, K or N skips ahead and M mutes.')
       : 'Open Menu to balance the master volume and ambience.',
       'M38 30h14l20-17v54L52 50H38Z M84 31q10 9 0 18 M94 23q19 17 0 34 M104 15q28 25 0 50'],
   ]
@@ -65,7 +67,8 @@ function walkthrough(cfg, get, touch) {
   }
   guide.onclose = () => removeEventListener('resize', position)
   return () => {
-    get('sheet').close()
+    get('settings').close()
+    if (document.pointerLockElement) document.exitPointerLock()
     guide.showModal()
     show(0)
     addEventListener('resize', position)
@@ -73,8 +76,12 @@ function walkthrough(cfg, get, touch) {
 }
 
 export function switcher(cfg, get, touch) {
-  get('guide').hidden = false
-  get('guide').onclick = walkthrough(cfg, get, touch)
+  get('guideBtn').onclick = walkthrough(cfg, get, touch)
+  addEventListener('keydown', e => {
+    if (e.key === '?' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey &&
+        !document.querySelector('dialog[open], body.screenFocus, #loader') &&
+        !e.target.isContentEditable && !e.target.matches?.('input,textarea,select')) get('guideBtn').click()
+  })
   const scenes = cfg.scenes
   if (!scenes?.length) return
   const picker = modal('spaces', 'Choose a scene', `
@@ -122,13 +129,16 @@ export function switcher(cfg, get, touch) {
     location.assign(url)
   }
   close.onclick = () => picker.close()
-  get('scenes').hidden = false
-  get('scenes').onclick = () => {
-    get('sheet').close()
+  picker.id = 'sceneSwitcher'
+  picker.onclose = () => get('scenesBtn').setAttribute('aria-expanded', false)
+  get('scenesBtn').hidden = false
+  get('scenesBtn').onclick = () => {
+    get('settings').close()
     preview(Math.max(0, home))
+    get('scenesBtn').setAttribute('aria-expanded', true)
     picker.showModal()
     list.children[selected].focus()
   }
   const query = new URLSearchParams(location.search)
-  if (!query.has('enter') && !query.has('qa')) get('scenes').click()
+  if (!query.has('enter') && !query.has('qa')) get('scenesBtn').click()
 }

@@ -136,6 +136,7 @@ def main(a):
     bindings = {
         name: p["id"] for p in cfg["props"] + cfg["seats"] for name in p["objects"]
     }
+    frames = {name: p["id"] for p in cfg["props"] for name in p.get("frame", [])}
     batches = {}
     trim = {}
     lights = []
@@ -144,6 +145,7 @@ def main(a):
         packs = {name: p["id"] for p in room.get("propPacks", []) for name in p["objects"]}
         interiors = {name: i for i, e in enumerate(room.get("enclosures", []))
                      for name in e["interior"]}
+        joinery = set(room.get("joinery", []))
         groups = batches[rid] = {key: {} for key in atlases(room)}
         for o in bpy.data.collections[room["collection"]].all_objects:
             if o.hide_render:
@@ -162,7 +164,8 @@ def main(a):
                     if o.name in room.get("trim", {}) and not (key == rid and room.get("preserveAtlas")):
                         trim[obj] = room["trim"][o.name]
                     source = o.name if o.name in room.get("shared", []) else ""
-                    batch_id = (bindings.get(o.name, ""), interiors.get(o.name, -1), source)
+                    batch_id = (bindings.get(o.name, ""), interiors.get(o.name, -1),
+                                source, frames.get(o.name), o.name in joinery)
                     groups[key].setdefault(batch_id, []).append(obj)
     # Only change this in-memory copy. Preserve the original material graphs for export.
     for o in originals:
@@ -193,14 +196,19 @@ def main(a):
         packs = {p["id"]: p for p in room.get("propPacks", [])}
         for key, groups in batches[rid].items():
             objects = []
-            for (part, enclosure, source), group in groups.items():
+            for (part, enclosure, source, frame, fixed_door), group in groups.items():
                 obj = batch(group, packs.get(key), trim)
                 obj["room"], obj["atlas"], obj["part"] = rid, key, part
                 if enclosure >= 0:
                     obj["enclosure"] = enclosure
                 if source:
                     obj["source"] = source
-                obj.name = key + "_" + (part or source or "static")
+                if frame:
+                    obj["frame"] = frame
+                if fixed_door:
+                    obj["joinery"] = True
+                suffix = frame + "_frame" if frame else "joinery" if fixed_door else "static"
+                obj.name = key + "_" + (part or source or suffix)
                 objects.append(obj)
             atlas(objects, room, cfg, a.out / (key + ".npz"),
                   key == rid and room.get("preserveAtlas"), is_pack=key != rid)

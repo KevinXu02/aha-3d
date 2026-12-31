@@ -11,43 +11,66 @@
   <body>
     <canvas id="room" tabindex="-1" aria-label="Room view"></canvas>
     <nav id="quick" class="glass" aria-label="Quick settings">
-      <kbd>Q</kbd>☀
-      <input id="time" aria-label="Day through sunset to night" aria-keyshortcuts="Q E" type="range" min="0" max="1" step=".001">
-      ☾<kbd>E</kbd>
-      <button id="mute" aria-keyshortcuts="M">Mute</button>
-      <button id="menu" aria-controls="sheet" aria-haspopup="dialog">Menu</button>
+      <div id="presets">
+        <button aria-label="Afternoon" title="Afternoon"><kbd>Q</kbd><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.4"/><path d="M12 1.5V4m0 16v2.5M1.5 12H4m16 0h2.5M4.6 4.6l1.8 1.8m11.2 11.2 1.8 1.8M4.6 19.4l1.8-1.8M17.6 6.4l1.8-1.8"/></svg></button>
+        <button aria-label="Golden Hour" title="Golden Hour"><svg viewBox="0 0 24 24"><path d="M2 16h20M6 20h12M6 16a6 6 0 0 1 12 0M12 3v3M3.5 7.5l2 2m13 0 2-2"/></svg></button>
+        <button aria-label="Evening" title="Evening"><svg viewBox="0 0 24 24"><path d="M20.9 14.3A9.3 9.3 0 0 1 9.7 3.1 9.2 9.2 0 1 0 20.9 14.3Z"/></svg><kbd>E</kbd></button>
+        <input id="time" aria-label="Lighting Mood" aria-keyshortcuts="Q E" type="range" min="0" max="1" step=".001">
+      </div>
+      <button id="mute" aria-keyshortcuts="M" aria-label="Mute" title="Mute"><svg viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3Z"/><path class="waves" d="M16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/><path class="cross" d="m16 9 6 6m0-6-6 6"/></svg></button>
+      <button id="scenesBtn" hidden title="Scenes" aria-haspopup="dialog" aria-controls="sceneSwitcher" aria-expanded="false" aria-label="Scenes"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span>Scenes</span></button>
+      <button id="menu" aria-expanded="false" aria-haspopup="dialog" aria-label="Room settings" aria-controls="settings" title="Room settings"><svg viewBox="0 0 24 24"><path d="M4 6.5h16M4 12h16M4 17.5h16"/></svg></button>
+      <button id="guideBtn" aria-label="Guide" title="Guide (?)" aria-haspopup="dialog">?</button>
     </nav>
     <nav id="nowPlaying" class="glass" aria-label="Now playing" hidden>
       <button id="playlistToggle" aria-controls="playlist" aria-expanded="false"><span id="piece" aria-live="polite"></span></button>
       <div id="playlist" role="group" aria-label="Playlist" hidden></div>
-      <button id="prevMusic" aria-label="Previous track" aria-keyshortcuts="J" title="Previous (J)">◀◀</button>
+      <button id="prevMusic" aria-label="Previous track" aria-keyshortcuts="J" title="Previous (J)">‹</button>
       <button id="playMusic" aria-label="Play music">▶</button>
-      <button id="nextMusic" aria-label="Next track" aria-keyshortcuts="K N" title="Next (K or N)">▶▶</button>
+      <button id="nextMusic" aria-label="Next track" aria-keyshortcuts="K N" title="Next (K or N)">›</button>
       <input id="pillVolume" aria-label="Music volume" type="range" min="0" max="1" step=".01">
     </nav>
-    <dialog class="glass" id="sheet" aria-labelledby="settingsTitle">
-      <form method="dialog"><h1 id="settingsTitle">Settings</h1><button autofocus>Resume</button></form>
-      <button hidden id="scenes">Scenes</button>
-      <button hidden id="guide">Walkthrough</button>
-      <label for="quality">Quality <output id="tier" for="quality"></output>
-        <select id="quality"><option>Auto</option><option>Low</option><option>Medium</option><option>High</option><option>Ultra</option></select>
-      </label>
-      <label>Contact AO<input type="checkbox" id="gtao"></label>
-      <label>Bloom<input type="checkbox" id="bloom"></label>
-      <label>Grain<input type="range" id="grain" min="0" max=".06" step=".001"></label>
-      <label>Vignette<input type="range" id="vignette" min="0" max=".8" step=".01"></label>
-      <button id="auto">Automatic lights</button>
-      <hr>
-      <label>Tape<select id="tape"></select></label>
-      <label>Track<select id="picker"></select></label>
-      <label for="volume">Master <output for="volume"></output><input type="range" id="volume" min="0" max="1" step=".01"></label>
-      <label for="musicVolume">Music <output for="musicVolume"></output><input type="range" id="musicVolume" min="0" max="1" step=".01"></label>
-      <label for="ambienceVolume">Ambience <output for="ambienceVolume"></output><input type="range" id="ambienceVolume" min="0" max="1" step=".01"></label>
+    <dialog class="glass" id="settings" aria-labelledby="settingsTitle">
+      <form method="dialog"><h1 id="settingsTitle">Room settings</h1><button id="resume" autofocus>Resume</button></form>
+      <div class="columns">
+        <section>
+          <h2>Camera Mode</h2>
+          <div id="modes">
+            <button id="walk">First-Person Walk</button>
+            <button id="free">Free Look</button>
+            <button id="tour" aria-keyshortcuts="T">Auto Tour (T)</button>
+          </div>
+          <h2>Viewpoints</h2>
+          <div id="views"></div>
+          <h2>Lighting Mood</h2>
+          <div id="moods"></div>
+          <button id="flash" aria-keyshortcuts="R" aria-pressed="false">Flashlight (R)</button>
+          <button id="auto">Automatic lights</button>
+        </section>
+        <section>
+          <div id="musicSettings">
+            <h2>Music Track</h2>
+            <label>Tape<select id="tape"></select></label>
+            <select id="picker" aria-label="Music Track"></select>
+          </div>
+          <h2>Atmosphere &amp; Controls</h2>
+          <label for="volume">Master <output for="volume"></output><input type="range" id="volume" min="0" max="1" step=".01"></label>
+          <label for="musicVolume">Music <output for="musicVolume"></output><input type="range" id="musicVolume" min="0" max="1" step=".01"></label>
+          <label for="ambienceVolume">Ambience <output for="ambienceVolume"></output><input type="range" id="ambienceVolume" min="0" max="1" step=".01"></label>
+          <label>Contact AO<input type="checkbox" id="gtao"></label>
+          <label>Bloom<input type="checkbox" id="bloom"></label>
+          <label>Grain<input type="range" id="grain" min="0" max=".06" step=".001"></label>
+          <label>Vignette<input type="range" id="vignette" min="0" max=".8" step=".01"></label>
+          <label for="quality">Quality <output id="tier" for="quality"></output>
+            <select id="quality"><option>Auto</option><option>Low</option><option>Medium</option><option>High</option><option>Ultra</option></select>
+          </label>
+        </section>
+      </div>
     </dialog>
-    <div class="glass" id="keys">Click to walk · WASD Move · F Use · Space Stand · Q/E Time · L Torch · M Mute <span id="trackKeys">· J Previous · K/N Next </span>· Esc Cursor</div>
+    <div class="glass" id="keys">WASD Move · Click / F Interact · Space Stand · Q/E Mood · R Flashlight · T Tour · H HUD · Esc Exit</div>
     <div id="dot"></div><button id="action" class="glass" hidden></button>
-    <div id="stick"><div id="nub"></div></div><button id="torch" class="glass" aria-keyshortcuts="L" aria-pressed="false">Torch</button>
-    <div id="load" class="glass" role="status">Loading…</div>
+    <div id="stick"><div id="nub"></div></div><button id="torch" class="glass" aria-keyshortcuts="R" aria-pressed="false">Flashlight</button>
+    <div id="loader" role="status">Loading…</div>
     <script type="module" src="./app.js"></script>
   </body>
 </html>

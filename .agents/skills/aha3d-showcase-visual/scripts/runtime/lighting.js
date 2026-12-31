@@ -102,6 +102,7 @@ export async function lighting(scene, view, cfg, parts, visibility) {
       map: await capture(''),
       fixture: r.probeFixture && await capture('-fixture'),
       source: r.probeFixture,
+      center: vec(box.center),
       bounds: new T.Box3(vec(box.min), vec(box.max)),
       args: [box.min, box.max, box.center].map(literal).join(','),
     }
@@ -145,7 +146,7 @@ export async function lighting(scene, view, cfg, parts, visibility) {
   const lifts = new Map()
   for (const p of cfg.props) {
     if ((p.angle != null || p.displacement) && !p.fixture && !['motor', 'player'].includes(p.kind)) {
-      lifts.set(p.id, { id: p.id, travel: travel({ [p.id]: 1 }) })
+      lifts.set(p.id, { id: p.id, door: p.kind === 'door', travel: travel({ [p.id]: 1 }) })
       continue
     }
     if (!p.dynamicLift) continue
@@ -247,11 +248,27 @@ export async function lighting(scene, view, cfg, parts, visibility) {
   }
   async function bindAtlas(room, root, atlas, textures, arrays, liners, outside = false) {
     const probe = probes[room.id]
-    const receivers = new Map()
+    const receivers = new Map(), frames = new Map()
+    for (const d of cfg.props) {
+      if (!d.frame?.length || !d.rooms?.includes(room.id)) continue
+      // Orient the closed slab toward the atlas owner, independent of swing direction.
+      const normal = new T.Vector3(d.leaf[1], 0, -d.leaf[0]).normalize()
+      const center = vec(d.slabCenter ?? d.pivot)
+      if (normal.dot(probe.center.clone().sub(center)) < 0) normal.negate()
+      const frameOpen = uniform(0)
+      weights.push(() => (frameOpen.value = parts.get(d.id)?.open ?? 0))
+      frames.set(d.id, {
+        framePlane: uniform(new T.Vector4(...normal.toArray(), -normal.dot(center))),
+        frameOpen,
+        farSide: uniform(Float32Array.from(cfg.fixtures, f => Number(room.spill?.[f.id] === d.id))),
+      })
+    }
     root.traverse(obj => {
       if (!obj.isMesh) return
       let lift, liner
       for (let n = obj; n; n = n.parent) {
+        if (n.userData.joinery) lift = { fixedDoor: true }
+        if (frames.has(n.userData.frame)) lift = { id: n.userData.frame, frame: frames.get(n.userData.frame) }
         lift ??= lifts.get(n.userData.part)
         if (n.userData.enclosure != null) {
           liner = liners[n.userData.enclosure]
@@ -295,7 +312,7 @@ export async function lighting(scene, view, cfg, parts, visibility) {
         })
       }
       declarations += `uniform float ${power};\n`
-      const term = () => `+(${power}>0. ? ${power}*${layer(layers.length)} : vec3(0.))`
+      const term = () => `+(${power}>0. ? fixtureGate(${index})*${power}*${layer(layers.length)} : vec3(0.))`
       gi += term()
       layers.push(await load(f.id))
       if (posed) {
@@ -354,7 +371,7 @@ export async function lighting(scene, view, cfg, parts, visibility) {
         .join('+') || '0.'
     const direct = fill => T.ShaderChunk.lights_fragment_begin
       .replace('IncidentLight directLight;', 'IncidentLight directLight; vec3 beforePoint;')
-      .replace('RE_Direct( directLight', `directLight.color*=fixtureReach[ i ];
+      .replace('RE_Direct( directLight', `directLight.color*=fixtureReach[ i ]*fixtureGate(UNROLLED_LOOP_INDEX);
         beforePoint=reflectedLight.directDiffuse; RE_Direct( directLight`)
       .replace('reflectedLight );', fill
         ? `reflectedLight ); reflectedLight.directDiffuse=mix(beforePoint,reflectedLight.directDiffuse,${fill});`
@@ -370,7 +387,8 @@ export async function lighting(scene, view, cfg, parts, visibility) {
       const extra = neighbors.slice(0, count)
       let header = extra.map((_, i) => `uniform sampler2D neighbor${i}; uniform float opened${i};\n`).join('')
       const detached = mode === 'free' || mode === 'stored'
-      const articulated = mode === 'leaf' || mode === 'liner' || mode === 'stored'
+      const moving = mode === 'leaf' || mode === 'door'
+      const articulated = moving || mode === 'liner' || mode === 'stored'
       if (detached) header += 'uniform float uDynamicLift;\n'
       if (articulated) header += 'uniform float travel;\n'
       header += `
@@ -378,15 +396,26 @@ export async function lighting(scene, view, cfg, parts, visibility) {
           uniform float fixtureReach[NUM_POINT_LIGHTS];
         #endif
       `
+      // The spill bake removes the leaf for stationary jambs. Restore the
+      // occlusion per fragment on both the GI layer and its point highlight.
+      header += mode === 'frame' && cfg.fixtures.length ? `
+        uniform vec4 framePlane;
+        uniform float frameOpen, farSide[NUM_POINT_LIGHTS];
+        float fixtureGate(int i) {
+          float here=smoothstep(-.018,.018,dot(framePlane,vec4(worldAt,1.)));
+          return mix(mix(here,1.-here,farSide[i]),1.,frameOpen);
+        }
+      ` : '\n#define fixtureGate(i) 1.0\n'
       const env = dualProbe + environment(probe.fixture, probeBody + extra.map(n => n.code).join(''))
       let diffuse = articulated ? `mix(${gi},${openGI},travel)` : gi
-      let fill = mode === 'leaf' ? '.12*4.*travel*(1.-travel)' : null
+      let fill = moving ? '.12*4.*travel*(1.-travel)' : null
       if (detached) {
         fill = 'uDynamicLift'
         const live = probe.fixture ? '' : 'tint*'
         diffuse = `mix(${diffuse},${live}getIBLIrradiance(geometryNormal)*RECIPROCAL_PI,uDynamicLift)`
       }
-      const hook = lightmapHook(uniforms, declarations + header, env, direct(fill), diffuse, cfg.range ?? 4)
+      const joinery = mode === 'frame' || mode === 'door' || mode === 'joinery'
+      const hook = lightmapHook(uniforms, declarations + header, env, direct(fill), diffuse, cfg.range ?? 4, joinery)
       variants.set(key, hook)
       return hook
     }
@@ -431,16 +460,15 @@ export async function lighting(scene, view, cfg, parts, visibility) {
       const limit = Math.min(16, gl.capabilities.maxTextures) - fixed - slots.length
       const permitted = neighbors.filter(n => n.samplers <= limit).length
       const count = () => high ? permitted : 0
-      const mode = lift?.updateLift ? (lift.travel ? 'stored' : 'free')
+      const mode = lift?.frame ? 'frame' : lift?.fixedDoor ? 'joinery' : lift?.door ? 'door'
+        : lift?.updateLift ? (lift.travel ? 'stored' : 'free')
         : lift?.id ? 'leaf' : lift ? 'liner' : 'static'
       if (lift?.updateLift) m.onBeforeRender = lift.updateLift
       m.customProgramCacheKey = () => atlas + '/' + count() + '/' + mode
       m.onBeforeCompile = shader => {
         variant(count(), mode)(shader)
-        if (lift?.travel) {
-          shader.uniforms.travel = lift.travel
-          Object.assign(shader.uniforms, leafUniforms.get(lift.id))
-        }
+        if (lift?.travel) shader.uniforms.travel = lift.travel
+        if (lift?.frame || lift?.travel) Object.assign(shader.uniforms, leafUniforms.get(lift.id), lift.frame)
         if (lift?.uDynamicLift) shader.uniforms.uDynamicLift = lift.uDynamicLift
       }
       if (neighbors.length) materials.push(m)
@@ -498,7 +526,7 @@ export async function lighting(scene, view, cfg, parts, visibility) {
 }
 
 // r180 shader chunk boundary. Keep PMREM specular and replace diffuse IBL with baked GI.
-function lightmapHook(uniforms, declarations, env, direct, gi, range) {
+function lightmapHook(uniforms, declarations, env, direct, gi, range, joinery) {
   return (s) => {
     Object.assign(s.uniforms, uniforms)
     s.vertexShader =
@@ -534,7 +562,10 @@ function lightmapHook(uniforms, declarations, env, direct, gi, range) {
         )
         .replace(
           '#include <lights_fragment_end>',
-          `#include <lights_fragment_end>\nreflectedLight.indirectDiffuse+=material.diffuseColor*(${gi});`,
+          `#include <lights_fragment_end>\nvec3 bakedLight=${gi};
+          reflectedLight.indirectDiffuse+=material.diffuseColor*bakedLight;
+          // Keep the sky probe from adding a constant glow to unlit joinery.
+          ${joinery ? 'reflectedLight.indirectSpecular*=smoothstep(0.,.08,luminance(bakedLight));' : ''}`,
         )
   }
 }

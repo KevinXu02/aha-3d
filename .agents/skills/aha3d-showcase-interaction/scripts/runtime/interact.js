@@ -2,6 +2,40 @@ import * as T from 'three'
 import { createHover, createPicker } from '../../../aha3d-showcase-perf/scripts/runtime/cpu_perf.js'
 import { registerSeats } from './seats.js'
 
+// Mount a scene-authored <dialog class="screen"> with a single system title bar.
+function screenFocus(p, canvas) {
+  const panel = document.getElementById(p.screen)
+  if (!panel.querySelector(':scope > header')) {
+    const bar = document.createElement('header'), close = document.createElement('button')
+    bar.textContent = p.title
+    close.setAttribute('aria-label', 'Close')
+    close.onclick = () => panel.close()
+    bar.prepend(close)
+    panel.prepend(bar)
+    panel.setAttribute('aria-label', p.title)
+  }
+  if (document.pointerLockElement) document.exitPointerLock()
+  document.body.classList.add('screenFocus')
+  // A touch release on the room can synthesize a click on the newly opened panel.
+  const events = new AbortController(), options = { capture: true, signal: events.signal }
+  let pressed = false
+  panel.addEventListener('pointerdown', e => { pressed = e.target !== panel }, options)
+  panel.addEventListener('pointercancel', () => { pressed = false }, options)
+  panel.addEventListener('click', e => {
+    if (!pressed && (e.detail || e.pointerType)) {
+      e.preventDefault()
+      e.stopImmediatePropagation()
+    }
+    pressed = false
+  }, options)
+  panel.addEventListener('close', () => {
+    events.abort()
+    document.body.classList.remove('screenFocus')
+    canvas.focus({ preventScroll: true })
+  }, { once: true })
+  panel.showModal()
+}
+
 export function interactions(canvas, scene, camera, cfg, parts, lights, walk, events, resident, inspect) {
   const ray = new T.Raycaster()
   ray.layers.enable(1)
@@ -27,7 +61,7 @@ export function interactions(canvas, scene, camera, cfg, parts, lights, walk, ev
       group.userData.action = p
       group.updateMatrixWorld(true)
       const animated = p.kind === 'switch' ? p.angle != null || !!p.displacement :
-        !['inspect', 'tape', 'key'].includes(p.kind) && (p.kind !== 'player' || !!p.speed)
+        !['inspect', 'screen', 'tape', 'key'].includes(p.kind) && (p.kind !== 'player' || !!p.speed)
       picker.add(group, animated)
       if (!animated) {
         parts.set(p.id, { p, group })
@@ -42,7 +76,7 @@ export function interactions(canvas, scene, camera, cfg, parts, lights, walk, ev
     clock.force()
   }
   function pick(x, y) {
-    if (walk.moving) return
+    if (walk.moving || walk.mode !== 'walk') return
     if (x == null) ndc.set(0, 0)
     else {
       const rect = canvas.getBoundingClientRect()
@@ -61,9 +95,10 @@ export function interactions(canvas, scene, camera, cfg, parts, lights, walk, ev
     return focus
   }
   function activate(p) {
-    if (!p || walk.moving || document.querySelector('dialog[open]')) return
+    if (!p || walk.mode !== 'walk' || walk.moving || document.querySelector('dialog[open]')) return
     clock.force()
     const q = parts.get(p.id)
+    if (p.kind === 'screen') return screenFocus(p, canvas)
     if (p.kind === 'key') return events.note(p)
     if (p.kind === 'inspect') return inspect(q.group, p)
     if (p.kind === 'tape') {
@@ -120,7 +155,7 @@ export function interactions(canvas, scene, camera, cfg, parts, lights, walk, ev
   }
   let drag
   canvas.addEventListener('pointerdown', (e) => {
-    if (e.pointerType === 'mouse' && e.button === 0) drag = { x: e.clientX, y: e.clientY, dx: 0, dy: 0 }
+    if (walk.mode === 'walk' && e.pointerType === 'mouse' && e.button === 0) drag = { x: e.clientX, y: e.clientY, dx: 0, dy: 0 }
   })
   canvas.addEventListener('pointermove', (e) => {
     if (!drag) return

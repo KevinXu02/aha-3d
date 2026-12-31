@@ -1,51 +1,11 @@
 import * as T from 'three'
 import { Reflector } from 'three/addons/objects/Reflector.js'
-import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js'
-
-function diffuser() {
-  const stage = () => new T.WebGLRenderTarget(1, 1, { type: T.HalfFloatType, depthBuffer: false })
-  const h = stage(), v = stage()
-  const uniforms = { source: { value: null }, stepUV: { value: new T.Vector2() } }
-  const quad = new FullScreenQuad(new T.ShaderMaterial({
-    uniforms,
-    vertexShader: 'varying vec2 at; void main(){at=uv;gl_Position=vec4(position.xy,0.,1.);}',
-    fragmentShader: `
-      varying vec2 at;
-      uniform sampler2D source;
-      uniform vec2 stepUV;
-      void main(){
-        vec3 sum=vec3(0.);
-        float total=0.;
-        for(int i=-6;i<=6;i++){
-          float x=float(i), w=exp(-x*x/8.);
-          sum+=w*texture2D(source,at+x*stepUV).rgb;
-          total+=w;
-        }
-        gl_FragColor=vec4(sum/total,1.);
-      }`,
-  }))
-  return (gl, target, radius) => {
-    const previous = gl.getRenderTarget()
-    h.setSize(Math.ceil(target.width / 2), Math.ceil(target.height / 2))
-    v.setSize(h.width, h.height)
-    uniforms.source.value = target.texture
-    uniforms.stepUV.value.set(radius / target.width, 0)
-    gl.setRenderTarget(h)
-    quad.render(gl)
-    uniforms.source.value = h.texture
-    uniforms.stepUV.value.set(0, radius / target.height)
-    gl.setRenderTarget(v)
-    quad.render(gl)
-    gl.setRenderTarget(previous)
-    return v.texture
-  }
-}
 
 // Tinted glass stays visible when the tier or room bounds suspend reflections.
 const surface = {
   uniforms: {
     ...Reflector.ReflectorShader.uniforms,
-    live: { value: false }, reflectance: { value: 1 },
+    live: { value: false }, reflectance: { value: 1 }, blur: { value: 0 },
   },
   vertexShader: `
     uniform mat4 textureMatrix;
@@ -62,13 +22,32 @@ const surface = {
     uniform sampler2D tDiffuse;
     uniform vec3 color;
     uniform bool live;
-    uniform float reflectance;
+    uniform float reflectance, blur;
+    vec3 row(vec2 uv, vec2 dx, float side) {
+      return (1.-2.*side)*texture2D(tDiffuse,uv).rgb
+        + side*(texture2D(tDiffuse,uv-dx).rgb + texture2D(tDiffuse,uv+dx).rgb);
+    }
+    vec3 reflected(vec2 uv) {
+      vec2 texel = 1. / vec2(textureSize(tDiffuse,0));
+      if (blur == 0.) {
+        // Clear mirror: fold (1,6,1)/8 into four bilinear fetches.
+        vec2 d = .25 * texel;
+        return .25 * (texture2D(tDiffuse,uv+d).rgb + texture2D(tDiffuse,uv-d).rgb
+          + texture2D(tDiffuse,uv+vec2(d.x,-d.y)).rgb
+          + texture2D(tDiffuse,uv+vec2(-d.x,d.y)).rgb);
+      }
+      // Broaden the separable Gaussian by changing weights, never skipping texels.
+      float side = mix(.125, .30, blur);
+      vec2 dx = vec2(texel.x,0.), dy = vec2(0.,texel.y);
+      return (1.-2.*side)*row(uv,dx,side)
+        + side*(row(uv-dy,dx,side) + row(uv+dy,dx,side));
+    }
     varying vec4 projected;
     varying vec3 eye, facing;
     void main(){
       float edge=pow(1.-clamp(dot(normalize(facing),normalize(eye)),0.,1.),5.);
       vec3 base=color*(.08+.18*edge);
-      vec3 reflection=live ? texture2DProj(tDiffuse,projected).rgb*color : base;
+      vec3 reflection=live ? reflected(projected.xy/projected.w).rgb*color : base;
       gl_FragColor=vec4(mix(base,reflection,mix(reflectance,1.,edge)),1.);
     }`,
 }
@@ -86,7 +65,9 @@ export function addMirror(root, spec, bounds, view) {
   const target = mirror.getRenderTarget()
   const { live, reflectance, tDiffuse } = mirror.material.uniforms
   reflectance.value = spec.reflectance ?? (spec.blur ? 0.2 : 1)
-  const blur = spec.blur && diffuser()
+  mirror.material.uniforms.blur.value = T.MathUtils.clamp(spec.blur ?? 0, 0, 1)
+  const frustum = new T.Frustum(), clip = new T.Matrix4()
+  mirror.geometry.computeBoundingBox()
   // Frame the plane from the reflected eye. Turning in place leaves this projection unchanged.
   const eye = new T.Vector3(), center = new T.Vector3(...spec.center)
   const normal = new T.Vector3(...spec.normal), offset = new T.Vector3()
@@ -99,18 +80,21 @@ export function addMirror(root, spec, bounds, view) {
     const { mirror: width, hz } = view.quality.current
     offset.subVectors(camera.position, center)
     const distance = offset.dot(normal)
-    if (!width || distance <= 0 || !bounds.containsPoint(camera.position)) {
+    if (!width || distance <= 0.001 || !bounds.containsPoint(camera.position)) {
       live.value = false
       last = -Infinity
       return
     }
-    const now = performance.now()
-    if (now - last < 1000 / hz) return
-    const tolerance = width <= 384 ? 0.05 : 0.02
+    // Reject bounding-sphere false positives against the actual rectangular plane.
+    clip.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).multiply(mirror.matrixWorld)
+    if (!frustum.setFromProjectionMatrix(clip).intersectsBox(mirror.geometry.boundingBox)) return
     const [w, h] = spec.size
-    const scale = width / Math.max(w, h)
-    if (live.value && target.width === Math.round(w * scale) && version === view.reflectionVersion &&
-        eye.distanceToSquared(camera.position) < tolerance ** 2) return
+    const scale = width / Math.max(w, h), now = performance.now()
+    if (live.value && Math.max(target.width, target.height) === width) {
+      const shift = eye.distanceToSquared(camera.position)
+      if (version === view.reflectionVersion && shift < 0.005 ** 2) return
+      if (now - last < 1000 / hz && shift < 0.25 ** 2) return
+    }
     last = now
     version = view.reflectionVersion
     eye.copy(camera.position)
@@ -123,6 +107,6 @@ export function addMirror(root, spec, bounds, view) {
       (y + h / 2) * k, (y - h / 2) * k, camera.near, camera.far)
     view.lod.auxiliary(() => draw.call(this, gl, scene, source))
     live.value = true
-    tDiffuse.value = blur ? blur(gl, target, spec.blur) : target.texture
+    tDiffuse.value = target.texture
   }
 }

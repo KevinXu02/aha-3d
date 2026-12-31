@@ -9,7 +9,7 @@ export function walk(canvas, camera, cfg, parts, onStep, onInteract, resident) {
   const doors = cfg.props.filter((p) => p.leaf)
   const radius = cfg.radius ?? 0.16
   let yaw = cfg.yaw ?? 0,
-    pitch = 0,
+    pitch = cfg.pitch ?? 0,
     skipMoves = 2,
     stride = 0,
     bob = 0
@@ -75,8 +75,34 @@ export function walk(canvas, camera, cfg, parts, onStep, onInteract, resident) {
   function sit(target) {
     if (seats.start(target, yaw)) bob = 0
   }
+  // Pan at authored poses. Cutting between them avoids flying through walls.
+  const viewpoints = cfg.viewpoints?.length ? cfg.viewpoints.slice(0, 7)
+    : [{ title: 'Entry', position: cfg.start, yaw, pitch }]
+  let mode = 'walk', viewIndex = 0, elapsed = 0
+  function visit(i) {
+    const pose = viewpoints[i]
+    if (!pose || !allowed(to.fromArray(pose.position))) return false
+    place(pose.position, pose.yaw, pose.pitch)
+    viewIndex = i
+    elapsed = 0
+    return true
+  }
+  function setMode(next) {
+    if (next === 'tour' && !visit(viewIndex)) return
+    if (document.pointerLockElement === canvas) document.exitPointerLock()
+    keys.clear()
+    mode = document.body.dataset.cameraMode = next
+  }
+  setMode('walk')
+  canvas.addEventListener('pointerdown', e => {
+    if (mode === 'free' && e.pointerType === 'mouse') canvas.setPointerCapture(e.pointerId)
+  })
+  canvas.addEventListener('pointermove', e => {
+    if (mode === 'free' && e.pointerType === 'mouse' && e.buttons === 1)
+      turn(e.movementX * 0.004, e.movementY * 0.004)
+  })
   function turn(dx, dy) {
-    if (seats.moving) return
+    if (seats.moving || mode === 'tour') return
     const seat = seats.active
     yaw -= dx
     pitch = M.clamp(pitch - dy, -1.45, 1.45)
@@ -98,11 +124,15 @@ export function walk(canvas, camera, cfg, parts, onStep, onInteract, resident) {
     turn(M.clamp(x, -60, 60) * 0.0018, M.clamp(y, -60, 60) * 0.0018)
   })
   addEventListener('keydown', (e) => {
-    if (document.querySelector('dialog[open]') || (document.pointerLockElement !== canvas &&
+    if (document.querySelector('dialog[open], body.screenFocus, #loader') || (document.pointerLockElement !== canvas &&
         e.target.matches?.('input,select,textarea,[contenteditable]'))) return
     if (e.ctrlKey || e.altKey || e.metaKey || (e.code === 'Space' && e.target.matches?.('input,button'))) return
-    keys.add(e.code)
-    if (e.code === 'Space' && seats.active && !e.repeat) sit(null)
+    if (e.code === 'Space' && seats.active && !e.repeat) {
+      e.preventDefault()
+      if (mode !== 'walk') setMode('walk')
+      sit(null)
+    }
+    if (mode === 'walk' && /^Key[WASD]$/.test(e.code)) keys.add(e.code)
   })
   addEventListener('keyup', (e) => keys.delete(e.code))
   addEventListener('blur', () => keys.clear())
@@ -115,8 +145,14 @@ export function walk(canvas, camera, cfg, parts, onStep, onInteract, resident) {
     }
     const x = input.x + keys.has('KeyD') - keys.has('KeyA'),
       z = input.z + keys.has('KeyS') - keys.has('KeyW')
-    if (seats.moving) {
+    if (mode === 'tour') {
+      if (!document.querySelector('dialog[open]')) elapsed += dt
+      if (elapsed >= 7 && !visit((viewIndex + 1) % viewpoints.length)) setMode('walk')
+      yaw = (viewpoints[viewIndex].yaw ?? 0) - 0.32 * Math.sin(Math.PI * elapsed / 7) ** 2
+    } else if (seats.moving) {
       yaw = seats.step(dt)
+    } else if (mode === 'free') {
+      bob = 0
     } else if (seats.active) {
       if (x || z) sit(null)
     } else {
@@ -149,6 +185,10 @@ export function walk(canvas, camera, cfg, parts, onStep, onInteract, resident) {
     keys.clear()
   }
   return {
+    viewpoints,
+    visit,
+    setMode,
+    get mode() { return mode },
     keys,
     turn,
     move,

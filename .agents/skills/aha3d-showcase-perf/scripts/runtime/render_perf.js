@@ -1,10 +1,45 @@
-// Warm a detached root against the resident lights before making it visible.
-export async function warmRoom(gl, root, camera, scene, textures) {
-  for (const texture of textures) {
-    await new Promise(requestAnimationFrame)
-    gl.initTexture(texture)
+// Compile against the final HDR target while uploading atlases and embedded GLB maps.
+export async function warmRoom(view, scene, textures) {
+  const { gl } = view
+  const uploads = new Set()
+  function collect(t) {
+    // PMREM probes already live on the GPU.
+    if (t?.isTexture && !t.isRenderTargetTexture && !t.isDepthTexture) uploads.add(t)
   }
-  await gl.compileAsync(root, camera, scene)
+  for (const texture of textures) collect(texture)
+  collect(scene.environment)
+  scene.traverse(node => {
+    if (!node.material) return
+    for (const m of Array.isArray(node.material) ? node.material : [node.material]) {
+      Object.values(m).forEach(collect)
+      for (const { value } of Object.values(m.uniforms ?? {})) {
+        if (Array.isArray(value)) value.forEach(collect)
+        else collect(value)
+      }
+    }
+  })
+  const compiled = view.compileRoom(scene)
+  let start = performance.now()
+  for (const texture of uploads) {
+    gl.initTexture(texture)
+    if (performance.now() - start > 6) {
+      await new Promise(requestAnimationFrame)
+      start = performance.now()
+    }
+  }
+  await compiled
+
+  // Submit off-axis geometry and exercise shadow and post passes behind the loader.
+  const culled = []
+  scene.traverseVisible(node => {
+    if (node.isMesh && !node.isReflector && node.frustumCulled) culled.push(node)
+  })
+  try {
+    for (const node of culled) node.frustumCulled = false
+    view.render(scene)
+  } finally {
+    for (const node of culled) node.frustumCulled = true
+  }
 }
 
 export function shadowRefresh(gl) {

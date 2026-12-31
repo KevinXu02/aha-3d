@@ -109,7 +109,7 @@ export function culling(cfg, parts) {
     const owner = byId.get(room.id)
     const shared = new Set(room.shared), keep = []
     root.traverse(node => {
-      if (shared.has(node.userData.source)) keep.push(node)
+      if (node.userData.frame || shared.has(node.userData.source)) keep.push(node)
     })
     for (const node of keep) root.parent.attach(node)
     owner.nodes.push(root)

@@ -9,11 +9,11 @@ For furniture layout editing use the [browser export guide](../../../docs/BROWSE
 
 1. **Isolate the run.** Follow [setup](scripts/README.md#run-setup). For connected rooms [fit thresholds](references/integration_and_qa.md#thresholds) in an assembly copy.
    **Done when:** all source collections and materials resolve and each output has a destination outside the inputs.
-2. **Lock measurements.** Replace the [example](scripts/manifest.example.json) using the [field guide](scripts/README.md#manifest). For a focused edit reuse the locked run and revise only affected records. The bake command audits articulated props automatically. Resolve errors before baking. Review warnings against the intended interaction and correct visible defects where appropriate.
+2. **Lock measurements.** Replace the [example](scripts/manifest.example.json) using the [field guide](scripts/README.md#manifest). For a focused edit revise only affected records. Omit unused dead-end doors. Reserve room `joinery[]` for visible fixed doors that belong in the source scene. Resolve joint audit errors and inspect warnings before baking.
    **Done when:** every moving mesh has one owner, every connecting door spans two aligned openings and all receivers, controls and sound anchors use the same world frame.
 3. **Dispatch specialists** in parallel after measurement. Use only the relevant rows below for a focused edit. Return measurement corrections to the manifest owner before dependent work resumes.
    **Done when:** every writer has stopped and returned changed paths, evidence and unresolved dependencies.
-4. **Integrate** with [assembly](scripts/README.md#assembly) and [verification](references/integration_and_qa.md#verification).
+4. **Integrate** with [assembly](scripts/README.md#assembly) and [verification](references/integration_and_qa.md#verification). Keep the [Berlin controls](../aha3d-showcase-interaction/references/controls_and_hud.md#interface) across scenes. Give each scene its own viewpoints and [piano program](../aha3d-showcase-sound/references/sound_and_acoustics.md#playback).
    **Done when:** the site passes the asset audit and the report distinguishes observed behavior from untested paths.
 5. **Package** for a site handoff using [delivery](references/integration_and_qa.md#delivery).
    **Done when:** the root-entry archive matches the site and the handoff includes paths, sizes and credits.

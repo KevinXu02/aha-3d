@@ -1,6 +1,33 @@
 import { Vector3, MathUtils as M } from 'three'
 import { contains, roomAt } from '../../../aha3d-showcase-interaction/scripts/runtime/polygons.js'
 
+// Only metadata is needed to populate the HUD before audio unlock.
+export async function prepareAudio({ sceneId, audio }, read = async url => {
+  const response = await fetch(url)
+  if (response.ok) return response.json()
+  // Finish the failed fetch so Chromium doesn't also report an aborted request.
+  await response.text()
+  return null
+}) {
+  if (!sceneId || !audio.player) return
+  const base = audio.library ?? 'assets/audio/'
+  async function catalog(file) {
+    try {
+      return await read(base + file)
+    } catch (error) {
+      if (file === 'scene_playlists.json' && error.code === 'ENOENT') return
+      console.warn(file, error)
+    }
+  }
+  const scene = (await catalog('scene_playlists.json'))?.[sceneId]
+  const rows = scene?.length ? scene : await catalog('playlist.json')
+  if (!rows?.length) return
+  const tracks = rows.map(t => ({ title: t.label ?? t.title, url: t.url ?? base + t.filename }))
+  const tapes = (audio.playlists ?? []).filter(list => list.id !== 'classical')
+  audio.playlists = [{ id: 'classical', title: 'Classical piano', tracks }, ...tapes]
+  return base + (scene?.length ? 'scene_playlists.json' : 'playlist.json')
+}
+
 // Carry the clearest path through the door graph. A pair of doors leaves
 // some indirect transmission even when just one leaf is open.
 function paths(parts, room) {
@@ -237,11 +264,12 @@ export function audio(cfg, parts, isTouchDevice) {
     level.gain.value = loop || options.music ? 0 : volume
     const trim = ctx.createGain()
     trim.gain.value = options.window ? 0 : 1
+    let body
     if (sample) {
       const notes = [...voices].filter(v => v.sample)
       if (notes.length >= 16) fade(notes[0], 0.007)
       source.playbackRate.value = 2 ** ((options.midi - sample.midi) / 12)
-      const body = ctx.createBiquadFilter()
+      body = ctx.createBiquadFilter()
       body.type = 'peaking'
       body.frequency.value = 235
       body.Q.value = 0.76
@@ -261,10 +289,12 @@ export function audio(cfg, parts, isTouchDevice) {
     spatial(v, true)
     voices.add(v)
     source.onended = () => {
+      // The dry and reverb branches belong to this voice. Disconnect each
+      // owned node once, leaving shared buses and their tails intact.
+      source.onended = null
       voices.delete(v)
-      pan.disconnect()
-      send?.disconnect()
-      if (music === v) {
+      for (const node of [source, body, trim, hp, lp, level, pan, send]) node?.disconnect()
+      if (music === v && v.id === revision) {
         music = null
         onMusicControl('next')
       }
@@ -327,8 +357,7 @@ export function audio(cfg, parts, isTouchDevice) {
   }
 
   function fade(v, seconds = 0.025) {
-    if (!v) return
-    voices.delete(v)
+    if (!voices.delete(v)) return
     v.level.gain.setTargetAtTime(0, ctx.currentTime, seconds)
     v.source.stop(ctx.currentTime + 6 * seconds)
   }
@@ -384,13 +413,14 @@ export function audio(cfg, parts, isTouchDevice) {
     const v = await play('music', null, p, {
       id, music: true, offset, volume: 0.68, room: player.room, signal: download.signal,
     })
-    if (revision !== id) return
+    if (revision !== id) return fade(v)
     download = null
     music = v
     playing = !!v
     if (!playing) return
     const motor = await play(player.motor, null, p, { id, detail: true, loop: true, volume: 0.022, room: player.room })
     if (revision === id) detail = motor
+    else fade(motor)
   }
   function onMusicVolume(value) {
     musicVolume = M.clamp(value, 0, 1)

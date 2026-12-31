@@ -9,7 +9,7 @@ import { renderer } from '../../../aha3d-showcase-visual/scripts/runtime/rendere
 import { lighting } from '../../../aha3d-showcase-visual/scripts/runtime/lighting.js'
 import { walk } from '../../../aha3d-showcase-interaction/scripts/runtime/walk.js'
 import { interactions } from '../../../aha3d-showcase-interaction/scripts/runtime/interact.js'
-import { audio } from '../../../aha3d-showcase-sound/scripts/runtime/audio.js'
+import { audio, prepareAudio } from '../../../aha3d-showcase-sound/scripts/runtime/audio.js'
 import { hud } from '../../../aha3d-showcase-interaction/scripts/runtime/hud.js'
 import { touch } from '../../../aha3d-showcase-interaction/scripts/runtime/touch.js'
 
@@ -23,11 +23,9 @@ flash.visible = false
 flash.target.position.z = -1
 camera.add(flash, flash.target)
 scene.add(camera)
+await prepareAudio(cfg)
 const parts = new Map(),
   sound = audio(cfg, parts, view.isTouchDevice)
-const get = hud(cfg, view, sound, flash)
-get.sync(sound.musicState())
-switcher(cfg, get, view.isTouchDevice)
 const inspector = inspection(view.gl, scene, sound)
 const visibility = culling(cfg, parts)
 const refresh = shadowRefresh(view.gl)
@@ -36,37 +34,30 @@ const resident = new Set()
 const player = walk(canvas, camera, cfg, parts, sound.onStep, sound.onInteract, resident)
 const actions = interactions(canvas, scene, camera, cfg, parts, lights, player, sound, resident, inspector.open)
 view.lod = roomLOD(view, camera, visibility, actions.invalidatePick)
+const get = hud(cfg, view, sound, flash, player)
+get.sync(sound.musicState())
 const input = touch(canvas, get, player, actions, view.isTouchDevice)
-async function loadRoom(room) {
+const textures = new Set()
+for (const room of cfg.rooms) {
+  get('loader').textContent = 'Loading ' + room.id + '…'
   const root = await view.lod.load(room, room.id)
-  const textures = await lights.patch(room, root)
+  for (const map of await lights.patch(room, root)) textures.add(map)
   await accelerate(root)
-  await warmRoom(view.gl, root, camera, scene, textures)
   scene.add(root)
   actions.register(room.id, root)
   visibility.register(room, root)
   resident.add(room.id)
-  view.reflectionVersion++
-  view.gl.shadowMap.needsUpdate = true
 }
-const [entry, ...neighbors] = cfg.rooms
-get('load').textContent = 'Loading ' + entry.id + '…'
-await loadRoom(entry)
-view.quality.reset()
+view.disposeLoaders()
+get('loader').textContent = 'Preparing lighting…'
+const torchRotation = new T.Quaternion()
 let lastTime, torch
 const slider = get('time'),
   action = get('action')
 get('auto').onclick = () => cfg.fixtures.forEach((f) => lights.setMode(f.id, 'Auto'))
 action.onclick = () => (player.seat ? player.sit(null) : actions.activate(actions.pick()))
-addEventListener('keydown', (e) => {
-  if (e.code === 'KeyF' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey &&
-      !e.target.matches?.('input,select,textarea,[contenteditable]') &&
-      !document.querySelector('dialog[open]')) action.click()
-})
 function update(dt) {
-  const delta = player.keys.has('KeyE') - player.keys.has('KeyQ')
-  if (delta) slider.value = +slider.value + dt * 0.18 * delta
-  const t = +slider.value
+  const t = get.updateMood(dt)
   if (lastTime !== t) {
     lights.setTime(t)
     sound.onTimeChange(t)
@@ -74,10 +65,13 @@ function update(dt) {
   }
   const moving = actions.update(dt)
   lights.update(dt)
-  if (moving || flash.visible || torch !== flash.visible) view.reflectionVersion++
-  torch = flash.visible
   refresh(moving)
   player.update(dt, input)
+  if (moving || torch !== flash.visible || (flash.visible && !torchRotation.equals(camera.quaternion))) {
+    view.reflectionVersion++
+    torch = flash.visible
+    torchRotation.copy(camera.quaternion)
+  }
   sound.update(camera, player.seat?.room)
   get.sync(sound.musicState())
   const current = visibility.update(camera)
@@ -96,7 +90,6 @@ function draw() {
   view.render(scene)
 }
 const qa = new URLSearchParams(location.search).has('qa')
-let previous = performance.now()
 function frame(now) {
   const ms = now - previous
   previous = now
@@ -113,13 +106,19 @@ function frame(now) {
   }
   requestAnimationFrame(frame)
 }
-get('load').remove()
-frame(previous)
-for (const room of neighbors) await loadRoom(room)
-view.disposeLoaders()
+player.update(0, input)
+lights.setTime(+slider.value)
+lights.update(0)
+await warmRoom(view, scene, textures)
+textures.clear()
+update(0)
+draw()
+view.quality.reset()
+get('loader').remove()
+switcher(cfg, get, view.isTouchDevice)
+let previous = performance.now()
+requestAnimationFrame(frame)
 if (qa) {
-  update(0)
-  draw()
   window.demo = {
     cfg,
     view,

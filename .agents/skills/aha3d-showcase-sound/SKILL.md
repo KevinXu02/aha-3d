@@ -5,7 +5,7 @@ description: Spatial audio for walkthroughs needing recording preparation, foley
 
 # Spatial audio
 
-Use real, licensed recordings for footsteps, contacts, mechanisms, ambience and room responses. Prefer the supplied recording library, then verified CC0 sources such as Freesound. Never substitute procedural oscillators or generated noise for these cues.
+Use only CC0 or public-domain recordings for spatial foley WAVs, ambience and measured stereo impulse responses. No synthetic foley. Classical piano recordings and sampled instrument banks may be public domain, CC0 or [licensed under compatible Creative Commons terms](references/sound_and_acoustics.md#mastering) such as CC BY. Curate a [distinct piano playlist and opener per scene](references/sound_and_acoustics.md#playback).
 
 1. **Map** each changed source to a [physical anchor or bus](references/sound_and_acoustics.md#sources) in the locked manifest.
    **Done when:** every cue has a trigger and a clip key, [instrument](references/sound_and_acoustics.md#instruments) or track URL, and each spatial source has an owning room.
