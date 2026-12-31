@@ -32,30 +32,78 @@ function winding(uv, a, b, c) {
     (uv[z] - uv[x]) * (uv[y + 1] - uv[x + 1]))
 }
 
+// Cyclic rotations preserve the same corners and winding. Reversal does not.
+function triangleKey(a, b, c) {
+  if (b < a && b < c) return `${b},${c},${a}`
+  if (c < a && c < b) return `${c},${a},${b}`
+  return `${a},${b},${c}`
+}
+
+function triangleIssue(position, normal, a, b, c) {
+  const x = 3 * a, y = 3 * b, z = 3 * c
+  const ux = position[y] - position[x], uy = position[y + 1] - position[x + 1], uz = position[y + 2] - position[x + 2]
+  const vx = position[z] - position[x], vy = position[z + 1] - position[x + 1], vz = position[z + 2] - position[x + 2]
+  const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx
+  const scale = Math.max(ux * ux + uy * uy + uz * uz, vx * vx + vy * vy + vz * vz)
+  const area = Math.hypot(nx, ny, nz)
+  if (!(area > 1e-12 * scale)) return 'collapsed'
+  if (normal) for (const i of [x, y, z]) {
+    const dot = nx * normal[i] + ny * normal[i + 1] + nz * normal[i + 2]
+    const length = Math.hypot(normal[i], normal[i + 1], normal[i + 2])
+    if (!(dot >= -1e-3 * area * length)) return 'backward'
+  }
+  return null
+}
+
 await simplify.ready
 for (const mesh of doc.meshes) for (const p of mesh.primitives) {
   const index = read(p.indices, 1)
   if (index.length < 900) continue
   const position = read(p.attributes.POSITION, 3)
   const uv = read(p.attributes.TEXCOORD_0, 2), light = read(p.attributes.TEXCOORD_1, 2)
-  const attributes = new Float32Array(2 * uv.length)
-  for (let i = 0; i < uv.length; i++) {
-    attributes[2 * i] = uv[i]
-    attributes[2 * i + 1] = light[i]
+  const normal = p.attributes.NORMAL == null ? null : read(p.attributes.NORMAL, 3)
+  const weights = [0.02, 0.15, 0.02, 0.15]
+  if (normal) weights.push(0.01, 0.01, 0.01)
+  const stride = weights.length
+  const attributes = new Float32Array(stride * position.length / 3)
+  for (let i = 0; i < position.length / 3; i++) {
+    const j = i * stride
+    attributes[j] = uv[2 * i]
+    attributes[j + 1] = light[2 * i]
+    attributes[j + 2] = uv[2 * i + 1]
+    attributes[j + 3] = light[2 * i + 1]
+    if (normal) {
+      attributes[j + 4] = normal[3 * i]
+      attributes[j + 5] = normal[3 * i + 1]
+      attributes[j + 6] = normal[3 * i + 2]
+    }
   }
   const [proxy] = simplify.simplifyWithAttributes(Uint32Array.from(index), position, 3,
-    attributes, 4, [0.02, 0.15, 0.02, 0.15], null, 3 * Math.floor(index.length * ratio / 3),
+    attributes, stride, weights, null, 3 * Math.floor(index.length * ratio / 3),
     0.012, ['LockBorder', 'ErrorAbsolute'])
   // Keep a primitive intact if a collapse folds or flattens a lightmap chart.
+  const backward = new Map()
   const sign = new Int8Array(position.length / 3)
   for (let i = 0; i < index.length; i += 3) {
     const a = index[i], b = index[i + 1], c = index[i + 2]
     sign[a] = sign[b] = sign[c] = winding(light, a, b, c)
+    if (normal && triangleIssue(position, normal, a, b, c) === 'backward') {
+      const key = triangleKey(a, b, c)
+      backward.set(key, (backward.get(key) ?? 0) + 1)
+    }
   }
   let safe = proxy.length > 0
   for (let i = 0; safe && i < proxy.length; i += 3) {
     const a = proxy[i], b = proxy[i + 1], c = proxy[i + 2]
-    safe = sign[a] * winding(light, a, b, c) > 0
+    const issue = triangleIssue(position, normal, a, b, c)
+    safe = sign[a] * winding(light, a, b, c) > 0 && issue !== 'collapsed'
+    if (issue === 'backward') {
+      // Only unchanged source triangles may retain existing opposition.
+      const key = triangleKey(a, b, c)
+      const remaining = backward.get(key) ?? 0
+      safe = safe && remaining > 0
+      backward.set(key, remaining - 1)
+    }
   }
   if (safe) {
     index.set(proxy)

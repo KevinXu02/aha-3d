@@ -15,7 +15,9 @@ Realize instances and localize materials. The [exporter](../scripts/bake/extract
 
 For separate [prop batches](../scripts/bake/batch_and_decimate_props.py) set room `propPacks[]` with a unique atlas `id`, source `objects` and a decimation `ratio` chosen for the closest inspection distance. Keep pivot groups distinct. Check UV coverage on narrow or angled props. Separate packs use bounding boxes to avoid long convex packing times on small sets of charts. Set room `preserveAtlas: true` only when **every** remaining room mesh has an existing second UV layer named `LightUV`. This preserves chart coordinates. Recompute lighting on altered supports and props together.
 
-For a fresh atlas, use room `trim` to map dense flat surfaces, cloth and wires by object name to retained triangle ratios. Keep curved furniture and hero props at full resolution wherever simplification facets the profile. Remove duplicate surfaces before smoothing normals. Set room `lod` to a proxy ratio such as 0.18. The [tier exporter](../scripts/bake/export_lod.mjs) retains vertex UVs from the same pack for both levels. Compare silhouettes and chart edges at the swap.
+On fresh atlases, map dense planar detail by object name to retained triangle ratios in room `trim`. Keep curved and close-inspection props at full resolution (`ratio: 1`). Rebuild intersecting capped sections as continuous profiles and preserve intentional creases and visible surface orientation.
+
+Prefer `meshopt` (`-noq`) over Draco when quantization collapses dense geometry with small UV triangles. Set room `lod` to a proxy ratio such as 0.18. Compare silhouettes, grazing highlights and chart edges at the [LOD swap](../scripts/bake/export_lod.mjs) from the closest inspection distance.
 
 For [wall art](../scripts/bake/audit_zfight.py) supply `artwork[]` with `id`, `room`, planar `walls`, front `prints` and optional `mount` and `glazing` object lists. Review `zfight_audit.json`. Remove opposing print backs and move each assembly together for at least 8 mm wall clearance.
 
